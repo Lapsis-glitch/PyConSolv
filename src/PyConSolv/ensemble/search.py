@@ -169,6 +169,8 @@ def proposals(system, identity, options, cached):
     if fraction is None:
         fraction = 0.3 if system.mol.GetRingInfo().NumRings() else 0.0
     archive = []
+    draws = []
+    generation = 0
     supplied = supplied_proposals(system, options.proposals_sdf)
     offset = int(bool(options.sdf))
     if len(supplied) + offset > options.attempts:
@@ -184,11 +186,24 @@ def proposals(system, identity, options, cached):
             kind = "etkdg"
             x = embed(system.mol, int(rng.integers(1, 2**31 - 1)))
         else:
-            parent = choose_parent(archive, *rng.random(2), options.policy)
+            u,v = rng.random(2)
+            parent = choose_parent(archive,u,v,options.policy)
             if parent is None:
                 kind = "staggered"
                 delta = wrap(rng.choice(TARGETS, len(system.q)) - system.angles(template))
                 x = system.rotate(template, delta)
+            elif options.policy in ("flow","mixture","shuffled") and i>=options.attempts//3 and u>=0.6 and len(archive)>=3:
+                if not draws:
+                    from .flow import draw_batch
+                    seed=int(np.random.SeedSequence([options.seed,718,generation]).generate_state(1)[0])
+                    generation+=1
+                    def fit():
+                        return dict(angles=draw_batch(system,archive,options.policy,seed,32).tolist())
+                    model=cached(f"model-{generation:06}",dict(training=[r["id"] for r in archive],seed=seed),fit)
+                    draws=list(reversed(model["angles"]))
+                kind=options.policy
+                base=np.asarray(parent["x"])
+                x=system.rotate(base, wrap(np.array(draws.pop())-system.angles(base)))
             else:
                 kind = "local"
                 x = system.rotate(

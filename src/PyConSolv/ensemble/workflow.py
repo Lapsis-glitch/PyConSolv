@@ -36,6 +36,7 @@ class Options:
     refine: str = "none"
     solvent: str = "gas"
     limit: int = 20
+    adaptive: bool = False
     diversity: float = 0.2
     rescue: int = 0
     direct_grid: int = 0
@@ -67,7 +68,7 @@ class Options:
             minimum = int(key in ("attempts", "workers", "timeout"))
             if type(v) is not int or v < minimum:
                 raise ValueError(f"{key} must be an integer >= {minimum}")
-        if self.policy not in ("energy", "uniform", "etkdg") or self.solvent not in (
+        if self.policy not in ("energy", "uniform", "etkdg", "flow", "mixture", "shuffled") or self.solvent not in (
             "gas",
             *backends.SOLVENTS,
         ):
@@ -85,6 +86,8 @@ class Options:
             raise ValueError("Solvent and rescue require a refinement stage")
         if self.refine not in ("none", "gfn2", "mace", "gxtb"):
             raise ValueError("Unknown refinement method")
+        if self.adaptive and (self.refine == "none" or self.rescue or self.direct_grid):
+            raise ValueError("Adaptive promotion requires a proxy refinement without rescue or direct grid")
         if self.direct_grid and self.refine != "gfn2":
             raise ValueError("A direct grid requires --refine gfn2")
         if self.frequencies and self.refine not in ("gfn2", "gxtb"):
@@ -299,7 +302,8 @@ def run(output: str | Path, options: Options) -> dict:
             method = info["method"]
             reserve = options.rescue if index == 0 else 0
             limit = options.dft - reserve if method == "orca" else options.limit
-            selected = promote(groups, limit, options.diversity, system)
+            adaptive = options.adaptive and index == 0
+            selected = [] if adaptive else promote(groups, limit, options.diversity, system)
             tasks = [(r, False) for r in selected]
             if reserve:
                 # A pre-relaxation candidate can survive even if MMFF failed.
@@ -335,7 +339,15 @@ def run(output: str | Path, options: Options) -> dict:
                 )
 
             with ThreadPoolExecutor(options.workers) as pool:
-                results = list(pool.map(work, enumerate(tasks)))
+                if adaptive:
+                    from .adaptive import batches
+                    def evaluate(batch):
+                        first = len(tasks)
+                        tasks.extend((r,False) for r in batch)
+                        return list(pool.map(work, enumerate(tasks[first:],first)))
+                    results=batches(groups,system,limit,evaluate)
+                else:
+                    results = list(pool.map(work, enumerate(tasks)))
             groups = grouped(results, identity)
             summary["stages"].append(_export(root, system, method, groups, results))
             _atomic(root / "summary.json", summary)
