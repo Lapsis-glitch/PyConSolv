@@ -9,7 +9,7 @@ PyConSolv prepares metal complexes and organic solutes for molecular dynamics in
 
 The [multilevel ensemble workflow](docs/ensemble.md) runs independently of the 1.1 explicit-solvent workflows. It supports MMFF94 exploration, optional GFN2-xTB, g-xTB or MACE refinement, and optional ORCA DFT on neutral organic molecules.
 
-Optional experiments include periodic torsion flow matching, adaptive promotion, [explicit water replicas and coordination checks](docs/refinement.md). See the [small generator benchmark](docs/m4-benchmark.md) for measured trade-offs and limitations.
+Optional experiments include periodic torsion flow matching, adaptive promotion, [explicit water replicas and coordination checks](docs/refinement.md). See the [small generator benchmark](docs/m4-benchmark.md) and [held-out results](docs/m6-results.md) for measured trade-offs and limitations.
 
 ## 1.1.0rc3
 
