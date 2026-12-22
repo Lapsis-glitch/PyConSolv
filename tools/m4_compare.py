@@ -29,8 +29,11 @@ ARMS = ["standard", "crest", "pyconsolv", "rdkit", "openconf"]
 def generate(arm, mol, smi, seed, d):
     if arm in ("crest", "standard"):
         m = Chem.Mol(mol)
-        assert A.EmbedMolecule(m, randomSeed=seed) == 0
-        assert A.MMFFOptimizeMolecule(m, maxIters=2000) == 0
+        if (
+            A.EmbedMolecule(m, randomSeed=seed) != 0
+            or A.MMFFOptimizeMolecule(m, maxIters=2000) != 0
+        ):
+            raise RuntimeError("Unable to prepare CREST input")
         Chem.MolToXYZFile(m, str(d / "input.xyz"))
         cmd = [
             str(ROOT / "crest/crest"),
@@ -41,7 +44,13 @@ def generate(arm, mol, smi, seed, d):
             "1",
         ]
         with (d / "log").open("wb") as stream:
-            res = subprocess.run(cmd, cwd=d, stdout=stream, stderr=subprocess.STDOUT, timeout=1800)
+            res = subprocess.run(
+                cmd,
+                cwd=d,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                timeout=int(os.getenv("CREST_TIMEOUT", "1800")),
+            )
         if (
             res.returncode
             or not (d / "crest_conformers.xyz").exists()
@@ -101,9 +110,11 @@ def trial(job):
             poses = [r["input"] for r in old["rows"]]
             generated, gen = old["generated"], old["gen"]
         else:
-            poses = generate(arm, mol, smi, seed, d)
-            if (d / "log").exists():
-                shutil.copy(d / "log", path.with_suffix(".log"))
+            try:
+                poses = generate(arm, mol, smi, seed, d)
+            finally:
+                if (d / "log").exists():
+                    shutil.copy(d / "log", path.with_suffix(".log"))
             gen = time.perf_counter() - start
             generated = len(poses)
         start = time.perf_counter()

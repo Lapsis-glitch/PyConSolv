@@ -27,3 +27,17 @@ python tools/panel_intervals.py docs/m4-results.csv pyconsolv standard crest rdk
 ```
 
 PyConSolv and RDKit use 100 attempts, OpenConf uses the ensemble preset, and CREST uses GFN2 with either --imtdgc or --quick. CREST starts from a seeded RDKit/MMFF pose. Its internal randomness is uncontrolled. The CSV lists actual caps, attempts, failures, class counts, energy gaps in kcal/mol and wall seconds.
+
+## Exploratory change of scoring surface
+
+After the initial comparison we calculated ORCA 6.0.0 r²SCAN-3c TightSCF gas-phase single points on **all 200** pooled GFN2 class representatives, including those outside the GFN2 window. We assigned each member its existing representative's energy and recomputed each molecule's 3 kcal/mol window from the DFT minimum. The ten-slot choices and geometric assignments stayed fixed. Run `module load orca` then `python tools/m4_dft.py` to regenerate the [DFT score table](m4-dft.csv).
+
+| Generator | DFT single-point coverage | Within 0.5 kcal/mol |
+|---|---:|---:|
+| ETKDGv3 + MMFF |70.95%|24/24|
+| PyConSolv energy |67.27%|23/24|
+| Standard CREST |50.50%|24/24|
+| Quick CREST |48.61%|23/24|
+| OpenConf ensemble |37.33%|18/24|
+
+PyConSolv's gap versus ETKDG changed sign from +2.49 to −3.68 percentage points (paired molecule interval −12.31 to +1.08). Against standard CREST it was +16.77 [−1.19, +32.94]. The ranking is sensitive to the scoring Hamiltonian. This check is conditional on GFN2 geometries and successful frequency validation. It cannot recover classes removed in that step, confirm DFT minima, establish equilibrium populations or support a general accuracy claim.
