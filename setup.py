@@ -46,11 +46,12 @@ setup(
         "Topic :: Scientific/Engineering :: Chemistry"
     ],
     package_dir={'': 'src'},
-    packages=['PyConSolv', 'PyConSolv.interfaces', 'PyConSolv.misc', 'PyConSolv.utils'],
+    packages=['PyConSolv', 'PyConSolv.interfaces', 'PyConSolv.misc', 'PyConSolv.utils', 'PyConSolv.sampling', 'PyConSolv.ensemble'],
     package_data={'PyConSolv': ['db/*', 'solvents/*', 'counterions/*', 'scripts_and_inputs/*']},
     entry_points={
         'console_scripts': [
             'pyconsolv = PyConSolv.pyconsolv:main',
+            'pyconsolv-ensemble = PyConSolv.ensemble.__main__:main',
         ],
     },
 )

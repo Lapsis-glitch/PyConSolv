@@ -5,6 +5,10 @@
 
 PyConSolv prepares metal complexes and organic solutes for molecular dynamics in explicit solvent. It also clusters trajectories and ranks representative structures.
 
+## Experimental conformer search
+
+The [multilevel ensemble workflow](docs/ensemble.md) runs independently of the 1.1 explicit-solvent workflows. It supports MMFF94 exploration, optional GFN2-xTB, g-xTB or MACE refinement, and optional ORCA DFT on neutral organic molecules.
+
 ## 1.1.0rc3
 
 **[User manual](Manual/Manual_v1.1.md)** · [PDF](Manual/Manual_v1.1.pdf) · [Word](Manual/Manual_v1.1.docx) · [Backend guide](docs/backends.md)

@@ -44,6 +44,7 @@ pyscf = ["pyscf>=2.12"]
 
 [project.scripts]
 pyconsolv = "PyConSolv.pyconsolv:main"
+pyconsolv-ensemble = "PyConSolv.ensemble.__main__:main"
 
 [project.urls]
 "Homepage" = "https://github.com/PodewitzLab/PyConSolv"
