@@ -5,7 +5,7 @@ from rdkit import Chem
 from rdkit.Chem import rdMolTransforms
 
 from PyConSolv.sampling.molecule import System, TARGETS, wrap, embed
-from .identity import Identity
+from .identity import Identity, DistanceIndex
 
 
 def load_molecule(options):
@@ -27,7 +27,7 @@ def load_molecule(options):
     ):
         raise ValueError("This search supports organic molecules only")
     # No reliable axial stereochemistry perception or inversion test in this workflow.
-    if any(mol.HasSubstructMatch(Chem.MolFromSmarts(q)) for q in ("[a]-!@[a]", "[*]=[*]=[*]")):
+    if any(mol.HasSubstructMatch(Chem.MolFromSmarts(q)) for q in ("[a]-!@[a]", "[*]=[C]=[*]")):
         raise ValueError("Biaryl axes and cumulated double bonds require separate stereo handling")
     if options.merge_mirrors and (mol.GetRingInfo().NumRings() or Chem.FindPotentialStereo(mol)):
         raise ValueError("Mirror merging requires an acyclic molecule without potential stereo")
@@ -107,13 +107,16 @@ class Organic(System):
 def grouped(records, identity):
     """Lowest-energy representative and all member IDs under deterministic greedy assignment."""
     groups = []
+    index = DistanceIndex(identity)
     for r in sorted((r for r in records if "energy" in r), key=lambda r: (r["energy"], r["id"])):
-        for rep in groups:
+        for j in index.candidates(r["x"], len(groups)):
+            rep = groups[j]
             if identity.equivalent(rep["x"], r["x"]):
                 rep["members"].append(r["id"])
                 break
         else:
             groups.append(dict(r, members=[r["id"]]))
+            index.add(r["x"])
     return groups
 
 
@@ -169,6 +172,7 @@ def proposals(system, identity, options, cached):
     if fraction is None:
         fraction = 0.3 if system.mol.GetRingInfo().NumRings() else 0.0
     archive = []
+    index = DistanceIndex(identity)
     draws = []
     generation = 0
     supplied = supplied_proposals(system, options.proposals_sdf)
@@ -186,24 +190,40 @@ def proposals(system, identity, options, cached):
             kind = "etkdg"
             x = embed(system.mol, int(rng.integers(1, 2**31 - 1)))
         else:
-            u,v = rng.random(2)
-            parent = choose_parent(archive,u,v,options.policy)
+            u, v = rng.random(2)
+            parent = choose_parent(archive, u, v, options.policy)
             if parent is None:
                 kind = "staggered"
                 delta = wrap(rng.choice(TARGETS, len(system.q)) - system.angles(template))
                 x = system.rotate(template, delta)
-            elif options.policy in ("flow","mixture","shuffled") and i>=options.attempts//3 and u>=0.6 and len(archive)>=3:
+            elif (
+                options.policy in ("flow", "mixture", "shuffled", "harmonic")
+                and i >= options.attempts // 3
+                and u >= 0.6
+                and len(archive) >= 3
+            ):
                 if not draws:
                     from .flow import draw_batch
-                    seed=int(np.random.SeedSequence([options.seed,718,generation]).generate_state(1)[0])
-                    generation+=1
+
+                    seed = int(
+                        np.random.SeedSequence([options.seed, 718, generation]).generate_state(1)[0]
+                    )
+                    generation += 1
+
                     def fit():
-                        return dict(angles=draw_batch(system,archive,options.policy,seed,32).tolist())
-                    model=cached(f"model-{generation:06}",dict(training=[r["id"] for r in archive],seed=seed),fit)
-                    draws=list(reversed(model["angles"]))
-                kind=options.policy
-                base=np.asarray(parent["x"])
-                x=system.rotate(base, wrap(np.array(draws.pop())-system.angles(base)))
+                        return dict(
+                            angles=draw_batch(system, archive, options.policy, seed, 32).tolist()
+                        )
+
+                    model = cached(
+                        f"model-{generation:06}",
+                        dict(training=[r["id"] for r in archive], seed=seed),
+                        fit,
+                    )
+                    draws = list(reversed(model["angles"]))
+                kind = options.policy
+                base = np.asarray(parent["x"])
+                x = system.rotate(base, wrap(np.array(draws.pop()) - system.angles(base)))
             else:
                 kind = "local"
                 x = system.rotate(
@@ -231,13 +251,16 @@ def proposals(system, identity, options, cached):
         if "energy" in row:
             if not archive:
                 template = np.array(row["x"])
-            for j, old in enumerate(archive):
+            for j in index.candidates(row["x"], len(archive)):
+                old = archive[j]
                 if identity.equivalent(old["x"], row["x"]):
                     if old["energy"] > row["energy"]:
                         archive[j] = row
+                        index.add(row["x"], j)
                     break
             else:
                 archive.append(row)
+                index.add(row["x"])
         yield row
 
 

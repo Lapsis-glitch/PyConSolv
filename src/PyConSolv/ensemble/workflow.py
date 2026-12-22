@@ -68,7 +68,15 @@ class Options:
             minimum = int(key in ("attempts", "workers", "timeout"))
             if type(v) is not int or v < minimum:
                 raise ValueError(f"{key} must be an integer >= {minimum}")
-        if self.policy not in ("energy", "uniform", "etkdg", "flow", "mixture", "shuffled") or self.solvent not in (
+        if self.policy not in (
+            "energy",
+            "uniform",
+            "etkdg",
+            "flow",
+            "mixture",
+            "shuffled",
+            "harmonic",
+        ) or self.solvent not in (
             "gas",
             *backends.SOLVENTS,
         ):
@@ -87,7 +95,9 @@ class Options:
         if self.refine not in ("none", "gfn2", "mace", "gxtb"):
             raise ValueError("Unknown refinement method")
         if self.adaptive and (self.refine == "none" or self.rescue or self.direct_grid):
-            raise ValueError("Adaptive promotion requires a proxy refinement without rescue or direct grid")
+            raise ValueError(
+                "Adaptive promotion requires a proxy refinement without rescue or direct grid"
+            )
         if self.direct_grid and self.refine != "gfn2":
             raise ValueError("A direct grid requires --refine gfn2")
         if self.frequencies and self.refine not in ("gfn2", "gxtb"):
@@ -293,6 +303,16 @@ def run(output: str | Path, options: Options) -> dict:
         initial = list(proposals(system, identity, options, checkpoint))
         groups = grouped(initial, identity)
         summary["stages"].append(_export(root, system, "mmff", groups, initial))
+        if options.policy in ("flow", "mixture", "shuffled", "harmonic"):
+            models = [
+                json.loads(path.read_text())
+                for path in sorted((root / "records").glob("model-*.json"))
+            ]
+            summary["stages"][0].update(
+                model_seconds=sum(r["seconds"] for r in models),
+                model_batches=len(models),
+                model_proposals=sum(r["proposal"] == options.policy for r in initial),
+            )
         _atomic(root / "summary.json", summary)
         if not groups:
             raise RuntimeError("No valid MMFF conformer. See summary.json")
@@ -341,11 +361,13 @@ def run(output: str | Path, options: Options) -> dict:
             with ThreadPoolExecutor(options.workers) as pool:
                 if adaptive:
                     from .adaptive import batches
+
                     def evaluate(batch):
                         first = len(tasks)
-                        tasks.extend((r,False) for r in batch)
-                        return list(pool.map(work, enumerate(tasks[first:],first)))
-                    results=batches(groups,system,limit,evaluate)
+                        tasks.extend((r, False) for r in batch)
+                        return list(pool.map(work, enumerate(tasks[first:], first)))
+
+                    results = batches(groups, system, limit, evaluate)
                 else:
                     results = list(pool.map(work, enumerate(tasks)))
             groups = grouped(results, identity)

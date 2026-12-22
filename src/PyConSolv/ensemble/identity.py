@@ -180,3 +180,41 @@ class Identity:
         hx, hy = self._handedness(x), self._handedness(ys)
         inverted = (hx * hy < 0) & (np.minimum(abs(hx), abs(hy)) > MIN_PYRAMID)
         return bool((ok & ~inverted.any(axis=1)).any())
+
+
+class DistanceIndex:
+    """Conservative rejection filter. Final assignment still requires Identity.equivalent.
+
+    For aligned n-atom poses, the sum of squared pair-distance changes cannot
+    exceed n times the sum of squared positional changes, by reverse triangle
+    inequality and the centered pairwise sum-of-squares identity. Apply this
+    necessary condition to every allowed mapping before attempting SVD.
+    """
+
+    def __init__(self, identity):
+        self.identity = identity
+        n = len(identity._keep)
+        self.threshold = (n * identity.rmsd) ** 2
+        self.i, self.j = np.triu_indices(n, 1)
+        self.enabled = len(identity._maps) * len(self.i) <= 16384
+        self.reference = []
+
+    def add(self, x, index=None):
+        if not self.enabled:
+            return
+        coords = self.identity._coords(x)
+        distances = np.linalg.norm(coords[self.i] - coords[self.j], axis=1)
+        if index is None:
+            self.reference.append(distances)
+        else:
+            self.reference[index] = distances
+
+    def candidates(self, x, size):
+        if not self.enabled or not size:
+            return range(size)
+        from scipy.spatial.distance import cdist
+
+        coords = self.identity._coords(x)[self.identity._maps]
+        probe = np.linalg.norm(coords[:, self.i] - coords[:, self.j], axis=2)
+        least = cdist(self.reference, probe, "sqeuclidean").min(axis=1)
+        return np.flatnonzero(least <= self.threshold + 1e-9)

@@ -92,3 +92,22 @@ print(result["final_sdf"])
 ```
 
 See [M3 transfer protocol](m3-transfer.md) for conditional benchmarks and [sampling research](sampling.md) for earlier controls.
+
+## Experimental generation and promotion
+
+Use one BLAS thread for small models. With xTB available, run
+
+```bash
+module load xtb
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+python -m PyConSolv.ensemble --smiles OCCOCCO --policy flow --attempts 100 \
+  --adaptive --refine gfn2 --limit 10 --frequencies --output runs/flow-example
+```
+
+The flow is a CPU NumPy multilayer network with two 64-wide tanh layers, sine and cosine inputs, time and a periodic velocity field. Each of 500 Adam steps fits shortest wrapped displacements between independent uniform torus samples and uniformly drawn unique archive members. Sampling uses 32 Heun steps. Each batch stores its training IDs, seed, 32 sampled vectors in radians and cost in records/model-*.json. Summaries give model batch time separately from MMFF work. Resume reuses the draws. Deleting a batch requires deterministic regeneration on the same platform. The model learns discovery history. It provides no Boltzmann weights.
+
+After the first third of attempts and at least three distinct classes, 40% of non-embedding draws target generated angles, 40% use physical local kicks and 20% restart on a staggered grid. Ring embeddings remain separate. Compare --policy mixture for 30° isotropic wrapped kicks from uniform stored poses, shuffled to destroy cross-torsion training dependence, and harmonic for regularized local MMFF curvature at up to four sampled centers. Harmonic draws require a stable center. The untrained energy policy remains the default. All proposals still require relaxation and geometric validation.
+
+Adaptive promotion replaces first-stage diversity picking with batches of four then three until the limit. The score starts at relative MMFF energy, adds a locally averaged, median-centered energy residual clipped at ±3 kcal/mol and shrunk with one zero pseudo-observation, and subtracts a diversity bonus up to 1.5 kcal/mol. Features are pair distances on the identity atoms. Kernel width is 0.45 Å RMS distance difference. Invalid outcomes consume budget. The second stage, if requested, keeps its original ranking. Use a finite limit smaller than the archive. Selecting all bypasses adaptation. Raw rescue and direct grid cannot be combined with --adaptive.
+
+For experiments see the [generator comparison](m4-benchmark.md), [held-out protocol](m6-plan.md) and [solvent, metals and reaction checks](refinement.md).

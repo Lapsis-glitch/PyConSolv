@@ -1,7 +1,7 @@
 """Per-molecule periodic conditional flow matching over torsion (dihedral) space.
 
 Learns a small deterministic CPU velocity field that transports the uniform
-distribution on the d-torus to a (optionally weighted) archive of conformer
+distribution on the d-torus to an optionally weighted archive of conformer
 torsion vectors, then integrates it with Heun's method.
 
 Units: every angle in and out is in RADIANS on the d-torus. Inputs may be
@@ -9,16 +9,17 @@ unbounded; they are wrapped to [-pi, pi). Outputs lie in [-pi, pi). Velocities
 are radians per unit of (dimensionless) flow time t in [0, 1].
 
 """
+
 from __future__ import annotations
 
 import numpy as np
 
 _TWO_PI = 2.0 * np.pi
-_HID = 64          # hidden width
-_ITERS = 500       # training iterations (fixed -> deterministic)
-_BATCH = 256       # conditional-pair batch size
+_HID = 64  # hidden width
+_ITERS = 500  # training iterations (fixed -> deterministic)
+_BATCH = 256  # conditional-pair batch size
 _LR = 3e-3
-_VMAX = 50.0       # velocity clamp, radians per unit flow time
+_VMAX = 50.0  # velocity clamp, radians per unit flow time
 
 
 def _wrap(x):
@@ -28,8 +29,6 @@ def _wrap(x):
 
 def _validate(angles, n, seed, steps, weights):
     a = np.asarray(angles, dtype=np.float64)
-    if a.ndim == 1:
-        a = a[None, :]
     if a.ndim != 2:
         raise ValueError("angles must be shape (m, d) in radians, got ndim=%d" % a.ndim)
     if a.size == 0 or a.shape[0] < 1 or a.shape[1] < 1:
@@ -111,14 +110,14 @@ def fit_sample(angles, n, seed, *, steps=32, weights=None):
         x1 = A[rng.choice(m, _BATCH, p=w)]
         x0 = rng.uniform(-np.pi, np.pi, (_BATCH, d))
         t = rng.uniform(0.0, 1.0, (_BATCH, 1))
-        delta = _wrap(x1 - x0)                      # shortest geodesic displacement
-        feats = _feats(_wrap(x0 + t * delta), t)    # point on that geodesic
+        delta = _wrap(x1 - x0)  # shortest geodesic displacement
+        feats = _feats(_wrap(x0 + t * delta), t)  # point on that geodesic
         g = _grads_numpy(p, feats, delta)
         for j in range(len(p)):
             mom[j] = 0.9 * mom[j] + 0.1 * g[j]
             sec[j] = 0.999 * sec[j] + 0.001 * g[j] * g[j]
-            mh = mom[j] / (1.0 - 0.9 ** it)
-            vh = sec[j] / (1.0 - 0.999 ** it)
+            mh = mom[j] / (1.0 - 0.9**it)
+            vh = sec[j] / (1.0 - 0.999**it)
             p[j] -= _LR * mh / (np.sqrt(vh) + 1e-8)
     x = rng.uniform(-np.pi, np.pi, (n, d))
     dt = 1.0 / steps
@@ -136,10 +135,33 @@ def draw_batch(system, archive, policy, seed, size):
     """Fit on unique past minima with equal class weights. Never inspect future outcomes."""
     angles = np.array([system.angles(np.asarray(r["x"])) for r in archive])
     rng = np.random.default_rng(seed)
+    if policy == "harmonic":
+        from PyConSolv.sampling.modes import curvature, transform
+
+        # Cap local Hessian work at four centers per batch. Match the radial scale
+        # of the isotropic mixture. Exclude unstable centers from this diagnostic.
+        draws = []
+        for i in rng.permutation(len(archive))[:4]:
+            modes = curvature(system, np.asarray(archive[i]["x"]))
+            if modes.cart[0].min() < -1e-7 or modes.torsion[0].min() <= 1e-7:
+                continue
+            lam = modes.torsion[0]
+            A = transform(modes.torsion, floor=0.1 * lam.max())
+            A *= np.pi / 6 * np.sqrt(len(angles[i])) / np.linalg.norm(A)
+            draws.append((angles[i], A))
+        if not draws:
+            raise ValueError("No stable harmonic center in the sampled archive")
+        out = []
+        for j in rng.integers(len(draws), size=size):
+            center, A = draws[j]
+            out.append(center + A @ rng.normal(size=A.shape[1]))
+        return _wrap(np.array(out))
     if policy == "mixture":
-        return _wrap(angles[rng.integers(len(angles),size=size)] +
-                     rng.normal(0,np.pi/6,(size,angles.shape[1])))
+        return _wrap(
+            angles[rng.integers(len(angles), size=size)]
+            + rng.normal(0, np.pi / 6, (size, angles.shape[1]))
+        )
     if policy == "shuffled":
         for col in angles.T:
             rng.shuffle(col)
-    return fit_sample(angles,size,seed)
+    return fit_sample(angles, size, seed)

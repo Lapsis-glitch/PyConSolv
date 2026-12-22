@@ -22,7 +22,11 @@ def main(argv=None):
     p.add_argument(
         "--attempts", type=int, default=100, help="Total MMFF attempts, including initialization"
     )
-    p.add_argument("--policy", choices=["energy", "uniform", "etkdg", "flow", "mixture", "shuffled"], default="energy")
+    p.add_argument(
+        "--policy",
+        choices=["energy", "uniform", "etkdg", "flow", "mixture", "shuffled", "harmonic"],
+        default="energy",
+    )
     p.add_argument(
         "--embed-fraction",
         type=float,
@@ -32,7 +36,9 @@ def main(argv=None):
         "--rmsd", type=float, default=0.25, help="Symmetry-aware RMSD threshold in angstroms"
     )
     p.add_argument("--merge-mirrors", action="store_true")
-    p.add_argument("--adaptive", action="store_true",help="Update proxy promotion after each batch")
+    p.add_argument(
+        "--adaptive", action="store_true", help="Update proxy promotion after each batch"
+    )
     p.add_argument("--refine", choices=["none", "gfn2", "gxtb", "mace"], default="none")
     p.add_argument("--solvent", choices=["gas", "water", "chloroform"], default="gas")
     p.add_argument("--limit", type=int, default=20, help="MMFF classes to refine, 0 for all")
