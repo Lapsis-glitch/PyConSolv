@@ -197,7 +197,8 @@ def proposals(system, identity, options, cached):
                 delta = wrap(rng.choice(TARGETS, len(system.q)) - system.angles(template))
                 x = system.rotate(template, delta)
             elif (
-                options.policy in ("flow", "mixture", "shuffled", "harmonic")
+                options.policy
+                in ("flow", "mixture", "shuffled", "harmonic", "marginal", "resample")
                 and i >= options.attempts // 3
                 and u >= 0.6
                 and len(archive) >= 3

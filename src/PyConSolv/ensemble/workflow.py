@@ -76,6 +76,8 @@ class Options:
             "mixture",
             "shuffled",
             "harmonic",
+            "marginal",
+            "resample",
         ) or self.solvent not in (
             "gas",
             *backends.SOLVENTS,
@@ -303,7 +305,7 @@ def run(output: str | Path, options: Options) -> dict:
         initial = list(proposals(system, identity, options, checkpoint))
         groups = grouped(initial, identity)
         summary["stages"].append(_export(root, system, "mmff", groups, initial))
-        if options.policy in ("flow", "mixture", "shuffled", "harmonic"):
+        if options.policy in ("flow", "mixture", "shuffled", "harmonic", "marginal", "resample"):
             models = [
                 json.loads(path.read_text())
                 for path in sorted((root / "records").glob("model-*.json"))

@@ -135,6 +135,8 @@ def draw_batch(system, archive, policy, seed, size):
     """Fit on unique past minima with equal class weights. Never inspect future outcomes."""
     angles = np.array([system.angles(np.asarray(r["x"])) for r in archive])
     rng = np.random.default_rng(seed)
+    if policy in ("marginal", "resample"):
+        return marginal_sample(angles, size, seed, direct=policy == "resample")
     if policy == "harmonic":
         from PyConSolv.sampling.modes import curvature, transform
 
@@ -165,3 +167,42 @@ def draw_batch(system, archive, policy, seed, size):
         for col in angles.T:
             rng.shuffle(col)
     return fit_sample(angles, size, seed)
+
+
+def marginal_sample(angles, n, seed, *, direct=False, steps=24):
+    """Factorized flow matching to per-torsion KDEs or direct draws from the same KDEs.
+
+    For each torsion let Y be a smoothed target and D the wrapped displacement
+    from a uniform start. D is uniform and independent of Y. At time t, X=Y-(1-t)D.
+    Integrate E[D|X] with Heun. Fourier mode k of the density is attenuated by
+    sinc(pi*k*(1-t)). Differentiating that integral gives the velocity numerator.
+    The 5% uniform component keeps every conditional density positive.
+    """
+    a, _, n, steps, seed = _validate(angles, n, seed, steps, None)
+    rng = np.random.default_rng(seed)
+    m, d = a.shape
+    x = rng.uniform(-np.pi, np.pi, (n, d))
+    sigma = np.pi / 6
+    if direct:
+        y = a[rng.integers(m, size=(n, d)), np.arange(d)]
+        return np.where(
+            rng.random((n, d)) < 0.05, x, _wrap(y + sigma * rng.standard_normal((n, d)))
+        )
+    k = np.arange(1, 13)
+    c = 0.95 * np.exp(-0.5 * (sigma * k) ** 2) * np.exp(-1j * a[:, :, None] * k).mean(0)
+
+    def field(x, remaining):
+        if not remaining:
+            return np.zeros_like(x)
+        z = np.pi * k * remaining
+        factors = np.sin(z) / z
+        derivative = (np.cos(z) - factors) / z
+        terms = np.exp(1j * x[:, :, None] * k) * c
+        density = 1 + 2 * (terms.real @ factors)
+        return (2 * np.pi * (terms.imag @ derivative)) / density
+
+    for j in range(steps, 0, -1):
+        v = field(x, j / steps)
+        w = field(x + v / steps, (j - 1) / steps)
+        x = _wrap(x + (v + w) / (2 * steps))
+    return x

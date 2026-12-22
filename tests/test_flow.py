@@ -41,7 +41,9 @@ def test_bad_training(a, w):
         fit_sample(a, 1, 1, weights=w)
 
 
-@pytest.mark.parametrize("policy", ["mixture", "flow", "shuffled", "harmonic"])
+@pytest.mark.parametrize(
+    "policy", ["mixture", "flow", "shuffled", "harmonic", "marginal", "resample"]
+)
 def test_online(tmp_path, policy):
     opt = Options(smiles="OCCCO", attempts=60, policy=policy)
     result = run(tmp_path, opt)
@@ -97,3 +99,15 @@ def test_distance_rejection_preserves_membership(merge):
         else:
             exact.append(dict(row, members=[row["id"]]))
     assert grouped(rows, identity) == exact
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_marginal_target(direct):
+    from PyConSolv.ensemble.flow import marginal_sample
+
+    a = np.array([[3.12, 1.3], [-3.12, -0.1], [2.6, 0.8]])
+    y = marginal_sample(a, 5000, 83, direct=direct)
+    assert np.abs(y).max() <= np.pi
+    for k in (1, 2, 3):
+        moment = 0.95 * np.exp(-0.5 * (k * np.pi / 6) ** 2) * np.exp(1j * k * a).mean(0)
+        np.testing.assert_allclose(np.exp(1j * k * y).mean(0), moment, atol=0.035)

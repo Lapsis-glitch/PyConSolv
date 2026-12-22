@@ -24,7 +24,17 @@ def main(argv=None):
     )
     p.add_argument(
         "--policy",
-        choices=["energy", "uniform", "etkdg", "flow", "mixture", "shuffled", "harmonic"],
+        choices=[
+            "energy",
+            "uniform",
+            "etkdg",
+            "flow",
+            "mixture",
+            "shuffled",
+            "harmonic",
+            "marginal",
+            "resample",
+        ],
         default="energy",
     )
     p.add_argument(
