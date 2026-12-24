@@ -1,0 +1,156 @@
+# M9 results: metal complexes
+
+**The goal is not met.** On eight transition-metal complexes that were not used in development, PyConSolv finds on average 1.02 times as many conformers within 3 kcal/mol as one default run of CREST 3.1.0 (95% interval 0.66 to 1.57). The lower limit had to reach 1.10. PyConSolv is clearly better for three complexes, about equal for two and clearly worse for three. For one of these, it finds only 4% of the conformers. It uses 25% of the energy evaluations and about half of the CPU time.
+
+- **Molybdenum catalyst for olefin metathesis:** the search and the simulation in explicit dichloromethane both work, but neither ranks the conformers correctly. GFN2 is wrong by 8 to 18 kcal/mol and the AMBER force field by 4 to 8. For such a complex, use the conformers as starting structures for DFT.
+- **Copper complex of a calixarene:** its cage stays open in explicit chloroform, as in the PyConSolv paper. GFN2 binds copper to a methoxy group of the cage, which DFT does not confirm.
+- **Parametrization:** many complexes used to stop in MCPB.py or got a wrong topology without a warning. The [problems](#problems-found-on-the-way) found here are corrected or named by the program.
+
+The rules of the comparison were fixed beforehand in the [protocol](m9-protocol.md). [The guide](ensemble.md#metal-complexes) describes how to search a complex and which ones the program accepts.
+
+## Comparison with CREST
+
+The ratio of the two shares is 1.02 as a geometric mean over the complexes, with a 95% interval from 0.66 to 1.57. The single ratios are limited to the range from 0.5 to 2, as fixed in the protocol. This helps PyConSolv, because the ratio of TUXLEE is 0.04. Without the limits, the mean is 0.75 [0.27, 2.10].
+
+| Complex | Metal | Atoms | Conformers | CREST | PyConSolv | Ratio | Evaluations | CPU time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ESEWUU | Au | 35 | 140 | 62% | 99% | 1.61 | 40% | 75% |
+| TUXLEE | Cd | 49 | 137 | 100% | 4% | 0.50 | 40% | 113% |
+| PAWKOQ | Cu | 42 | 128 | 54% | 91% | 1.71 | 40% | 153% |
+| LAHYUO | Pt | 50 | 64 | 95% | 98% | 1.03 | 40% | 49% |
+| DATWOM | Pd | 63 | 13 | 100% | 62% | 0.62 | 7% | 7% |
+| EGEHII | Zn | 50 | 12 | 50% | 100% | 2.00 | 30% | 88% |
+| SAWGAB | Ni | 66 | 6 | 100% | 67% | 0.67 | 6% | 24% |
+| IBAFEY | Hg | 68 | 4 | 100% | 100% | 1.00 | 40% | 68% |
+
+*Conformers are the estimated number of true minima within 3 kcal/mol. The next two columns give the share that each program found. The last two are the cost of PyConSolv relative to CREST.*
+
+| Conformers | CREST | PyConSolv | Difference in points |
+| --- | ---: | ---: | ---: |
+| Within 1 kcal/mol | 92.7% | 86.4% | −6.3 [−37.6, 18.7] |
+| Within 2 kcal/mol | 83.4% | 82.1% | −1.3 [−34.9, 26.3] |
+| Within 3 kcal/mol | 82.6% | 77.7% | −4.8 [−38.0, 25.5] |
+| Within 3 kcal/mol, Boltzmann-weighted | 85.3% | 85.8% | 0.5 [−32.9, 28.4] |
+
+The causes were looked for after the results were known:
+
+- **Hydrogen bonds in the cadmium complex.** Each of the three ligands of TUXLEE has a COOH group with a hydrogen bond to its carboxylate group, which binds the metal. UFF, the force field that cleans up all proposals for complexes, has no hydrogen bonds and opens these. Of the 48 lowest conformers, only 2 survive a free clean-up and 9 one that holds the torsions. The starts for GFN2 are then 36 to 90 kcal/mol too high. For organic molecules, 96% survive with held torsions.
+- **Doubles in GFN2.** Five of the seven conformers that are missing for DATWOM and SAWGAB differ from found ones by only 0.1 to 0.4 Å. GFN2 gives the metal another dispersion coefficient when its coordination number passes about 3.7 (257 instead of 192 atomic units for nickel, 362 instead of 277 for palladium). The energy drops by 1.2 to 1.5 kcal/mol within a few hundredths of an angstrom, and this alone makes a second minimum. Such doubles are minima of GFN2, so they count, but they say nothing about the complex. If each pair counted once, the mean ratio would be 1.11 [0.76, 1.62].
+- **An early end.** The searches of these two complexes stopped after 6 and 7% of the evaluations of CREST, because they had found nothing new for a long time.
+- **Little to gain.** CREST finds at least 95% of the conformers of five complexes. Even a program that finds everything would only have reached 1.26 [0.97, 1.64] here. For the other three complexes, CREST finds 50 to 62% and PyConSolv 91 to 100%.
+
+If the other compounds that CREST finds count as missed conformers, the ratio is 1.01 [0.64, 1.59]. After a quarter of the evaluations of CREST, it is 0.98 [0.66, 1.45]. EHAKIH is left out, because CREST refused it twice. The last search, TUXLEE, was finished with a faster filter for unlike structures. The sixth amendment of the protocol describes this. All batches that both versions computed agree in every digit.
+
+The values for each complex are in [m9-coverage.csv](m9-coverage.csv).
+
+## Two complexes from the literature
+
+Both are the examples of the [PyConSolv paper](https://pubs.acs.org/doi/full/10.1021/acs.jcim.3c00798). They were used during development, so they prove nothing about new complexes.
+
+### Molybdenum catalyst for olefin metathesis
+
+Mo(N-2,6-Me₂C₆H₃)(CH-*t*Bu)(IMes)(OTf)₂ has 97 atoms. The paper simulated it for 100 ns in dichloromethane, found the triflates to be the most flexible ligands, and compared the result with CREST. Enhanced sampling, which it names as a possible next step, is what `--explicit` adds.
+
+**Search.** With 12,000 evaluations in GFN2 and implicit dichloromethane, the search finds 44 conformers within 6 kcal/mol, or 41 with a later version of the program. Both runs agree on the lowest energy within 0.01 kcal/mol, but share only 9 of the 19 conformers below 3 kcal/mol, so this budget is too small to find all of them. In 40 of the 44 and in 37 of the 41 conformers, a triflate is bound through two oxygen atoms. In the DFT minimum, both are bound through one, and the literature describes neutral bistriflates of this kind as [five-coordinate](https://doi.org/10.1021/jacs.9b02092). The option `--no-new-bonds` leaves out structures in which GFN2 has made such a bond. With it and the same number of evaluations, the search finds 14 conformers with one bound oxygen atom per triflate instead of four. A repeat with the corrected option (see [below](#problems-found-on-the-way)) finds 14 as well, 12 of them the same.
+
+**GFN2 ranks this catalyst wrongly.** The paper had already found it less suitable here. Four structures were relaxed with DFT and with both fast methods:
+
+| Structure | Triflates in DFT | DFT, implicit CH₂Cl₂ | GFN2, implicit CH₂Cl₂ | DFT, vacuum | g-xTB, vacuum |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Published structure | one oxygen each | 0 | 0 | 0 | 0 |
+| Lowest one in g-xTB | one bound through two oxygens | 2.3 | −5.9 | −0.9 | −5.3 |
+| Second lowest one in GFN2 | one bound through two oxygens | 4.6 | −12.7 | 0.6 | −4.1 |
+| Lowest one in g-xTB with one oxygen each | opposite each other | 5.9 | 24.2 | −0.9 | −3.6 |
+
+*Energies in kcal/mol relative to the first line. DFT is r²SCAN-3c at geometries from BP86-D3/def2-SVP with CPCM.*
+
+GFN2 is off by 8 to 18 kcal/mol. It puts the published structure 13 kcal/mol above its lowest conformer, so the search does not list it. g-xTB is closer to DFT, but only works in vacuum, and the solvent alone shifts these energies by 3 to 7 kcal/mol. For this catalyst, the conformers of the search are therefore only starting structures, not a ranking. With `--dft`, the program now optimizes the input as well, so that a user notices such a case.
+
+**Parameters.** MCPB.py writes the DFT lengths and angles into the topology as equilibrium values, although the non-bonded forces of the simulation pull on them, too. In solution, the Mo–O bonds were therefore 0.12 and 0.18 Å shorter than in the DFT minimum. The terms at the metal were fitted again, so that the minimum and the fluctuations of the force field agree with DFT.
+
+**Explicit dichloromethane.** Two independent simulations with 27 copies each ran for 20 and 30 ns. They had different seeds and started from the conformers of different searches. Five states hold 99% of the population in this force field. The main one has 71% (95% interval 65 to 77%, from all six groups of copies), the others 13, 6, 4 and 4%. The two runs differ by 4% of the population, and the three groups of copies within each run by at most 7%. After 10 ns, the second run was not converged yet. Its groups still differed by 18%, and it differed from the first run by 22%. The difference between the groups is therefore a useful warning. For this comparison, both runs were divided into states in the same way. On its own, each run makes its own division, which gives 76 and 86% for the main state.
+
+As in the paper, the triflates move most. In the first run, they turn about the Mo–O bonds with standard deviations of 54° and 47°, compared with 21° for the carbene, 16° for its mesityl groups and 13° for the alkylidene. In about 10% of the population, the carbene is turned over. The paper saw this with CREST, but not in 100 ns of plain dynamics. On average, the bonds to the metal are within 0.03 Å of the DFT minimum, and the angles at the metal and its donors within 6°, except for two (13° and 9°).
+
+**DFT contradicts these populations.** One typical structure of each state was relaxed with g-xTB and calculated with r²SCAN-3c in implicit dichloromethane:
+
+| Population in the simulation | 71% | 13% | 6% | 4% | 4% |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DFT, kcal/mol | 2.7 | 5.7 | 8.0 | 0 | 7.5 |
+| Force field, kcal/mol | −1.4 | −1.1 | 0.5 | 0 | −0.1 |
+
+*Relative to the first state with 4%, to which the published structure belongs. That structure is another 0.4 kcal/mol lower in DFT. Other structures of the same states differ from these values by up to 1.5 kcal/mol. The force field was used with an implicit solvent of the same dielectric constant.*
+
+The simulation samples its force field well, but the force field is wrong by 4 to 8 kcal/mol. The solvent is not the main reason. In vacuum, DFT puts the published structure at least 2.5 kcal/mol below the three largest states, too. MCPB.py sets all torsion terms at the metal to zero, so only non-bonded forces decide how the triflates turn. The numbers above are therefore a test of the sampling, not a prediction for the catalyst. If each population is corrected by the difference between DFT and the force field, the state of the published structure holds 97 to 99%, depending on which structures are compared. Even if DFT favoured it by 1.5 kcal/mol too much, it would still hold at least 75%. The program now names the bonds without such terms and asks for a comparison with DFT.
+
+The populations also hold only for conformers in which each triflate is bound through one oxygen atom. The topology does not fit the others, so the simulation says nothing about them. It also depends on the parameters. Of five sets that were fitted in different ways, a rule written beforehand selects another one after 1 ns. In that one, a triflate folds onto the metal in 73% of the frames, although it does not in the DFT minimum. With 3 ns, the set used here violates the rule least, so it was chosen against the letter of the rule.
+
+### Copper complex of a calixarene
+
+The copper(I) iodide complex of a phenanthroline-bridged calix[8]arene has 252 atoms. In the paper, its cage collapses with CREST, GFN2 and implicit chloroform, but stays open in explicit chloroform, as catalysis requires.
+
+**Search.** With 10,000 evaluations in GFN2 and implicit chloroform, the search finds 28 conformers within 6 kcal/mol. Half of them appeared only in the second half of the budget, and a separate test found one that lies 0.13 kcal/mol below all of them, so the list is not complete. The published structure relaxes to a conformer that GFN2 puts 6.3 kcal/mol above the lowest one. In 25 of the 28, and in all below 3 kcal/mol, copper also binds a methoxy group of the cage (Cu–O 2.3 to 2.5 Å). In the published DFT structure, the shortest of these distances is 2.83 Å. DFT does not confirm this bond. In a model of 46 atoms cut from the lowest conformer, it opens from 2.36 Å in GFN2 to 3.27 Å with PBE0-D3, the method of the paper, and to 3.93 Å with r²SCAN-3c. The cage closes a little around the copper atom as well. In the lowest conformer, opposite rings come as close as 7.1 Å, compared with 8.4 Å in the DFT structure. This may be the collapse that the paper describes. The cage as a whole keeps its size: the radius of gyration of the centres of its eight rings is 5.8 to 6.0 Å, compared with 5.9 Å in the DFT structure. Cages that were squeezed to 5.2 Å with an external force open again when GFN2 optimizes them.
+
+**Explicit chloroform.** In 30 ns with 27 copies, the cage stays open. The radius of gyration of the centres of its eight rings is 6.1 Å on average. After the first nanosecond, it is between 5.5 and 6.5 Å in 99.8% of the frames, also in the copies that started at 5.0 to 5.2 Å. The mean lengths of the Cu–N and Cu–I bonds agree with DFT within 0.03 Å.
+
+The simulation does not tell where the copper iodide prefers to be. In the published structure, it is inside the cage. The nine copies that started from conformers of the search had it there and kept it. In the 18 copies that started from random structures, it was outside at first. One of them took it in within the first 5 ns, and no other one did in the next 25 ns. The populations therefore depend on the starts, and the groups of copies have almost no conformer in common. The program reports this as a `group_distance` of 100%.
+
+## Problems found on the way
+
+- **What counts as another compound.** At first, a change of the angle between two donors by more than 40° did. All low conformers of a nickel complex bend by more, although every donor keeps its place. Now a donor has left its place if the bonds to the metal fit the input better after two donors have been exchanged.
+- **Holes in GFN2.** For an iron complex, the energy falls by thousands of kcal/mol while the donors move into the metal. Such an optimization now ends as soon as a donor is closer than any real one, after 69 instead of 200 evaluations.
+- **Similar starts.** Force-field minima that resembled another one were dropped for good. For a zinc complex, 7 of 80 dropped ones led to conformers that a short search had not found. They now get another chance later in the search.
+- **An alkylidene swings.** In the conformers of the molybdenum catalyst, its torsion angle to the imido ligand runs from −32° to 41°. The simulation held it at a single angle. Now it moves freely in the range that the conformers show.
+- **One arrangement per topology.** An AMBER topology fixes the angles between the donors. Conformers with another arrangement cannot be simulated with it and are now listed instead of being forced into it. The same holds for the angles at the donors, such as Mo–O–S.
+- **Random starts in the wrong place.** Two of the three groups of copies start from random structures. For the molybdenum catalyst, some of them had their donors up to 100° away from the topology, which then trapped them there. The groups disagreed for this reason alone. Random starts now have to fit the topology, too.
+- **Equal atoms with unequal charges.** RESP fits the charges to one conformer. The three methyl groups of the *tert*-butyl group differed by 0.17 e, although they are equivalent in solution. A simulation now uses their mean.
+- **ORCA moves more than the hydrogen atoms.** In a regional model, only these should relax. ORCA's option for this leaves out angles of 180°, so a ligand of a square-planar platinum site bent by 1.6°. It can also shift and turn the whole model. The pipeline refused the finished calculation, even for the example in its own guide. It now fixes every other atom explicitly. ORCA 6 also moves the origin before it writes a Hessian, which is now taken into account.
+- **Zero force constants.** MCPB.py writes zero where the Hessian gives a negative constant, for example for iodide at copper(I). The pipeline noticed this in a regional model only after the calculation of the full structure. It now checks each region when it is finished, and warns in jobs without regions.
+- **Missing ligand parameters.** `parmchk2` sees each ligand without its metal and writes zeros where GAFF has no parameters, for example for the angle to hydrogen at the alkylidene carbon of the molybdenum catalyst. The pipeline went on without a word. In a simulation, this hydrogen atom then left the plane of the double bond by 44° on average. The pipeline now names these terms.
+- **Strained bonds to the metal.** MCPB.py takes the bond lengths in a topology from DFT, but they do not hold in solution, because the non-bonded forces pull on these bonds, too. In [W(CO)₅(PMe₃)], the W–P bond was 0.36 Å too short. A simulation now shifts the equilibrium lengths while it equilibrates. With the topologies as the pipeline writes them, all bonds to the metal are then within 0.01 Å of DFT for this complex, cisplatin and the molybdenum catalyst, and within 0.02 Å for the calixarene.
+- **Bonds that only GFN2 makes.** Nothing in the output told that 40 conformers of the molybdenum catalyst have an additional Mo–O bond. The program now says how many conformers have such bonds, and the result files name them.
+- **Hours for charges that nobody used.** The pipeline optimized every ligand with AM1, and RESP charges then replaced the result. For the calixarene, this step took 3.1 hours in the paper. It now takes 3 s. The topology of the molybdenum catalyst stays exactly the same.
+- **Force-field starts of large complexes.** The minimizer stopped after 2,000 steps, and starts that had not converged were lost. With 252 atoms, these were 10 of 11. The limit now grows with the size of the complex, and 14 of 15 starts are kept. Complexes with up to 80 atoms are not affected.
+- **An independent review.** A second reviewer, also an AI model, tested the simulation of complexes with models of its own and found ten more problems. The analysis would have needed 245 GB of memory for PdCl₂(PPh₃)₂, where 11 MB are enough. A topology without one of the bonds to the metal was accepted. An alkylidene could start in the wrong orientation. The force that holds such ligands made simulations of slightly bent imido ligands unstable. All ten are corrected. The populations on this page do not change.
+- **Missing and wrong bonds.** The pipeline recognizes bonds by a table of radii. The radius of boron was missing there, so ligands such as borohydride fell to pieces. Some bonds to a metal are too long for the table, for example W–P bonds of 2.5 Å. If a ligand had no other bond to the metal, MCPB.py stopped after all QM calculations. Both cases work now. If a ligand seems to lack only some of its bonds, the pipeline names these, together with the lines that add them. For gold, silver and cadmium, the radii were so large that they reached atoms 3 Å away. The carbon atom of a chelating carboxylate was often bound to the metal as well. In 4,832 complexes from the development file, the share with the right number of bonds to the metal rises from 72% in version 1.1 to 79%. GAFF has no parameters for boron, so AMBER jobs still end there, but the pipeline says so before the QM calculations.
+- **Elements that stopped the pipeline.** MCPB.py takes the second of two iridium atoms for iodine, and it divides by zero if two atoms that it counts as metals are bound to each other. The pipeline counted bromine as a metal and gave selenium the radius of its anion, which reaches atoms 3.7 Å away. Jobs with bromine therefore failed even if it was only a substituent of a ligand. Of 14 small complexes with arsenic, selenium, silicon or two metal atoms, 11 stopped in MCPB.py. All 14 now give a complete topology. For five of them, the Hessian gives no force constant for some angles at the metal, which the pipeline names. In test simulations of 50 ps, all 14 stay together, but the selenium ligands of two of these five tilt freely. These tests used GFN2 in place of DFT.
+- **Eight bonds per atom.** LEaP makes no more than that and drops all further ones without an error. One in seven complexes of the development file has more, above all with cyclopentadienyl and arene ligands. The topology then lacked the last bonds in the list, for example those to a whole ligand. The pipeline now leaves out bonds to ring atoms instead, whose neighbours hold them. In a test with a tungsten complex, such an atom stays at 2.35 ± 0.07 Å, compared with 2.35 ± 0.05 Å for those with a bond. Where this is not possible, the job stops. A second independent review found this and eight more problems in the pipeline.
+- **Errors in the corrections.** A third independent review found ten more problems. Most of them were in the corrections above or left open by them. Hydrogen atoms on silicon lost their bonds. MCPB.py bound silicon, arsenic and selenium to their second neighbours, too. The terms of a second metal were taken for those of a ligand, so [Mn₂(CO)₁₀] kept an angle without a valid force constant, and its test simulation crashed. Metals that are held together only by hydrides came apart, and tellurium or antimony in a chelate stayed unbound. All ten are corrected. `--no-new-bonds` stopped optimizations at contacts that would have opened again, and lost 81 of 418 valid minima of three complexes. With the new rule it loses none of them, and still saves 14% of the steps.
+- **Cuts through double bonds.** `--fragment` and `--independent` cut ligands at a given distance from the metal. With the default radius, this went through a double bond in 152 of 1,681 larger complexes of the development file, so that C=O became C–H, for example. In 58, a piece of a ligand lost its connection to the metal, and MCPB.py stops at such pieces after the QM calculations. With the new rules, 5 of these cuts and none of the loose pieces remain. Of 12 such complexes, the old version finished two and the new one all.
+- **Long searches that waited.** A filter sorts out unlike structures before they are compared exactly. It was off for complexes with many equivalent atoms. In a search with 280,000 evaluations, the workers therefore waited three quarters of the time. The new filter is on for all molecules and gives the same results.
+
+## Limits
+
+- Eight complexes, one run of each program, 35 to 68 atoms and 5 to 10 torsions.
+- Only closed-shell complexes, without ligands bound through neighbouring atoms such as alkenes and cyclopentadienyl, and without metal–metal bonds. Of 600 random complexes from the development file, 168 were refused for such reasons.
+- The comparison says how completely the programs find the minima of GFN2, not how good these are. GFN2 is less accurate for metals than for organic molecules.
+- Isomers count as other compounds, even if they interconvert in solution.
+- An AMBER topology is made from one geometry and favours conformers near it. It has no torsion terms at the metal, so compare the main conformers with DFT if a ligand can turn there.
+
+## Reproduction
+
+The scripts are in `tools/`, the raw data in `runs/m9/`, which is not part of the repository. The code that was frozen for the comparison is in `runs/m9/source-2026-12-24.tgz`. Its search is the same as in commit `5d308c4`. Run them from the repository root with `PYTHONPATH="$PWD/src:$PWD/tools"` in an environment with tblite 0.8.0 and xTB 6.7.1. `JOBS` and `WORKERS` do not change the results.
+
+| Step | Command |
+| --- | --- |
+| Complexes | `python tools/m9_panel.py 3 10 runs/m9/held-out`, with the files of tmQM in `runs/m9/tmqm` |
+| CREST | `python tools/m9_compare.py crest runs/m9/held-out JOBS 4` |
+| Searches | `python tools/m9_compare.py search runs/m9/held-out 0.4 JOBS WORKERS` |
+| Scoring | `python tools/m9_compare.py verify runs/m9/held-out WORKERS`, then `python tools/m9_compare.py table runs/m9/held-out docs/m9-coverage.csv` |
+
+The two complexes from the literature are in these folders of `runs/m9/`. Each has the files with the settings. The simulations used topologies whose terms at the metal were fitted by hand. To repeat one with a version from `05790d3` on, add `"correct_lengths": false`.
+
+| Folder | Content | Version |
+| --- | --- | --- |
+| `examples/mo-gfn2` | Molybdenum catalyst, first search | before the first commit |
+| `examples/mo-gfn2-2` | Second search | `8a0b6d1` |
+| `examples/mo-gxtb` | Search with g-xTB in vacuum | `9759154` |
+| `examples/mo-gfn2-no-new-bonds` | Search with `--no-new-bonds` | `5cb975a` |
+| `examples/mo-gfn2-no-new-bonds-2` | Repeat with the corrected option | `cfc61b2` |
+| `examples/mo-dft` | DFT, GFN2, g-xTB and force-field energies of single structures | |
+| `explicit/mo` | Simulation of 20 ns, seed 701 | `5d308c4` |
+| `explicit/mo-repeat` | Repeat of 30 ns, seed 702 | `25003e3` |
+| `examples/calix` | Calixarene, search | `853bcb8` |
+| `examples/cu-model` | DFT and GFN2 for the bond between copper and a methoxy group | |
+| `explicit/calix-30` | Simulation of 30 ns. The first 5 ns are also in `explicit/calix` | `5d308c4`, then `9759154` |
+| `parameters/mo`, `parameters/calix` | Topologies and how they were made | |
