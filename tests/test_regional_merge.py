@@ -9,7 +9,7 @@ import parmed as pmd
 
 from PyConSolv.interfaces.charmm import CharmmInterface
 from PyConSolv.interfaces.fftk import HA_BOHR2_TO_KCAL_ANG2, seminarioAngle
-from PyConSolv.misc.frcmod_merge import merge_regions_frcmod
+from PyConSolv.misc.frcmod_merge import check_region_frcmod, merge_regions_frcmod, missing_constants
 from PyConSolv.misc.inputparser import XYZ
 from PyConSolv.misc.regions import RegionPlanner
 from tests.helpers import REFERENCE, TESTFILES, radii_files
@@ -154,6 +154,19 @@ class TestRegionalAmber(unittest.TestCase):
         self.assertEqual(self.target.read_text(),
                          'BOND\nM1-Y2   120 2.0\nY1-M2   121 2.0\nc -c  350 1.5\n\nANGL\n'
                          'c -Y2-M1   50 110\nM2-Y1-c    51 110\n\nDIHE\nM1-Y2-c -c  1 0 0 3\n')
+
+    def test_negative_seminario_constants(self):
+        # MCPB.py writes 0.00 for them. The first lines are those of a copper(I) iodide complex.
+        site = self.jobs[0][0]
+        self.assertIsNone(check_region_frcmod(site))
+        (site / 'LIG_mcpbpy.frcmod').write_text(
+            'MASS\nM1 63.55 Cu ion\n\nBOND\nM1-Y1   28.7    2.0732    Created by Seminario method\n'
+            'ca-Y2  488.0    1.3390\n\nANGL\nY2-M1-Y1   6.80    81.44\nY3-M1-Y1   0.00    139.26\n'
+            'Y3-M1-Y2   0.00    139.24\nY1-M1-Y1   0.00    0.00\nca-Y1-ca    0.0      117.22\n\n'
+            'DIHE\nM1-Y1-ca-c3    3       0.00       0.00   3.0\n')
+        self.assertEqual(missing_constants(site), ['Y3-M1-Y1', 'Y3-M1-Y2'])
+        with self.assertRaisesRegex(ValueError, 'Y3-M1-Y1: 0.00 .*negative constant'):
+            check_region_frcmod(site)
 
     def test_missing_full_system_terms_rejected_before_update(self):
         for line, error in [('M1-Y2 0 0', 'donor bonds'), ('M2-Y1-c  0 0', 'angles')]:

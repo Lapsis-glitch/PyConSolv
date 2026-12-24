@@ -2,7 +2,7 @@ from pathlib import Path
 
 from ..ConfGen import PyConSolv, restore_directory
 from .fragmenting import Fragmentor
-from .frcmod_merge import merge_fragment_frcmod
+from .frcmod_merge import check_region_frcmod, merge_fragment_frcmod
 
 
 # Setup formats this just like the normal ORCA optimization template.
@@ -136,6 +136,7 @@ class Task:
             if not model.MCPB_setup_step(use_qm=True):
                 return 0
             model.restarter.write('mcpb')
+        check_region_frcmod(folder / 'MCPB_setup')
 
         self.conf.fragment_full = True
         self.conf.checkRestart()

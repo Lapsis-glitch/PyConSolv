@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from .. import __version__
 from ..ConfGen import PyConSolv
 from ..interfaces.fftk import parseOrcaHessian
+from .frcmod_merge import check_region_frcmod
 from .headless import write_charges
 from .qm_backend import dispersion, pyscf_settings, pyscf_version
 from .inputparser import XYZ
@@ -265,6 +266,11 @@ def _assemble(path, root, job, args, options, md):
         order = json.loads((folder / 'order.json').read_text())
         if sorted(order) != list(range(len(region.indices))):
             raise ValueError('Invalid regional atom order')
+        if args.forcefield == 'amber':
+            try:
+                check_region_frcmod(folder / 'MCPB_setup')
+            except ValueError as exc:
+                raise ValueError(f'{folder.parent.name}: {exc}') from exc
         conf.regional_models.append((folder, [region.indices[i] for i in order]))
         fitted.append((region, order, folder / 'orca_calculations/freq/orca_freq.molden.chg',
                        spec['qm']['charge']))

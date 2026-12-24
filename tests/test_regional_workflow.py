@@ -216,9 +216,21 @@ class TestIndependent(unittest.TestCase):
         self.assertEqual(sites[0][1][:2], [0, None])
         self.assertEqual(sites[1][1][0], 1)
 
-    def test_amber_workers_to_final_mol2(self):
-        # Supply vendor-shaped outputs, retaining the actual PyConSolv map,
-        # MCPB command routing, FCHK conversion and charge transfer.
+    def test_warning_for_zero_constants(self):
+        conf = PyConSolv(str(self.source), headless={})
+        self.assertTrue(conf.setup())
+        (self.root / 'MCPB_setup/LIG_mcpbpy.frcmod').write_text(
+            'BOND\nM1-Y1   28.7    2.0732\n\nANGL\nM1-Y1-ca    51.03     119.93\nY3-M1-Y1   0.00    139.26\n')
+        stream = StringIO()
+        with (patch.object(conf, 'MCPB_setup_step', return_value=1), redirect_stdout(stream),
+              patch.object(conf, 'MCPB_finalize', return_value=1) as finalize):
+            self.assertTrue(conf.MCPB_script())
+        finalize.assert_called_once()
+        self.assertIn('No force constant for Y3-M1-Y1.', stream.getvalue())
+
+    def amber_tools(self, constant=187.5):
+        """Supply vendor-shaped outputs, retaining the actual PyConSolv map,
+        MCPB command routing, FCHK conversion and charge transfer."""
         tools = {'orca': _ORCA, 'Multiwfn': _MULTIWFN,
                  'orca_2mkl': 'open(sys.argv[1]+".molden.input","w").write("test")',
                  'parmchk2': 'Path(sys.argv[sys.argv.index("-o")+1]).write_text("remark")',
@@ -231,7 +243,7 @@ with mol2.open('w') as stream:
         if line.startswith('HETATM'):
             print(i, line[12:16].strip(), line[30:54], 'c3 1 LIG 0.0000', file=stream)
     print('@<TRIPOS>BOND', file=stream)
-""", 'MCPB.py': """
+""", 'MCPB.py': f'CONSTANT = {constant}' + """
 step = sys.argv[-1]
 n = int(Path('input.xyz').read_text().splitlines()[0])
 links = [tuple(int(v)+1 for v in row.split()[::2])
@@ -252,7 +264,7 @@ elif step in ('2','2b'):
     with Path('LIG_mcpbpy.frcmod').open('w') as out:
         print('BOND',file=out)
         for i,j in links:
-            print(types[i]+'-'+types[j], 187.5 if n == 14 else 0, '2.0', file=out)
+            print(types[i]+'-'+types[j], CONSTANT if n == 14 else 0, '2.0', file=out)
         print('ANGL',file=out)
 else:
     assert step == '4' and n == 50
@@ -262,6 +274,17 @@ else:
             exe = self.root / name
             exe.write_text(f'#!{sys.executable}\nimport sys\nfrom pathlib import Path\n' + script)
             exe.chmod(0o700)
+
+    def test_zero_constant_stops_before_the_full_calculation(self):
+        self.amber_tools(constant=0.0)
+        with (patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'],
+                         PYTHONPATH=src_root()), patch('PyConSolv.pyconsolv.postprocess')):
+            self.fail_with(self.run_args + ['--engine', 'openmm'], 'site-001: Invalid fragment parameters for M1-Y1')
+        self.assertTrue((self.regions / 'site-002/regional/order.json').is_file())
+        self.assertFalse(list(self.root.glob('orca_calculations/*/*.gbw')))
+
+    def test_amber_workers_to_final_mol2(self):
+        self.amber_tools()
         charges = [0.] * 50
         charges[6:30] = [-.12, .06, .06] * 8
         self.config.update(mm_charges=charges)

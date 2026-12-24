@@ -48,6 +48,34 @@ def _metal_terms(lines):
                 yield i, types, match[2]
 
 
+def _constants(types, values):
+    """Force constant and equilibrium value of a metal term, which must both be positive."""
+    numbers = tuple(map(float, values.split()[:2]))
+    if (len(numbers) != 2 or not all(math.isfinite(x) and x > 0 for x in numbers)
+            or (len(types) == 3 and numbers[1] > 180)):
+        raise ValueError(f'Invalid fragment parameters for {"-".join(types)}: {values}. MCPB.py writes zero if the '
+                         'Hessian gives a negative constant. Check the geometry of the fragment or enlarge it.')
+    return numbers
+
+
+def _site_terms(directory):
+    """Metal bonds and angles of an MCPB job, without the self-angles from duplicate LINK records."""
+    for _, types, values in _metal_terms((Path(directory) / 'LIG_mcpbpy.frcmod').read_text().splitlines()):
+        if len(types) == 2 or types[0] != types[2] or not types[0].startswith(('M', 'Y')):
+            yield types, values
+
+
+def check_region_frcmod(directory):
+    """Refuse unusable metal terms of a region before the QM calculation of the full system."""
+    for types, values in _site_terms(directory):
+        _constants(types, values)
+
+
+def missing_constants(directory):
+    """Metal terms to which MCPB.py gave no force constant, so that nothing holds them."""
+    return ['-'.join(types) for types, values in _site_terms(directory) if float(values.split()[0]) <= 0]
+
+
 def _elements(directory, size):
     """Check chemical identity when the job contains the original QM geometry."""
     xyz = directory / 'input.xyz'
@@ -113,10 +141,7 @@ def merge_regions_frcmod(regions, full_dir: Path):
             key = min(key, key[::-1])
             if len(key) == 3 and key[0] == key[2] and key[0] in covered_sites:
                 continue  # spurious self-angle from duplicate MCPB LINK records
-            numbers = tuple(map(float, values.split()[:2]))
-            if (len(numbers) != 2 or not all(math.isfinite(x) and x > 0 for x in numbers)
-                    or (len(key) == 3 and numbers[1] > 180)):
-                raise ValueError(f'Invalid fragment parameters for {"-".join(key)}: {values}')
+            numbers = _constants(key, values)
             if key in parameters and tuple(map(float, parameters[key].split()[:2])) != numbers:
                 raise ValueError(f'Conflicting fragment parameters for {"-".join(key)}')
             parameters[key] = values

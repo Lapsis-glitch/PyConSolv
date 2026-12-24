@@ -92,4 +92,6 @@ Each capped model requires a charge and multiplicity. For a common default, pass
 
 Site outputs live under `regions/site-001/regional`, `regions/site-002/regional` and so on. The zero-based `order.json` maps each reordered QM row back to its capped XYZ row. The full-system AMBER or CHARMM assembly maps these rows into the final topology and discards cap atoms. Check the [scheduler, retry and cache details](jobs.md) before submitting large calculations.
 
+MCPB.py writes a force constant of zero where the Hessian of a region gives a negative one, for example for the angle between iodide and a chelating ligand at copper(I). The workflow then stops before the calculation of the full structure and names the region and the term. Enlarge this region or check its geometry. The other regions are kept. A job without regions prints a warning instead and goes on. Nothing holds such an angle in a simulation.
+
 Repeat the command in the same directory to resume. After full assembly starts, keep the same structure, region definitions, program versions, force field and calculation options. Use a clean directory for changed chemistry. One controller owns a job directory at a time.

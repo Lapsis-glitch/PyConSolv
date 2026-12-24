@@ -628,6 +628,12 @@ class PyConSolv:
             from .misc.frcmod_merge import merge_regions_frcmod
             sites = [(folder / 'MCPB_setup', ids) for folder, ids in self._mapped_regions()]
             merge_regions_frcmod(sites, Path(self.MCPB))
+        elif self.hasMetal and not self.fragment_full:
+            from .misc.frcmod_merge import missing_constants
+            free = missing_constants(self.MCPB)
+            if free:
+                print(Color.RED + f'No force constant for {", ".join(free)}. The Hessian gave a negative value, so '
+                      'nothing holds these terms. Check the geometry at the metal in every simulation.' + Color.END)
         return self.MCPB_finalize()
 
     def MCPB_setup_step(self, use_qm: bool = True):
