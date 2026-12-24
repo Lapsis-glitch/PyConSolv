@@ -30,7 +30,7 @@ from PyConSolv.ensemble.optimizer import Internal
 from PyConSolv.ensemble.search import Numberings, Organic
 from PyConSolv.ensemble.surface import BOHR
 from PyConSolv.refinement import explicit, quench
-from PyConSolv.refinement.topology import atom_order, balanced, fitting, misfit, read, strained
+from PyConSolv.refinement.topology import atom_order, balanced, compared, fitting, metal_bonds, misfit, read
 
 TESTS = Path(__file__).parent
 FILES = TESTS / "Testfiles" / "complexes"
@@ -882,7 +882,8 @@ def test_calixarene_and_its_topology():
     assert system.settling == 25 * 252
     order = atom_order(system, topology)
     assert sorted(order) == list(range(252)) and misfit(system, topology, order, system.reference) < 10
-    assert strained(system, topology, order, system.reference[None]) == []
+    rows = compared(system, topology, order, system.reference[None])
+    assert len(rows) == 3 and all(abs(r["simulation"] - r["topology"]) < 0.1 for r in rows)
     (fit,) = fitting(system, ComplexIdentity(system), topology, [system.reference])
     assert np.array_equal(fit, system.reference)
 
@@ -1098,7 +1099,9 @@ def test_random_starts_have_the_arrangement_of_the_topology(tmp_path):
     system = five()
     write_topology(system, tmp_path / "five.prmtop")
     (tmp_path / "run").mkdir()
-    settings = dict(seed=1, groups=3, solvent="water", temperature=298.15, hottest=600.0)
+    settings = dict(
+        seed=1, groups=3, solvent="water", temperature=298.15, hottest=600.0, correct_lengths=True
+    )
     prepare = partial(explicit._prepare, tmp_path / "run", system, [system.reference], settings)
     job = prepare(tmp_path / "five.prmtop")
     starts = np.load(tmp_path / "run" / "starts.npy")[:, np.argsort(job["order"])]
@@ -1120,6 +1123,7 @@ def test_conformers_that_do_not_fit_get_no_population(monkeypatch, tmp_path):
     monkeypatch.setattr(explicit, "load", lambda folder: (frames, mixing))
     (tmp_path / "explicit").mkdir()
     (tmp_path / "explicit" / "job.json").write_text(json.dumps(dict(order=order.tolist())))
+    np.savez(tmp_path / "explicit" / "restart.npz", blocks=1)  # as from an earlier version
     known = [dict(id="lowest", energy=0.0, x=trans), dict(id="own", energy=2.0, x=x)]
     args = tmp_path, system, identity, known
     text = explicit.weigh(*args, solvent="water", nanoseconds=1.0, optimizer=None, topology=topology)["text"]
@@ -1127,6 +1131,7 @@ def test_conformers_that_do_not_fit_get_no_population(monkeypatch, tmp_path):
     assert result["misfits"] == ["lowest"] and "does not fit 1 of 2 conformers" in text
     assert [(s["conformers"], s["population"]) for s in result["states"]] == [(["own"], 1.0)]
     assert result["states"][0]["implicit_weight"] == 1 and result["covered"] == 1
+    assert all(r["equilibrium"] == r["topology"] for r in result["metal_bonds"])
     assert (tmp_path / "explicit.xyz").read_text().splitlines()[1] == "100.00% own"
 
 
@@ -1173,8 +1178,10 @@ def test_strained_bonds_to_the_metal_are_named(monkeypatch, tmp_path):
     frames, away = x + noise, x[chlorine] - x[metal]
     frames[:, 10:, :, chlorine] -= 0.15 * away / np.linalg.norm(away)
     (tmp_path / "explicit").mkdir()
-    job = dict(order=atom_order(system, topology).tolist())
-    (tmp_path / "explicit" / "job.json").write_text(json.dumps(job))
+    order = atom_order(system, topology)
+    (tmp_path / "explicit" / "job.json").write_text(json.dumps(dict(order=order.tolist())))
+    _, wanted = metal_bonds(system, topology, order)
+    np.savez(tmp_path / "explicit" / "restart.npz", lengths=(wanted + 0.2) / 10)
     mixing = dict(round_trips=5, closest_copies=9.0, nanoseconds=1.0, acceptance=[])
     monkeypatch.setattr(explicit, "simulate", lambda *a, **k: None)
     args = tmp_path, system, ComplexIdentity(system), [dict(id="a", energy=0.0, x=x)]
@@ -1182,20 +1189,26 @@ def test_strained_bonds_to_the_metal_are_named(monkeypatch, tmp_path):
         monkeypatch.setattr(explicit, "load", lambda folder: (data, mixing))
         run = partial(explicit.weigh, solvent="water", nanoseconds=1.0, optimizer=None, topology=topology)
         text = run(*args)["text"]
-        rows = json.loads((tmp_path / "explicit.json").read_text())["strained"]
-        assert len(rows) == count == text.count("instead of")
-        if count:
-            assert rows[0]["bond"] == f"Pt{metal + 1}-Cl{chlorine + 1}"
-            assert rows[0]["simulation"] - rows[0]["topology"] == pytest.approx(-0.15, abs=0.04)
+        rows = json.loads((tmp_path / "explicit.json").read_text())["metal_bonds"]
+        assert len(rows) == 4 and text.count("instead of") == count
+        assert all(r["equilibrium"] - r["topology"] == pytest.approx(0.2, abs=2e-3) for r in rows)
+        off = {r["bond"]: r["simulation"] - r["topology"] for r in rows}
+        assert off.pop(f"Pt{metal + 1}-Cl{chlorine + 1}") == pytest.approx(-0.15 * count, abs=0.04)
+        assert max(map(abs, off.values())) < 0.05
 
 
 def test_simulation_uses_the_order_of_the_topology(tmp_path):
     system = Complex(load_complex(shuffled(tmp_path)))
     folder = tmp_path / "run"
     folder.mkdir()
-    settings = dict(seed=1, groups=1, solvent="water", temperature=298.15, hottest=600.0)
+    settings = dict(
+        seed=1, groups=1, solvent="water", temperature=298.15, hottest=600.0, correct_lengths=True
+    )
     job = explicit._prepare(folder, system, [system.reference], settings, REFERENCE / "LIG_dry.prmtop")
     numbers, _, terms = read(folder / job["solute"])
+    (metal,) = np.flatnonzero(np.array(numbers) == 78)
+    lengths = {tuple(b): r for b, r in zip(terms["BOND"][0].tolist(), terms["BOND"][2]) if metal in b}
+    assert {(i, j): 10 * r for i, j, r in job["lengths"]} == pytest.approx(lengths) and len(lengths) == 4
     starts = np.load(folder / "starts.npy")
     assert starts.shape == (explicit.LEVELS, 11, 3)
     assert np.allclose(starts[0], system.reference[job["order"]])
@@ -1210,6 +1223,10 @@ def test_simulation_uses_the_order_of_the_topology(tmp_path):
     assert np.allclose(x[0, 0, 0], system.reference, atol=1e-5)
     with pytest.raises(ValueError, match="needs an AMBER topology"):
         explicit.simulate(folder, system, [system.reference])
+    (other := tmp_path / "as-it-is").mkdir()
+    settings["correct_lengths"] = False
+    job = explicit._prepare(other, system, [system.reference], settings, REFERENCE / "LIG_dry.prmtop")
+    assert job["lengths"] == []
 
 
 def test_states_of_a_complex():

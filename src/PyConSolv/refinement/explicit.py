@@ -41,7 +41,16 @@ from PyConSolv.ensemble.workflow import Options, _atomic, _lock
 from PyConSolv.sampling.molecule import wrap
 from .gaff import _bonds, parametrize
 from .quench import MOST, averages, minima, quench
-from .topology import WRONG, atom_order, balanced, fitting, misfit, renumberings, strained
+from .topology import (
+    WRONG,
+    atom_order,
+    balanced,
+    compared,
+    fitting,
+    metal_bonds,
+    misfit,
+    renumberings,
+)
 
 # SMILES for GAFF2 and density in g/mL at 298 K. Water is TIP3P.
 SOLVENTS = {
@@ -63,6 +72,7 @@ STRIDE, FRAMES = 250, 1000  # steps of 4 fs between frames, frames per file
 LEAST = 0.005  # share of a torsion that a well needs
 PORTION = 2**21  # numberings times structures that are compared at once
 ROOM = 40.0  # degrees by which the axis of a crowded biaryl can turn freely
+STRAINED = 0.1  # angstrom by which the mean length of a bond to a metal may differ from the topology
 WORKER = Path(__file__).with_name("explicit_worker.py")
 CODE = ("explicit", "explicit_worker", "gaff", "topology")  # what a simulation depends on
 
@@ -291,13 +301,16 @@ def simulate(
     platform="auto",
     python=None,
     topology=None,
+    correct_lengths=True,
 ):
     """Run or continue a simulation in folder. starts are geometries in angstrom, best ones first.
 
     The first group of copies starts from the best ones, the others from random embedded structures,
     so that agreement between the groups shows convergence. topology is an AMBER topology of the
     solute alone, which takes the place of GAFF2. Metal complexes need one. There, starts should hold
-    all conformers, because they show how far a ligand with a double bond to the metal can turn.
+    all conformers, because they show how far a ligand with a double bond to the metal can turn. Other
+    equilibrium values then give the bonds to the metal the lengths in the topology as mean lengths,
+    unless correct_lengths is False.
     """
     if topology is None and isinstance(system, Complex):
         raise ValueError("A metal complex needs an AMBER topology, for example LIG_dry.prmtop")
@@ -322,13 +335,15 @@ def simulate(
         code=[digest(Path(__file__).with_name(f"{name}.py")) for name in CODE],
     )
     if topology:
-        settings["topology"] = digest(topology)
+        settings.update(topology=digest(topology), correct_lengths=correct_lengths)
     # The length is not part of the settings, so that a finished run can be extended.
     blocks = int(np.ceil(nanoseconds * 1e6 / 4 / STRIDE / FRAMES))
     finished = (folder / f"block-{blocks - 1:04}.npz").exists()
     done = folder / "settings.json"
     if done.exists():
         old, new = json.loads(done.read_text()), json.loads(json.dumps(settings))
+        if topology:  # earlier versions never corrected the lengths
+            old.setdefault("correct_lengths", False)
         code = old.pop("code"), new.pop("code")
         if old != new:
             raise ValueError("Changed settings. Use a new directory.")
@@ -388,8 +403,12 @@ def _prepare(folder, system, starts, settings, topology=None, held=()):
     """Parametrize the solute and the solvent and lay out the box."""
     mol, copies, moved = system.mol, settings["groups"] * LEVELS, 0.0
     order = np.arange(mol.GetNumAtoms())  # atom of the molecule behind each atom of the topology
+    lengths = []
     if topology:
         order = atom_order(system, topology)
+        if settings["correct_lengths"]:
+            pairs, wanted = metal_bonds(system, topology, order)
+            lengths = [[*pair, length / 10] for pair, length in zip(pairs.tolist(), wanted.tolist())]
     rng = np.random.default_rng([settings["seed"], 4])
     random, wanted = [], max(copies, 40)
     for _ in range(50 * wanted):
@@ -445,6 +464,7 @@ def _prepare(folder, system, starts, settings, topology=None, held=()):
             if b.GetBondType() == Chem.BondType.DOUBLE
         ],
         held=[[*place[list(quartet)].tolist(), *rest] for quartet, *rest in held],
+        lengths=lengths,
         temperature=settings["temperature"],
         stride=STRIDE,
         frames=FRAMES,
@@ -699,7 +719,10 @@ def weigh(
     result.update(solvent=solvent, misfits=misfits, **mixing)
     if settings.get("topology"):
         order = np.array(json.loads((root / "explicit" / "job.json").read_text())["order"])
-        result["strained"] = strained(system, settings["topology"], order, x[:, x.shape[1] // 5 :])
+        with np.load(root / "explicit" / "restart.npz") as last:
+            used = 10 * last["lengths"] if "lengths" in last else ()
+        later = x[:, x.shape[1] // 5 :]
+        result["metal_bonds"] = compared(system, settings["topology"], order, later, used)
     if optimizer and frames:
         optimizer = dict(optimizer, most=frames)
         result.update(quench(system, identity, x, conformers, optimizer, temperature=temperature))
@@ -727,10 +750,13 @@ def weigh(
             f". The topology does not fit {len(misfits)} of {len(conformers)} conformers at the metal, "
             "so their populations are not known"
         )
-    if result.get("strained"):
-        text += ". Bonds to the metal are not as long as in the topology (angstrom): " + ", ".join(
-            f"{r['bond']} {r['simulation']:.2f} instead of {r['topology']:.2f}" for r in result["strained"]
-        )
+    strained = [
+        f"{r['bond']} {r['simulation']:.2f} instead of {r['topology']:.2f}"
+        for r in result.get("metal_bonds", [])
+        if abs(r["simulation"] - r["topology"]) > STRAINED
+    ]
+    if strained:
+        text += ". Bonds to the metal are not as long as in the topology (angstrom): " + ", ".join(strained)
     if result["closest_copies"] < 4:
         text += ". Copies touched each other, so treat the result with care"
     keys = "solvent nanoseconds covered round_trips closest_copies".split()
@@ -827,7 +853,8 @@ def populations(
         options = Options(**source, refine=method, solvent=solvent, xtb=xtb)
         info = dict(backends.describe(method, options, system.elements), engine=engine(method))
         optimizer = dict(info=info, workers=workers, timeout=timeout)
-        ends = minima(system, [c["x"] for c in conformers], **optimizer, frames=False)
+        geometries = [c["x"] for c in conformers]
+        ends = minima(system, geometries, **optimizer, frames=False, identity=identity)
         lost = [c["id"] for c, end in zip(conformers, ends) if "x" not in end]
         if lost:
             raise RuntimeError(f"GFN2 could not optimize these structures: {', '.join(lost)}")

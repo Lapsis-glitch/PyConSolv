@@ -37,6 +37,9 @@ DALTON_PER_NM3 = 1.66053907e-3  # in g/mL
 CELL = dict(minimize=300, melt=10000, compress=5000, relax=15000, samples=40)
 # The same for the full box, and the number of tries, 50 steps apart, to stop at the mean volume.
 BOX = dict(minimize=500, heat=10000, relax=20000, samples=100, tries=400)
+# Rounds of settle(), and samples of the bond lengths in each, 250 steps apart.
+LENGTHS = dict(rounds=8, samples=10)
+FURTHEST = 0.1  # nm by which settle() may shift an equilibrium length
 
 
 # Parameters ----------------------------------------------------------------------------------
@@ -310,6 +313,39 @@ def insert(solutes, solvent, box):
     return solvent[keep]
 
 
+def with_lengths(solute, wanted, lengths):
+    """The solute with other equilibrium lengths (nm) for the bonds in wanted."""
+    new = {frozenset(pair): float(length) for (*pair, _), length in zip(wanted, lengths, strict=True)}
+    bonds = [(i, j, new.get(frozenset((i, j)), length), k) for i, j, length, k in solute["bonds"]]
+    return dict(solute, bonds=bonds)
+
+
+def settle(run, solute, copies, wanted):
+    """Shift the equilibrium lengths of these bonds until their mean lengths in solution are as wanted.
+
+    wanted has two atoms and a length for each bond. The non-bonded forces pull on these bonds, too.
+    Without a shift, a bond to a metal can be some tenths of an angstrom too short. Returns the new
+    equilibrium lengths in nm.
+    """
+    atoms, force = len(solute["mass"]), run.forces["bond"]
+    i, j = np.array([pair for *pair, _ in wanted]).T
+    target = np.array([length for *_, length in wanted])
+    lengths = target.copy()
+    for _ in range(LENGTHS["rounds"]):
+        mean = np.zeros(len(wanted))
+        for _ in range(LENGTHS["samples"]):
+            run.integrator.step(250)
+            x = run.positions()[: copies * atoms].reshape(copies, atoms, 3)
+            mean += np.linalg.norm(x[:, i] - x[:, j], axis=-1).mean(axis=0) / LENGTHS["samples"]
+        lengths = np.clip(lengths + target - mean, target - FURTHEST, target + FURTHEST)
+        bonds = with_lengths(solute, wanted, lengths)["bonds"]
+        for c in range(copies):
+            for n, (a, b, length, k) in enumerate(bonds):
+                force.setBondParameters(c * len(bonds) + n, c * atoms + a, c * atoms + b, length, k)
+        force.updateParametersInContext(run.context)
+    return lengths
+
+
 def equilibrate(solute, solvent, geometry, job, starts, properties):
     """Build the full box and bring it to temperature and density."""
     rng = np.random.default_rng([job["seed"], 2])
@@ -341,6 +377,7 @@ def equilibrate(solute, solvent, geometry, job, starts, properties):
     run.integrator.step(BOX["heat"])
     run.integrator.setFriction(1.0)
     run.integrator.setStepSize(0.004)
+    lengths = settle(run, solute, copies, job["lengths"]) if job["lengths"] else []
     run.integrator.step(BOX["relax"])
     volumes = []
     for _ in range(BOX["samples"]):
@@ -361,6 +398,7 @@ def equilibrate(solute, solvent, geometry, job, starts, properties):
         anchors=(cells[:copies] + 0.5) * box / shape,
         slot=np.arange(copies) % len(job["ladder"]),
         blocks=0,
+        lengths=np.array(lengths),
         solvent_density=density,
         molecules=count,
         density=(copies * sum(solute["mass"]) + count * sum(solvent["mass"]))
@@ -529,6 +567,7 @@ def main(folder):
         state["platform"] = properties[0].getName()
         save(restart, **state)
         print(f"{len(state['x'])} atoms, density {state['density']:.3f} g/mL", flush=True)
+    solute = with_lengths(solute, job["lengths"], state["lengths"])
     produce(root, solute, solvent, job, state, properties)
 
 

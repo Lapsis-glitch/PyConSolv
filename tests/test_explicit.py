@@ -419,6 +419,17 @@ def test_finished_simulations_can_be_analysed_with_new_code(monkeypatch, tmp_pat
     with pytest.raises(ValueError, match="Another version"):
         run()
 
+    # Earlier versions did not correct bond lengths at the metal and had no such setting.
+    (topology := tmp_path / "solute.prmtop").touch()
+    run = lambda **options: explicit.simulate(tmp_path / "b", system, [x], topology=topology, nanoseconds=1.0, **options)
+    assert run(correct_lengths=False)["blocks"] == 1
+    settings = json.loads((tmp_path / "b" / "settings.json").read_text())
+    assert settings.pop("correct_lengths") is False
+    (tmp_path / "b" / "settings.json").write_text(json.dumps(settings))
+    assert run(correct_lengths=False)["blocks"] == 1 and len(started) == 2
+    with pytest.raises(ValueError, match="Changed settings"):
+        run()
+
 
 def test_symmetric_ligands_do_not_need_much_memory():
     """Three phenyl groups can be numbered in 48 ways, or 96 with mirror images."""
@@ -618,12 +629,59 @@ def test_held_torsions_let_go_of_straight_ligands(worker, bend):
     assert bend < 179 or energy < 0.01 * full
 
 
-def test_short_run_and_restart(worker, tmp_path, monkeypatch):
+def test_bonds_reach_their_mean_lengths(worker, monkeypatch):
+    """Other forces pull on a soft bond, such as one to a metal. Its equilibrium length makes up for them."""
+    solute, bond = worker.amber(FILES / "glycol.prmtop"), (0, 1)
+    soft = [(i, j, r, 30000.0 if {i, j} == {*bond} else k) for i, j, r, k in solute["bonds"]]
+    solute = dict(solute, bonds=soft)
+    ((before, wanted),) = [(r, r + 0.02) for i, j, r, _ in soft if {i, j} == {*bond}]
+    system, forces, owner = worker.compose(solute, 2, dict(solute), 0, [6.0] * 3)
+    forces["nonbonded"].setNonbondedMethod(forces["nonbonded"].NoCutoff)  # much faster here
+    crd = worker.app.AmberInpcrdFile(str(FILES / "glycol.inpcrd")).positions
+    x, places = np.array(crd.value_in_unit(worker.unit.nanometer)), ([1.5] * 3, [4.5] * 3)
+    for c, place in enumerate(places):
+        forces["anchor"].addParticle(c * 10, place)
+    x = np.concatenate([x - x[0] + place for place in places])
+    job = dict(temperature=298.15)
+    platform = worker.mm.Platform.getPlatformByName("Reference"), {}
+    run = worker.Simulation(system, forces, owner, job, 0.002, 1.0, 1, platform)
+    run.context.setPositions(x)
+    run.integrator.step(500)
+
+    def mean():
+        total = []
+        for _ in range(200):
+            run.integrator.step(25)
+            y = run.positions().reshape(2, 10, 3)
+            total.append(np.linalg.norm(y[:, bond[0]] - y[:, bond[1]], axis=1))
+        return np.mean(total, axis=0)
+
+    assert abs(mean().mean() - before) > 0.003  # the topology alone does not give its own length
+    (length,) = worker.settle(run, solute, 2, [[*bond, wanted]])
+    assert mean() == pytest.approx([wanted] * 2, abs=0.004)
+    other = worker.with_lengths(solute, [[*bond[::-1], wanted]], [length])
+    assert [b for b in other["bonds"] if b not in soft] == [(*bond, pytest.approx(length), 30000.0)]
+    monkeypatch.setattr(worker, "FURTHEST", 0.001)
+    (length,) = worker.settle(run, solute, 2, [[*bond, wanted + 0.05]])
+    assert abs(length - wanted - 0.05) == pytest.approx(0.001)
+
+
+@pytest.mark.parametrize("lengths", [[], [[0, 1, 0.17]]])
+def test_short_run_and_restart(worker, tmp_path, monkeypatch, lengths):
     monkeypatch.setenv("OPENMM_CPU_THREADS", "2")
     quick = dict(minimize=10, melt=50, compress=50, relax=50, heat=50, samples=1, tries=1)
     for steps in (worker.CELL, worker.BOX):
         for key in steps:
             monkeypatch.setitem(steps, key, quick[key])
+    monkeypatch.setitem(worker.LENGTHS, "rounds", 1)
+    used, compose = [], worker.compose
+
+    def recorded(solute, copies, *rest, **settings):
+        if copies:
+            used.append({b[:2]: b[2] for b in solute["bonds"]})
+        return compose(solute, copies, *rest, **settings)
+
+    monkeypatch.setattr(worker, "compose", recorded)
     for end in ("prmtop", "inpcrd"):
         shutil.copy(FILES / f"glycol.{end}", tmp_path / f"solute.{end}")
     mol = Chem.AddHs(Chem.MolFromSmiles("OCCO"))
@@ -631,8 +689,8 @@ def test_short_run_and_restart(worker, tmp_path, monkeypatch):
     np.save(tmp_path / "starts.npy", [c.GetPositions() for c in mol.GetConformers()])
     job = dict(
         solute="solute.prmtop", solvent="", density=0.997, spacing=2.1, lattice=[3, 1, 1],
-        ladder=[1.0, 0.7, 0.4], anchor=1, rigid=[], held=[], temperature=298.15, stride=10,
-        frames=6, blocks=1, seed=5, platform="auto",
+        ladder=[1.0, 0.7, 0.4], anchor=1, rigid=[], held=[], lengths=lengths, temperature=298.15,
+        stride=10, frames=6, blocks=1, seed=5, platform="auto",
     )  # fmt: skip
     (tmp_path / "job.json").write_text(json.dumps(job))
     worker.main(tmp_path)
@@ -648,4 +706,10 @@ def test_short_run_and_restart(worker, tmp_path, monkeypatch):
     worker.main(tmp_path)
     second = np.load(tmp_path / "block-0001.npz")
     assert not np.allclose(second["x"][0], first["x"][-1])
-    assert np.load(tmp_path / "restart.npz")["blocks"] == 2
+    last = np.load(tmp_path / "restart.npz")
+    assert last["blocks"] == 2 and len(last["lengths"]) == len(lengths)
+    # The box is built with the lengths of the topology, all parts of the run with the new ones.
+    built, *runs = used
+    assert len(runs) == 3 and runs[0] == runs[1] == runs[2]
+    changed = {pair: length for pair, length in runs[0].items() if length != built[pair]}
+    assert changed == {(0, 1): length for length in last["lengths"]}

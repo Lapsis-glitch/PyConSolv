@@ -15,7 +15,6 @@ from PyConSolv.ensemble.complexes import ComplexIdentity
 CHARGE = 18.2223  # unit of the charges in the file
 MOST = 100000  # assignments of equivalent atoms to compare
 WRONG = 35.0  # degrees by which an angle at a metal or its donors may differ in topology and complex
-STRAINED = 0.1  # angstrom by which the mean length of a bond to a metal may differ from the topology
 
 
 class Rearranged(ValueError):
@@ -225,21 +224,27 @@ def misfit(system, path, order, x):
     return np.degrees(np.abs(off)).max(axis=-1, initial=0.0).T
 
 
-def strained(system, path, order, x):
-    """Bonds to the metals whose mean length in the structures x is far from that in the topology.
+def metal_bonds(system, path, order):
+    """Atoms of the bonds to a metal, numbered as in the topology, and their lengths there in angstrom."""
+    pairs, _, lengths = read(path)[2]["BOND"]
+    chosen = np.isin(order[pairs], list(system.metals)).any(axis=1)
+    return pairs[chosen], lengths[chosen]
 
-    MCPB.py takes the lengths from a QM geometry. In a simulation, the non-bonded forces between the
-    ligands act on these bonds in addition.
+
+def compared(system, path, order, x, equilibrium=()):
+    """Every bond to a metal with its length in the topology and its mean length in the structures x.
+
+    equilibrium has the equilibrium lengths that the simulation used, if they were others.
     """
-    _, _, terms = read(path)
+    pairs, lengths = metal_bonds(system, path, order)
+    used = equilibrium if len(equilibrium) else lengths
     rows = []
-    for pair, length in zip(order[terms["BOND"][0]].tolist(), terms["BOND"][2].tolist()):
-        if set(pair) & set(system.metals):
-            i, j = sorted(pair, key=lambda a: a not in system.metals)
-            mean = float(np.linalg.norm(x[..., i, :] - x[..., j, :], axis=-1).mean())
-            if abs(mean - length) > STRAINED:
-                name = f"{system.elements[i]}{i + 1}-{system.elements[j]}{j + 1}"
-                rows.append(dict(bond=name, topology=round(length, 3), simulation=round(mean, 3)))
+    for pair, length, own in zip(order[pairs].tolist(), lengths.tolist(), used):
+        i, j = sorted(pair, key=lambda a: a not in system.metals)
+        mean = np.linalg.norm(x[..., i, :] - x[..., j, :], axis=-1).mean()
+        row = dict(topology=length, simulation=float(mean), equilibrium=float(own))
+        name = f"{system.elements[i]}{i + 1}-{system.elements[j]}{j + 1}"
+        rows.append(dict(bond=name, **{k: round(v, 3) for k, v in row.items()}))
     return rows
 
 
