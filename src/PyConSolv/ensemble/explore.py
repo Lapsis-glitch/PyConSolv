@@ -17,6 +17,7 @@ Units: angstrom, kcal/mol, radians.
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 import multiprocessing
 import os
@@ -60,8 +61,10 @@ LEFT = np.radians(40)  # a start with a torsion that changed by more has relaxed
 # RMSD are those for two equal conformers, and the ends of groups such as CH3 may be this far apart, in
 # angstrom. In 971 recorded optimizations of four complexes, this saved 15 to 27% of the evaluations on
 # known minima compared with a test of the present structure, and it ended none of the 495 that led to a
-# new one. Without the limit for the ends, searches missed minima that differ by the turn of a methyl
-# group.
+# new one. A harder test took all minima but its own as known for each of 298 optimizations of a nickel
+# and a palladium complex. 21 of them then ended at another minimum, but each of the 18 low minima was
+# still reached by others. Conditions that avoid half of these cases take 10% more evaluations. Without
+# the limit for the ends, searches missed minima that differ by the turn of a methyl group.
 SAME_END = 0.5
 # They also end if they stay too high. After a step that promises to lower the energy by p kcal/mol,
 # it fell by less than this factor times the square root of p in 99% of 4,900 recorded steps. None of
@@ -142,6 +145,38 @@ def _start(system, info, timeout, known=None):
         surface=lambda: open_surface(info, system.elements, timeout),
         transfer=known and Transfer(system.internal(known[0]), *known, system.contact_hessian),
     )
+
+
+@contextmanager
+def started(workers, *start):
+    """A pool of workers that have called _start. All of them end at once if anything goes wrong."""
+    pool = ProcessPoolExecutor(workers, initializer=_start, initargs=start)
+    try:
+        yield pool
+    except BaseException:
+        _end(pool)
+        raise
+    pool.shutdown()
+
+
+def _end(pool):
+    """End a pool without waiting for its jobs.
+
+    Python 3.10 waits forever if the workers of a pool end while it sends them a large job, after
+    Ctrl+C or because the system has killed one of them for lack of memory. Its thread is stuck then
+    in a pipe that nobody reads, until the reading end in this process is closed as well.
+    """
+    workers, queue, thread = pool._processes, pool._call_queue, pool._executor_manager_thread
+    pool.shutdown(wait=False, cancel_futures=True)
+    if thread is None:  # it never had a job
+        return
+    queue._reader.close()
+    for stop in ("terminate", "kill"):  # the first one also ends the programs that a worker has started
+        for worker in list(workers.values()):
+            getattr(worker, stop)()
+        thread.join(5)
+        if not thread.is_alive():
+            return
 
 
 def _settle(job, limit=np.inf):
@@ -682,7 +717,7 @@ class Explorer:
             usable = {k: v for k, v in usable.items() if v[0] != "place"}
         if not Contacts(system).pairs:
             usable = {k: v for k, v in usable.items() if v[0] != "contact"}
-        if not len(system.reachable):
+        if not (system.reachable and system.new_bonds):
             usable.pop("pull", None)
         self.operators = {
             k: dict(proposals=0, found=0, cost=0.0)
@@ -1387,7 +1422,7 @@ def _input_minimum(system, info, timeout, record):
     x = np.asarray(system.input_xyz).tolist()
 
     def run():
-        with ProcessPoolExecutor(1, initializer=_start, initargs=(system, info, timeout)) as pool:
+        with started(1, system, info, timeout) as pool:
             row = pool.submit(_minimum, x).result()
         if "crash" in row:
             raise RuntimeError(f"The optimization of the input failed. {row['crash']}")
@@ -1402,9 +1437,7 @@ def _known_hessian(system, info, workers, timeout, x, record):
     jobs = [(x.tolist(), atom) for atom in range(len(x))]
 
     def run():
-        with ProcessPoolExecutor(
-            workers, initializer=_start, initargs=(system, info, timeout)
-        ) as pool:
+        with started(workers, system, info, timeout) as pool:
             rows = list(pool.map(_slopes, jobs))
         crashes = [row["crash"] for row in rows if isinstance(row, dict)]
         if crashes:
@@ -1443,19 +1476,13 @@ def explore(
                 hessian = _known_hessian(system, info, workers, timeout, x, record)
                 known = None if hessian is None else (x, hessian)
                 first = dict(first, evaluations=first["evaluations"] + 2 * x.size)
-    with ProcessPoolExecutor(
-        workers, initializer=_start, initargs=(system, info, timeout, known)
-    ) as pool:
+    with started(workers, system, info, timeout, known) as pool:
         state = Explorer(system, identity, seed, window, pool, record, operators)
         flexible = system.ring_freedom + system.sphere_freedom + len(system.q)
         # A quarter of the budget, but fewer starts if each of them may take more steps
         share = budget // 4 * Organic.settling // system.settling
         if first:
             state.begin(first)
-        try:
-            state.prepare(attempts or min(100 * max(1, flexible), max(16, share)))
-            state.search(budget, quiet)
-        except BaseException:
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
+        state.prepare(attempts or min(100 * max(1, flexible), max(16, share)))
+        state.search(budget, quiet)
     return state

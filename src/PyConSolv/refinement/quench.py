@@ -6,7 +6,6 @@ energy window of the search. Here, frames are optimized with the method of the s
 that they reach can be compared with its conformers, counted, and added to them.
 """
 
-from concurrent.futures import ProcessPoolExecutor
 import copy
 
 import numpy as np
@@ -91,9 +90,7 @@ def minima(system, geometries, info, workers, timeout, frames=True, identity=Non
     """
     if frames and identity is not None:  # the restraints of tidy() refer to the input
         geometries = [identity.oriented(x) for x in geometries]
-    with ProcessPoolExecutor(
-        workers, initializer=explore._start, initargs=(system, info, timeout)
-    ) as pool:
+    with explore.started(workers, system, info, timeout) as pool:
         work = _minimum_of_frame if frames else explore._minimum
         return [_accepted(end, identity) for end in pool.map(work, geometries, chunksize=4)]
 

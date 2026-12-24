@@ -427,8 +427,8 @@ class Complex(Organic):
 
     def __init__(self, mol, new_bonds=True):
         self.reference = self.given = x = mol.GetConformer().GetPositions()
-        self.new_bonds = new_bonds  # may free donor atoms bind to a metal?
-        self.accepted = [self.reference]  # structures whose contacts of free donor atoms are wanted
+        self.new_bonds = new_bonds  # may free donor atoms and C-H bonds bind to a metal?
+        self.accepted = [self.reference]  # structures whose additional bonds to a metal are wanted
         # The edges of the restraints slow the minimizer down. With 250 atoms it needs up to 6000 steps.
         self.settling = max(Organic.settling, 25 * mol.GetNumAtoms())
         self._places_of = {}  # see _arrangements
@@ -515,6 +515,7 @@ class Complex(Organic):
         plain = {h for h in light if self.elements[self._near(h)[0]] == "C"}
         path = Chem.GetDistanceMatrix(mol)
         self.reachable = [(m, h) for m in self.metals for h in sorted(plain) if path[m, h] > 2]
+        self.agostic_length = {m: radii[m] + TABLE.GetRcovalent("H") + PULL[2] for m in self.metals}
         self.marks += [
             q for q, fold in zip(self.torsions_held, self.fold) if fold == 2 and not plain & {*q}
         ]
@@ -915,21 +916,37 @@ class Complex(Organic):
         close = length < self.within - clear
         return list(zip(self.loose[close], length[close].tolist()))
 
-    def also_bound(self, x, clear=0.0):
-        """Free donor atoms that have bound to a metal, for the user. Atom numbers count from one.
+    def _bound_bonds(self, x, clear=0.0):
+        """The same for the hydrogen atoms of C-H bonds."""
+        if not self.reachable:
+            return []
+        m, h = np.transpose(self.reachable)
+        length = np.linalg.norm(x[m] - x[h], axis=1)
+        beyond = length - [self.agostic_length[metal] for metal in m]
+        return [(self.reachable[k], float(length[k])) for k in np.flatnonzero(beyond < PULL[2] - clear)]
 
-        Contacts of the input do not count, nor do neighbours of a donor, which are always close. clear
-        is by how many angstrom these bonds have to be shorter than the longest ones that count.
+    def also_bound(self, x, clear=0.0):
+        """Free donor atoms and C-H bonds that have bound to a metal, for the user.
+
+        Atom numbers count from one. Contacts of the input do not count, nor do neighbours of a donor,
+        which are always close. clear is by how many angstrom these bonds have to be shorter than the
+        longest ones that count.
         """
-        known = {(m, i) for given in self.accepted for (m, i), _ in self._bound_too(given)}
+
+        def bound(x, clear=0.0):
+            for (m, i), length in self._bound_too(x, clear) + self._bound_bonds(x, clear):
+                m, i = int(m), int(i)
+                yield (m, i if self.heavy[i] else self._near(i)[0]), m, i, length
+
+        known = {name for given in self.accepted for name, *_ in bound(given)}
         return [
             f"{self.elements[m]}{m + 1}-{self.elements[i]}{i + 1} {length:.2f}"
-            for (m, i), length in self._bound_too(np.asarray(x, dtype=float), clear)
-            if (m, i) not in known and not set(self._near(int(i))) & set(self.metals[int(m)])
+            for name, m, i, length in bound(np.asarray(x, dtype=float), clear)
+            if name not in known and not set(self._near(i)) & set(self.metals[m])
         ]
 
     def overbound(self, x, clear=0.0):
-        """Has a free donor atom bound to a metal although this is not wanted?"""
+        """Has a free donor atom or a C-H bond bound to a metal although this is not wanted?"""
         return not self.new_bonds and bool(self.also_bound(x, clear))
 
     def crowded(self, x):
@@ -1026,8 +1043,8 @@ class Complex(Organic):
         """
         out, (most, number, beyond) = [], PULL
         for metal in self.metals:
-            goal = TABLE.GetRcovalent(self.elements[metal]) + TABLE.GetRcovalent("H") + beyond
             hydrogens = [h for m, h in self.reachable if m == metal]
+            goal = float(self.agostic_length[metal])
             length = np.linalg.norm(x[hydrogens] - x[metal], axis=1)
             seen, bonds = set(), []
             for k in np.argsort(length, kind="stable"):

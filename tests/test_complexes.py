@@ -231,7 +231,7 @@ def test_clean_up_keeps_bond_lengths(name):
 
 def test_gentle_preparation(monkeypatch):
     """A proposal without clashes stays as it is. Otherwise only the clashing groups move."""
-    system, _ = setup("HUJMUU")
+    system, _ = setup("AQAHUY")
     system = system.adapted(system.reference)
     monkeypatch.setitem(explore._worker, "system", system)
     x = system.reference
@@ -250,7 +250,7 @@ def test_gentle_preparation(monkeypatch):
             solved += 1
             off = np.abs(wrap(system.angles(z) - system.angles(y)))
             assert np.degrees(off).max() < 12
-    assert crowded > 20 and solved > 0
+    assert crowded > 15 and solved > 4  # 9 and 7 of 19 in two versions of RDKit
 
 
 def test_hydrogen_atoms_may_come_close_to_a_metal():
@@ -855,6 +855,27 @@ def test_bonds_that_a_metal_may_bind(name):
         assert (metal, h) not in [pair for pair, _ in system.agostic(x)]
 
 
+def test_agostic_bonds_are_named_and_can_be_excluded():
+    """GFN2 makes such contacts of 1.8 to 2.0 angstrom that open in DFT."""
+    system, identity = setup("AQAHUY")
+    strict = Complex(load_complex(path("AQAHUY")), new_bonds=False)
+    ((metal, h), length), *_ = system.agostic(system.reference)
+    x = system.reference.copy()
+    place = lambda distance: x[metal] + (x[h] - x[metal]) * distance / np.linalg.norm(x[h] - x[metal])
+    for distance, bound in ((length, True), (length + 0.19, True), (length + 0.21, False)):
+        y = x.copy()
+        y[h] = place(distance)
+        name = f"Zn{metal + 1}-H{h + 1} {distance:.2f}"
+        assert system.also_bound(y) == ([name] if bound else [])
+        assert strict.overbound(y) == bound and not system.overbound(y)
+        assert not strict.overbound(y, explore.CLEAR)  # it could still open again
+    y[h] = place(length)
+    strict.accepted = [y]  # a contact that the input has, also with the other hydrogen atoms of a CH3
+    assert not strict.overbound(y)
+    kinds = [set(explore.Explorer(s, identity, 1, 3.0, None, None).operators) for s in (system, strict)]
+    assert "pull" in kinds[0] and "pull" not in kinds[1]
+
+
 def test_a_pull_ends_in_a_narrow_minimum(monkeypatch):
     system, _ = setup("AQAHUY")
     ((metal, hydrogen), _), *_ = system.agostic(system.reference)
@@ -1124,7 +1145,7 @@ def test_other_compounds_are_reported(surface, tmp_path, capsys):
     assert len(structures) == 1 and comments[0].endswith("kcal/mol coordination")
     # A conformer with an additional bond to the metal
     assert stage["also_bound"] == 1
-    assert f"In 1 of {stage['distinct']} conformers, a free donor atom has bound to a metal. search.xyz" in text
+    assert f"In 1 of {stage['distinct']} conformers, a free donor atom or a C-H bond has bound to a metal. search.xyz" in text
     result = tmp_path / "run" / "search.xyz"
     assert read_xyz(result, every=True)[2][0] == "0.0000 kcal/mol search-000000, Pt1-O4 2.40"
     mols = list(Chem.SDMolSupplier(str(result.with_suffix(".sdf")), sanitize=False))

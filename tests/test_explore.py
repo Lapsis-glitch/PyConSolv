@@ -898,22 +898,22 @@ def test_a_killed_worker_is_explained(monkeypatch, tmp_path, capsys):
 
 
 @pytest.mark.skipif(not Path("/proc/self").exists(), reason="needs /proc")
-@pytest.mark.parametrize("cause", ["killed worker", "interrupt"])
+@pytest.mark.parametrize("cause", ["killed worker", "interrupt", "all workers killed"])
 def test_an_interrupted_search_ends(cause):
-    """A worker that the system kills for lack of memory must not leave the others waiting."""
+    """The jobs are large, as in long searches. Python 3.10 alone waits forever then."""
     code = """
 import multiprocessing, signal, time
-from concurrent.futures import ProcessPoolExecutor
 from PyConSolv.ensemble import Options
 from PyConSolv.ensemble.__main__ import _terminate
-from PyConSolv.ensemble.explore import _start
+from PyConSolv.ensemble.explore import started
 from PyConSolv.ensemble.search import load_molecule
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _terminate)
     mol = load_molecule(Options(smiles="OCCO"))
-    with ProcessPoolExecutor(3, initializer=_start, initargs=(mol, {}, 1)) as pool:
+    with started(3, mol, {}, 1) as pool:
         list(pool.map(time.sleep, [0.5] * 3))
-        jobs = [pool.submit(time.sleep, 60) for _ in range(9)]
+        nap = "__import__('time').sleep(60)", dict(large=bytes(10**6))
+        jobs = [pool.submit(eval, *nap) for _ in range(9)]
         time.sleep(0.5)
         print(*[p.pid for p in multiprocessing.active_children()], flush=True)
         for job in jobs:
@@ -931,8 +931,9 @@ if __name__ == "__main__":
     try:
         if cause == "interrupt":  # Ctrl+C reaches all processes
             os.killpg(parent.pid, signal.SIGINT)
-        else:
-            os.kill(workers[0], signal.SIGKILL)
+        for worker in workers if cause == "all workers killed" else workers[:1]:
+            if cause != "interrupt":
+                os.kill(worker, signal.SIGKILL)
         assert parent.wait(timeout=20) != 0
         assert not any(Path(f"/proc/{p}").exists() for p in workers)
     finally:

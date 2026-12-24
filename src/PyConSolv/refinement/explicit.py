@@ -844,8 +844,9 @@ def populations(
     topology. The conformers are first optimized with GFN2, to compare them with the minima of the
     simulation. If method is None, nothing is optimized. Then their energies are those of the search
     if it wrote the file. The energies only choose the starting structures and give implicit_weight.
-    With new_bonds=False, a minimum in which a free donor atom has bound to a metal does not count,
-    unless the file has a structure with this bond. Use it after a search with --no-new-bonds.
+    With new_bonds=False, a minimum in which a free donor atom or a C-H bond has bound to a metal does
+    not count, unless the file has a structure with this bond. Use it after a search with
+    --no-new-bonds.
     """
     if method not in ("gfn2", None):
         raise ValueError("method must be gfn2 or null")
