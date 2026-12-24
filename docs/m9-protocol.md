@@ -28,6 +28,8 @@ Fifth amendment on 2026-12-24, 12:15, before any result was read: at 08:47 the d
 
 Note on 2026-12-24, 12:35: at 12:19, a line of a log file showed the name of one complex by mistake, without any result. The source code had been final since 05:35.
 
+Sixth amendment on 2026-12-24, 20:05, before any result was read: seven of the eight searches are finished, but the last one would need more than a day. After 4.9 hours it had used a quarter of its budget, and it slows down as it finds more structures, because a filter for unlike structures is off for complexes with many equivalent atoms. A copy of this search therefore goes on with the faster filter of commit `b77bf8b`, which replaces the old one in memory. All source files are the frozen ones. The copy reads the 2,463 finished batches from their records and stops if it would have computed other structures than the original, so this also tests that the filter does not change the search. If the copy passes this test, its result counts. The original search keeps running as a further check. The CPU time of this complex is put together from both runs.
+
 ## Part 2: search and comparison (rules fixed at 01:30, source code at 05:35)
 
 - **Search.** One run per complex with the public command (`--xyz`, `--charge`, `--refine gfn2 --solvent dichloromethane --explore N`), seed 59083 and all other options at their defaults. N is 0.4 times the evaluations that CREST counted. `python tools/m9_compare.py search runs/m9/held-out 0.4 JOBS WORKERS`. A run that fails is repeated once from seed 59084. If that fails too, the complex gets a ratio of 0.5. The search checks its budget between batches and can exceed it by some hundred evaluations. Conformers that it finds beyond the budget do not count for it.
