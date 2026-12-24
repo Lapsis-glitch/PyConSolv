@@ -23,7 +23,7 @@ from .utils.charge import ChargeChanger
 from .misc.solvenGen import solventParametrizer
 from .misc.solvent import Solvent
 from .utils.colorgen import Color
-from .interfaces.amber import amberInterface
+from .interfaces.amber import amberInterface, warn_unknown
 from .interfaces.charmm import CharmmInterface
 from .misc.charmm_formats import xyzToCharmmPDB
 from .interfaces.calculate import Calculation
@@ -513,6 +513,7 @@ class PyConSolv:
                            source=file_digest(Path(self.MCPB) / source), charge=charges.get(name))
                 if restore_artifacts(cache, self.MCPB, outputs, key):
                     print(f'Restored AMBER ligand {name} from cache')
+                    warn_unknown(Path(self.MCPB, name + '.frcmod'))
                     self.status = 1
                     continue
                 archive_artifacts(self.MCPB, outputs)

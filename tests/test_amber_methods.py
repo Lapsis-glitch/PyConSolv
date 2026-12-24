@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 import unittest
 from unittest import mock
@@ -67,6 +69,25 @@ class TestAmberInterface(unittest.TestCase):
             cmd = run.call_args[0][0][0]
             self.assertIn('parmchk2', cmd)
             self.assertIn('LIG.mol2', cmd)
+
+    def test_missing_ligand_parameters_are_reported(self):
+        # parmchk2 output for an alkylidene ligand without its metal, with a dihedral added
+        text = ('Remark line goes here\nMASS\n\nBOND\n\nANGLE\n'
+                'c3-c1-ha    0.000       0.000   ATTN, need revision\n'
+                'c -c3-hc   46.900     108.700   same as c -c3-h1\n\nDIHE\n'
+                'X -c -n1-X    1    0.000       180.000           2.000      ATTN, need revision\n')
+        for flagged in (True, False):
+            def parmchk2(command, shell):
+                with open('F.frcmod', 'w') as f:
+                    f.write(text if flagged else text.replace('ATTN, need revision', ''))
+                return mock.Mock(returncode=0)
+
+            stream = StringIO()
+            with TempDir() as d, mock.patch('subprocess.run', parmchk2), redirect_stdout(stream):
+                self.assertEqual(amberInterface(d).runParmchk2(['F.pdb', 'F']), 1)
+            message = 'no parameters for c3-c1-ha, X -c -n1-X and wrote zeros to F.frcmod'
+            self.assertEqual(message in stream.getvalue(), flagged)
+            self.assertEqual('no parameters' in stream.getvalue(), flagged)
 
     def test_tleap_no_metal_writes_file(self):
         with TempDir() as d:

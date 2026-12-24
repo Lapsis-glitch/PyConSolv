@@ -94,4 +94,6 @@ Site outputs live under `regions/site-001/regional`, `regions/site-002/regional`
 
 MCPB.py writes a force constant of zero where the Hessian of a region gives a negative one, for example for the angle between iodide and a chelating ligand at copper(I). The workflow then stops before the calculation of the full structure and names the region and the term. Enlarge this region or check its geometry. The other regions are kept. A job without regions prints a warning instead and goes on. Nothing holds such an angle in a simulation.
 
+`parmchk2` also writes zeros, for ligand terms that GAFF does not know. It sees each ligand without its metal, so the carbon atom of an alkylidene, for example, has no parameters for its angle to hydrogen. PyConSolv names these terms in red when it writes the ligand files, in all AMBER jobs and also without regions. In a job without regions, add values to the named FRCMOD file in `MCPB_setup`, write `multiwfn` into `pyconsolv.restart` and repeat the command. This rebuilds the topology with your values. Otherwise, check the terms in every simulation.
+
 Repeat the command in the same directory to resume. After full assembly starts, keep the same structure, region definitions, program versions, force field and calculation options. Use a clean directory for changed chemistry. One controller owns a job directory at a time.

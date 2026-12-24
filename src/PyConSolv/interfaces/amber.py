@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -7,6 +8,16 @@ import numpy as np
 from .parmed import Parmed
 from ..misc.tleapAdderInterface import TleapAdder
 from ..utils.colorgen import Color
+
+
+def warn_unknown(frcmod):
+    """Name the terms for which parmchk2 found no parameters. It marks them with ATTN and writes zeros."""
+    frcmod = Path(frcmod)
+    lines = [line for line in frcmod.read_text().splitlines() if 'ATTN' in line] if frcmod.is_file() else []
+    if lines:
+        terms = ', '.join(re.match(r'\s*\S+(\s*-\s*\S+)*', line)[0].strip() for line in lines)
+        print(Color.RED + f'parmchk2 has no parameters for {terms} and wrote zeros to {frcmod.name}, so nothing holds '
+              'these terms. Add values to this file, or check the terms in every simulation.' + Color.END)
 
 
 class amberInterface:
@@ -249,6 +260,7 @@ ion_mol2files {ion_mol2files}
         calc = subprocess.run([parmchk2Command], shell=True)
         if calc.returncode == 0:
             print('Generated {}.frcmod...\n'.format(name[1]))
+            warn_unknown(name[1] + '.frcmod')
             self.status = 1
         else:
             self.status = 0

@@ -182,7 +182,10 @@ while not Path(sys.argv[2], 'ready').exists():
 
         with patch.dict(os.environ, PATH=str(self.root), REFERENCE=str(REFERENCE / 'MCPB_setup')):
             self.assertCountEqual(replay('first'), ['B.pdb', 'C.pdb', 'B.frcmod', 'C.frcmod', 'D.frcmod', 'E.frcmod'])
-            self.assertEqual(replay('repeat'), [])
+            with patch('PyConSolv.ConfGen.warn_unknown') as warn:  # restored files are checked as well
+                self.assertEqual(replay('repeat'), [])
+            self.assertEqual([call.args[0].name for call in warn.call_args_list],
+                             ['B.frcmod', 'C.frcmod', 'D.frcmod', 'E.frcmod'])
             charges.update(B=1, PT=1)
             self.assertEqual(replay('changed charge'), ['B.pdb', 'B.frcmod'])
 
