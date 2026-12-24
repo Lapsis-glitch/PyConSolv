@@ -594,14 +594,17 @@ class Numberings:
         return self.signs * self.system.renumbered(np.asarray(x), self.distinct)[self.which]
 
 
-def grouped(records, identity):
-    """Lowest-energy representative and all member IDs under deterministic greedy assignment."""
+def grouped(records, identity, tolerance=np.inf):
+    """Lowest-energy representative and all member IDs under deterministic greedy assignment.
+
+    Structures further apart in energy than the tolerance are never merged.
+    """
     groups = []
     index = DistanceIndex(identity)
     for r in sorted((r for r in records if "energy" in r), key=lambda r: (r["energy"], r["id"])):
         for j in index.candidates(r["x"], len(groups)):
             rep = groups[j]
-            if identity.equivalent(rep["x"], r["x"]):
+            if r["energy"] - rep["energy"] < tolerance and identity.equivalent(rep["x"], r["x"]):
                 rep["members"].append(r["id"])
                 break
         else:

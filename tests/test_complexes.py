@@ -7,6 +7,7 @@ import multiprocessing
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -855,6 +856,23 @@ def test_bonds_that_a_metal_may_bind(name):
         assert (metal, h) not in [pair for pair, _ in system.agostic(x)]
 
 
+def test_conformers_of_equal_shape_are_all_listed(tmp_path, monkeypatch):
+    """An agostic bond hardly moves the heavy atoms. The output once dropped the higher one of such a pair."""
+    system, identity = setup("AQAHUY")
+    minima = explore.Archive(identity)
+    for energy in (0.0, 0.4, 0.8):
+        minima.add(energy, system.reference, origin="pull", cost=1.0)
+    state = SimpleNamespace(
+        minima=minima, low=lambda: minima.low(3.0), changed={}, input_energy=None, input_problem=None,
+        evaluations=3, relaxations=0, optimizations=3, operators={}, lost={}, queue={}, history=[],
+        late=lambda: 0.0,
+    )
+    monkeypatch.setattr(explore, "explore", lambda *args, **settings: state)
+    options = SimpleNamespace(seed=1, window=3.0, explore=9, workers=1, timeout=60)
+    groups, stage = workflow._explore(tmp_path, system, identity, dict(method="gfn2", solvent="gas"), options)
+    assert [g["energy"] for g in groups] == [0.0, 0.8] and stage["distinct"] == 2
+
+
 def test_agostic_bonds_are_named_and_can_be_excluded():
     """GFN2 makes such contacts of 1.8 to 2.0 angstrom that open in DFT."""
     system, identity = setup("AQAHUY")
@@ -1177,7 +1195,7 @@ def test_an_unfavourable_input_is_reported(surface, tmp_path, capsys):
     [
         (-9, False, "orca-000002", 0, "The input (orca-000002) is lower than all structures from the search"),
         (5, False, "orca-000002", 5, "The input (orca-000002) is 5.0 kcal/mol above the lowest conformer"),
-        (5, True, "orca-000001", 1, "as another structure. It (orca-000001) is 1.0 kcal/mol above the lowest"),
+        (1, True, "orca-000001", 1, "as another structure. It (orca-000001) is 1.0 kcal/mol above the lowest"),
     ],
 )
 def test_the_input_is_a_candidate_for_dft(

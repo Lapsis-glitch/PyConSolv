@@ -341,7 +341,7 @@ def _refine(root, info, system, source, tag, raw, options, start=None):
 
 def _explore(root, system, identity, info, options):
     """Search on the refinement surface. Returns classes in the window and a stage summary."""
-    from .explore import explore
+    from .explore import Archive, explore
 
     def record(tag, meta, calculate):
         meta = dict(meta, method=info["method"], solvent=info["solvent"])
@@ -365,7 +365,8 @@ def _explore(root, system, identity, info, options):
             f"{state.evaluations} evaluations"
         )
     rows = [state.minima.rows[i] for i in state.low()]
-    # Two classes can still turn out to be one after one of them has got a lower structure.
+    # Two classes can still turn out to be one after one of them has got a lower structure. The limit for
+    # the energy keeps conformers of almost the same shape, such as those with and without an agostic bond.
     groups = [
         dict(
             id=f"search-{k:06}",
@@ -380,7 +381,7 @@ def _explore(root, system, identity, info, options):
         )
         for k, row in enumerate(rows)
     ]
-    groups = grouped(groups, identity)
+    groups = grouped(groups, identity, Archive.TOLERANCE)
     stage = _export(root, system, identity, "search", groups, groups)
     changed = {
         kind: dict(count=row["count"], relative_kcal_mol=round(row["energy"] - groups[0]["energy"], 2))
@@ -567,7 +568,11 @@ def run(output: str | Path, options: Options) -> dict:
             return _checkpoint(root, tag, dict(method="mmff", solvent="gas", **meta), fn)
 
         broad = None  # classes of the first external stage. A later one may only refine a few.
+        tolerance = np.inf  # the route through MMFF94 merges structures by their shape alone
         if options.explore:
+            from .explore import Archive
+
+            tolerance = Archive.TOLERANCE
             initial, stage = _explore(root, system, identity, stages[0], options)
             groups = initial
             if not options.frequencies:  # nothing is left to do on the surface of the search
@@ -655,7 +660,7 @@ def run(output: str | Path, options: Options) -> dict:
                     results = batches(groups, system, limit, evaluate, chosen)
                 else:
                     results = _all(pool, work, enumerate(tasks))
-            groups = grouped(results, identity)
+            groups = grouped(results, identity, tolerance)
             stage = _export(root, system, identity, method, groups, results)
             own = {r["id"] for r in results if r.get("parent") == "input"}
             for g in groups:

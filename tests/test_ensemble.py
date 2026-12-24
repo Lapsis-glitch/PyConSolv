@@ -366,6 +366,9 @@ def test_clustering_member_count_and_order():
     ]
     groups = grouped(rows, Identity(mol))
     assert len(groups) == 1 and groups[0]["members"] == ["better", "old"]
+    rows.append(dict(x=x, id="close", energy=-2.7))
+    groups = grouped(rows, Identity(mol), 0.5)
+    assert [g["members"] for g in groups] == [["better", "close"], ["old"]]
 
 
 def test_external_proposals_and_checkpoint_integrity(tmp_path):
