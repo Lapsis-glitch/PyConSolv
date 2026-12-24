@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .fragmenting import Fragmentor
+from .fragmenting import Fragmentor, attached, replaceable
 
 
 GEOMETRY_KEYS = {'metals', 'radius', 'include', 'exclude'}
@@ -30,6 +30,7 @@ class Region:
 class _Selection:
     metals: set
     atoms: set
+    included: set
     excluded: set
     groups: set
 
@@ -108,12 +109,12 @@ class RegionPlanner:
         inside = set(np.flatnonzero(local).tolist()) - exclude - self.hydrogens
         donors = self._neighbors(centers)
         required = centers | donors | self._neighbors(donors)
-        return _Selection(centers, inside | include | required, exclude,
+        return _Selection(centers, inside | include | required, include, exclude,
                           {group_id} if group_id is not None else set())
 
     def _close(self, part):
-        """Keep rings, complete hydrogens and any atom shared by two cut bonds."""
-        keep = part.atoms
+        """Keep rings, double bonds, end atoms and any atom shared by two cut bonds."""
+        keep, beside = part.atoms, self._neighbors(self._neighbors(part.metals))
         while True:
             size = len(keep)
             for ring in self.rings:
@@ -121,14 +122,17 @@ class RegionPlanner:
                     keep.update(ring)
             keep.update(self._neighbors(self.hydrogens & keep))
             for j in self._neighbors(keep) - keep:
-                if j in self.hydrogens or len(self.links[j] & keep) > 1:
+                inside = self.links[j] & keep
+                if len(inside) > 1 or any(not replaceable(self.atoms, self.links, self.distances, beside, i, j)
+                                          for i in inside):
                     keep.add(j)
             if size == len(keep):
                 break
+        keep &= attached(self.links, part.metals | part.included, keep)
         if keep & part.excluded:
             ids = sorted(i + 1 for i in keep & part.excluded)
             raise ValueError(f'Cannot exclude required or shared atoms {ids}. '
-                             'Preserve coordination angles, rings and attached hydrogens.')
+                             'Preserve coordination angles, rings, double bonds and end atoms.')
         return keep | self._neighbors(keep)
 
     def plan(self, radius=4.0, groups=None):
@@ -166,6 +170,7 @@ class RegionPlanner:
             part, other = parts[a], parts.pop(b)
             part.atoms.update(other.atoms)
             part.metals.update(other.metals)
+            part.included.update(other.included)
             part.excluded.update(other.excluded)
             part.groups.update(other.groups)
             shells.pop(b)

@@ -784,15 +784,16 @@ def _middle(system, geometries):
     return int(apart.max(axis=(1, 2)).argmin())
 
 
-def _read(sdf, xyz, charge):
+def _read(sdf, xyz, charge, new_bonds=True):
     """Molecule, identity rule and conformers of an SDF or, for a metal complex, an XYZ file."""
     if xyz:
         elements, geometries, comments = read_xyz(xyz, every=True)
         bonds = lasting(elements, geometries)
-        system, conformers = Complex(perceive(elements, geometries[0], charge, bonds)), []
+        system, conformers = Complex(perceive(elements, geometries[0], charge, bonds), new_bonds), []
         middle = _middle(system, geometries)
         if middle:
-            system = Complex(perceive(elements, geometries[middle], charge, bonds))
+            system = Complex(perceive(elements, geometries[middle], charge, bonds), new_bonds)
+        system.accepted = geometries
         for i, (x, text) in enumerate(zip(geometries, comments), 1):
             own = re.fullmatch(r"(-?[\d.]+) kcal/mol ([^\s,]+)(, .*)?", text)  # written by the search
             name, energy = (f"{i}-{own[2]}", float(own[1])) if own else (str(i), 0.0)
@@ -828,6 +829,7 @@ def populations(
     *,
     xyz=None,
     charge=0,
+    new_bonds=True,
     solvent="water",
     nanoseconds=10.0,
     method="gfn2",
@@ -842,6 +844,8 @@ def populations(
     topology. The conformers are first optimized with GFN2, to compare them with the minima of the
     simulation. If method is None, nothing is optimized. Then their energies are those of the search
     if it wrote the file. The energies only choose the starting structures and give implicit_weight.
+    With new_bonds=False, a minimum in which a free donor atom has bound to a metal does not count,
+    unless the file has a structure with this bond. Use it after a search with --no-new-bonds.
     """
     if method not in ("gfn2", None):
         raise ValueError("method must be gfn2 or null")
@@ -851,9 +855,9 @@ def populations(
         raise ValueError("Only neutral molecules and complexes can be simulated")
     if xyz and not settings.get("topology"):
         raise ValueError("A metal complex needs an AMBER topology, for example LIG_dry.prmtop")
-    if sdf and settings.get("topology"):
-        raise ValueError("The setting topology is only for metal complexes")
-    system, identity, conformers = _read(sdf, xyz, charge)
+    if sdf and (settings.get("topology") or not new_bonds):
+        raise ValueError("The settings topology and new_bonds are only for metal complexes")
+    system, identity, conformers = _read(sdf, xyz, charge, new_bonds)
     optimizer = None
     if method:
         source = dict(xyz=xyz, charge=charge) if xyz else dict(smiles=Chem.MolToSmiles(system.mol))

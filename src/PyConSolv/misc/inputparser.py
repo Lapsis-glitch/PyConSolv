@@ -13,6 +13,18 @@ from ..utils.charge import ChargeChanger
 DONORS = 'N', 'O', 'S', 'F', 'Cl', 'Br', 'I'  # MCPB.py binds these to every metal closer than
 REACH = 2.8  # angstrom, the cut_off in its input
 MOST_BONDS = 8  # of one atom in LEaP. It drops all further ones and still reports success
+MOST_NAMES = 36  # atoms bound to metals that MCPB.py can name, from Y1 to Y9, then Z1, A1 and B1 to B9
+METALS = ['LI', 'BE', 'NA', 'MG', 'AL', 'SI', 'K', 'CA', 'SC', 'TI', 'V', 'CR', 'MN', 'FE',
+          'CO', 'NI', 'CU', 'ZN',
+          'GA', 'GE', 'AS', 'SE', 'RB', 'SR', 'Y', 'ZR', 'NB', 'MO', 'TC', 'RU', 'RH', 'PD', 'AG',
+          'CD', 'IN', 'SN', 'SB',
+          'TE', 'CS', 'BA', 'LA', 'CE', 'PR', 'ND', 'PM', 'SM', 'EU', 'GD', 'TB', 'DY', 'HO', 'ER',
+          'TM', 'YB', 'YB', 'LU', 'HF',
+          'TA', 'W', 'RE', 'OS', 'IR', 'PT', 'AU', 'HG', 'TL', 'PB', 'BI', 'PO', 'AT', 'FR', 'RA', 'AC',
+          'TH', 'PA', 'U', 'NP',
+          'PU', 'AM', 'CM', 'BK', 'CF', 'ES', 'FM', 'MD', 'NO',
+          'LR']  # Metals supported by MCPB, the halogens were moved
+LIGATING = 'Ge', 'Sn', 'Pb', 'Sb', 'Bi', 'Te'  # Metals for MCPB.py that can be donors in a ligand
 
 
 def neighbours(elements, x):
@@ -41,7 +53,9 @@ def missing_bonds(elements, x, bonds):
 
     The rule is that of the conformer search. Lengths are in angstrom. A bond is not usual if it is only
     the closest contact of a ligand without any shorter one, such as a counterion. A bond between two
-    metals is only usual if no ligand holds them together. The distance alone does not tell.
+    metals is only usual if no ligand holds them together. The distance alone does not tell. Hydrides
+    cannot hold them, because LEaP makes only one bond per hydrogen atom. Donors such as tellurium can
+    belong to a chelate. Their bonds are shorter than contacts across another atom.
     """
     from ..ensemble.complexes import BOUND, RULES, TABLE, connect
 
@@ -49,19 +63,20 @@ def missing_bonds(elements, x, bonds):
     bonds, seen, near, found = {frozenset(pair) for pair in bonds}, connect(elements, x), neighbours(elements, x), {}
     graph = np.zeros((len(elements), len(elements)))
     for i, j in (*map(tuple, bonds), *seen):
-        graph[i, j] = elements[i] in RULES or elements[j] in RULES
+        graph[i, j] = (elements[i] in RULES or elements[j] in RULES) and 'H' not in (elements[i], elements[j])
     _, part = connected_components(graph)
     for pair in seen:
         m, i = sorted(pair, key=lambda k: elements[k] in RULES)
         if elements[m] in RULES or frozenset(pair) in bonds:
             continue
+        distance = np.linalg.norm(x - x[m], axis=1)
+        covalent = TABLE.GetRcovalent(elements[m]) + TABLE.GetRcovalent(elements[i])
         if elements[i] not in RULES:
-            found[m, i] = float(np.linalg.norm(x[m] - x[i])), part[m] != part[i]
+            donor = elements[m] in LIGATING or elements[i] in LIGATING
+            found[m, i] = float(distance[i]), part[m] != part[i] or donor and distance[i] < covalent + 0.1
             continue
         bound = {k for other in (*bonds, *seen) if m in other for k in other}
-        distance = np.linalg.norm(x - x[m], axis=1)
         if not between_donors(i, elements, near, bound, distance):
-            covalent = TABLE.GetRcovalent(elements[m]) + TABLE.GetRcovalent(elements[i])
             found[m, i] = float(distance[i]), distance[i] < covalent + BOUND[0]
     return found
 
@@ -156,16 +171,7 @@ class XYZ:
         # of tellurium is that of its anion.
         self.metalRadius.update(AU=0.85, AG=1.05, CD=1.05, TE=0.97)
 
-        self.metalList = ['LI', 'BE', 'NA', 'MG', 'AL', 'SI', 'K', 'CA', 'SC', 'TI', 'V', 'CR', 'MN', 'FE',
-                          'CO', 'NI', 'CU', 'ZN',
-                          'GA', 'GE', 'AS', 'SE', 'RB', 'SR', 'Y', 'ZR', 'NB', 'MO', 'TC', 'RU', 'RH', 'PD', 'AG',
-                          'CD', 'IN', 'SN', 'SB',
-                          'TE', 'CS', 'BA', 'LA', 'CE', 'PR', 'ND', 'PM', 'SM', 'EU', 'GD', 'TB', 'DY', 'HO', 'ER',
-                          'TM', 'YB', 'YB', 'LU', 'HF',
-                          'TA', 'W', 'RE', 'OS', 'IR', 'PT', 'AU', 'HG', 'TL', 'PB', 'BI', 'PO', 'AT', 'FR', 'RA', 'AC',
-                          'TH', 'PA', 'U', 'NP',
-                          'PU', 'AM', 'CM', 'BK', 'CF', 'ES', 'FM', 'MD', 'NO',
-                          'LR']  # Metals supported by MCPB, the halogens were moved
+        self.metalList = METALS
         self.metals = []
         self.ligands = []
         self.filenames = []

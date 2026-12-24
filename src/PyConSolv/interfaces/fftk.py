@@ -215,6 +215,16 @@ def loadMetalNonbonded(db_path: str) -> dict:
     return table
 
 
+def nonbonded_of(elements) -> dict:
+    """The table for metals, after a check that it has all of these elements."""
+    table = loadMetalNonbonded(os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                                            'db', 'charmm_metal_nonbonded.txt'))
+    missing = sorted({element.capitalize() for element in elements if element.upper() not in table})
+    if missing:
+        raise ValueError(f'No CHARMM nonbonded parameters for {", ".join(missing)}, which count as metals here')
+    return table
+
+
 # ---------------------------------------------------------------------------
 # FFTKBondedInterface
 # ---------------------------------------------------------------------------
@@ -346,12 +356,7 @@ class FFTKBondedInterface:
         bond_params = list(_groupTerms(bond_params))
         angle_params = list(_groupTerms(angle_params))
         rtf_path = os.path.join(self.path, out_basename + '.rtf')
-        nb_db = os.path.join(os.path.dirname(os.path.dirname(__file__)),
-                             'db', 'charmm_metal_nonbonded.txt')
-        nb_table = loadMetalNonbonded(nb_db)
-        for m in metal_indices:
-            if elements[m].upper() not in nb_table:
-                raise ValueError(f'No CHARMM nonbonded parameters for metal {elements[m]}')
+        nb_table = nonbonded_of(elements[m] for m in metal_indices)
         self._writeRTF(rtf_path, metal_indices, elements, types, nb_table)
 
         # ----- write PRM (BONDS + ANGLES sections, plus NONBONDED for metals) -----

@@ -1,4 +1,5 @@
 """Public CLI, unattended jobs and recovery after failed runs."""
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -66,6 +67,15 @@ main()
         self.assertFalse(run.call_args.kwargs['opt'])
 
     def test_charmm_and_fragment_dispatch(self):
+        # Selenium counts as a metal, but there are no parameters for it. This has to stop before the QM.
+        other = self.root / 'selenide.xyz'
+        other.write_text('4\n\nPt 0 0 0\nSe 2.4 0 0\nH 2.7 1.4 0\nCl -2.3 0 0\n')
+        with patch('sys.stderr', new_callable=StringIO) as text, self.assertRaises(SystemExit) as stop:
+            main([str(other), '-ff', 'charmm', '--headless'])
+        self.assertEqual(stop.exception.code, 1)
+        self.assertIn('No CHARMM nonbonded parameters for Se, which', text.getvalue())
+        self.assertFalse((self.root / 'orca_calculations').exists())
+
         common = [str(self.xyz), '-ff', 'charmm', '--headless', '--resp-engine', 'internal',
                   '--memory', '5000', '-p', '4', '-d', 'none']
         with patch.object(PyConSolv, 'runCharmm', autospec=True, return_value=1) as run:
@@ -130,7 +140,7 @@ main()
         job = PyConSolv(source, headless={'counterion': 'Cl-', 'counterion_count': 2})
         self.assertTrue(job.setup(charge=2))
         leap = Path(job.MCPB, 'LIG_tleap.in')
-        for name in (leap.name, 'Full_PDB.pdb'):
+        for name in (leap.name, 'Full_PDB.pdb', 'LIG_standard.fingerprint', 'LIG_mcpbpy.frcmod'):
             shutil.copyfile(Path(REFERENCE, 'MCPB_setup', name), Path(job.MCPB, name))
         job.restarter.write('mcpb')
         for _ in range(2):

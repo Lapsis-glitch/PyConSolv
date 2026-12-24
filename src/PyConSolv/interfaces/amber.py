@@ -4,9 +4,11 @@ import shutil
 import subprocess
 from pathlib import Path
 import numpy as np
+from scipy.sparse.csgraph import connected_components
 
 from .parmed import Parmed
-from ..misc.inputparser import DONORS, MOST_BONDS, REACH, missing_bonds, neighbours, surplus
+from ..misc.inputparser import (DONORS, METALS, MOST_BONDS, MOST_NAMES, REACH, missing_bonds, neighbours,
+                                surplus)
 from ..misc.tleapAdderInterface import TleapAdder
 from ..utils.colorgen import Color
 
@@ -27,24 +29,47 @@ def _linked(directory):
     return {tuple(sorted(int(field.split('-')[0]) for field in row[1:3])) for row in rows if row[:1] == ['LINK']}
 
 
+def _requested(directory):
+    """Pairs of PDB serials between which PyConSolv or the user wants a bond to a metal."""
+    file = Path(directory) / 'metalConnections'
+    rows = [line.split() for line in file.read_text().splitlines()] if file.is_file() else []
+    return {tuple(sorted((int(row[0]) + 1, int(row[2]) + 1))) for row in rows if row}
+
+
 def unique_links(directory):
-    """List each bond to a metal once.
+    """List each bond to a metal once, and no false ones of silicon, arsenic and selenium.
 
     MCPB.py writes many of them twice. If two atoms that it counts as metals are bound to each other, it also
-    writes a bond from one of them to itself, and then divides by zero in its next step.
+    writes a bond from one of them to itself, and then divides by zero in its next step. It counts Si, As and
+    Se as metals and binds every N, O, S and halogen atom within 2.8 angstrom to them. Many of these are only
+    bound to one of their neighbours. Such atoms get their own type back.
     """
-    file, seen, lines = Path(directory) / 'LIG_standard.fingerprint', set(), []
+    from ..ensemble.complexes import RULES, connect
+
+    file, seen, atoms, links = Path(directory) / 'LIG_standard.fingerprint', set(), [], []
     for line in file.read_text().splitlines():
-        if line.startswith('LINK'):
-            pair = frozenset(line.split()[1:3])
-            if len(pair) < 2 or pair in seen:
-                continue
+        if not line.startswith('LINK'):
+            atoms.append(line)
+            continue
+        pair = tuple(sorted(int(field.split('-')[0]) for field in line.split()[1:3]))
+        if pair[0] != pair[1] and pair not in seen:
             seen.add(pair)
-        lines.append(line + '\n')
-    file.write_text(''.join(lines))
+            links.append((pair, line))
+    kind = {int(fields[1]): fields[2] for fields in map(str.split, atoms)}
+    covalent = {serial for serial, name in kind.items() if name in METALS and name.capitalize() in RULES}
+    if covalent.intersection(serial for pair in seen for serial in pair):
+        _, _, elements, x = read_solute(directory)
+        real = {(i + 1, j + 1) for i, j in connect(elements, x)} | _requested(directory)
+        links = [(pair, line) for pair, line in links if pair in real or not covalent.intersection(pair)]
+        lost = {serial for pair in seen for serial in pair} - {serial for pair, _ in links for serial in pair}
+        for n, line in enumerate(atoms):
+            serial = int(line.split()[1])
+            if serial in lost and kind[serial] not in METALS:
+                atoms[n] = f'{line.split("->")[0]}-> {kind[serial]:<2}'
+    file.write_text(''.join(line + '\n' for line in (*atoms, *(line for _, line in links))))
 
 
-def _solute(directory):
+def read_solute(directory):
     """Name, residue number, element and coordinates of each atom, in the order of MCPB.py and LEaP."""
     rows = [line for line in (Path(directory) / 'Full_PDB.pdb').read_text().splitlines()
             if line.startswith('HETATM')]
@@ -57,6 +82,26 @@ def _named(names, x, pairs):
     return ', '.join(f'{names[i]}-{names[j]} ({np.linalg.norm(x[i] - x[j]):.2f} A)' for i, j in pairs)
 
 
+def _how_to_bind(directory, names, pairs):
+    """How the user can add bonds to a metal, given as pairs of zero-based PDB indices."""
+    job, directory = Path(directory).resolve().parent, Path(directory)
+    if job.name == 'regional' or (job / 'regions').is_dir():
+        return 'PyConSolv cannot add bonds in a job with --independent.'
+    both = job.name == 'substructure' or (job / 'substructure').is_dir()
+    return (f'append the lines below to {job / directory.name}/metalConnections, write multiwfn into '
+            f'{job}/pyconsolv.restart and repeat the command.'
+            + ' With --fragment, do this for the capped model and for the full structure.' * both
+            + ''.join(f'\n{m} @{names[i]} {i}' for m, i in pairs))
+
+
+def _molecules(size, pairs):
+    """The number of molecules with these bonds, and the one that each atom belongs to."""
+    graph = np.zeros((size, size), dtype=bool)
+    for i, j in pairs:
+        graph[i, j] = True
+    return connected_components(graph, directed=False)
+
+
 def warn_unbound(directory):
     """Name the atoms next to a metal to which MCPB.py has made no bond.
 
@@ -65,7 +110,7 @@ def warn_unbound(directory):
     from ..ensemble.complexes import RULES
 
     directory = Path(directory)
-    names, _, elements, x = _solute(directory)
+    names, _, elements, x = read_solute(directory)
     bonds = [(a - 1, b - 1) for a, b in _linked(directory)]
     found, near = [*missing_bonds(elements, x, bonds)], neighbours(elements, x)
     for metal in {m for m, _ in found}:
@@ -74,25 +119,19 @@ def warn_unbound(directory):
         # LEaP has no room for the bonds in out, and make_room would remove them again.
         found = [(m, i) for m, i in found if m != metal or out is not None and i not in out]
     metals = [(m, i) for m, i in found if elements[i] not in RULES]
-    others = [pair for pair in found if pair not in metals]
-    job = directory.resolve().parent
+    linked = {frozenset(pair) for pair in bonds}
+    beside = [(m, i) for m, i in found if (m, i) not in metals and any(frozenset((m, j)) in linked for j in near[i])]
     for pairs, color, text, condition in (
-            (others, Color.RED, 'MCPB.py has made no bond for {}, so nothing will hold these atoms in a simulation.',
-             'If they are bound'),
+            ([pair for pair in found if pair not in metals and pair not in beside], Color.RED,
+             'MCPB.py has made no bond for {}, so nothing will hold these atoms in a simulation.', 'If they are bound'),
+            (beside, Color.YELLOW, 'There is no bond for {}, but neighbours of these atoms are bound to the metal.',
+             'If you want one'),
             (metals, Color.YELLOW, 'There is no bond for {}, because ligands hold these metals together.',
              'If you want one')):
-        if not pairs:
-            continue
-        if job.name == 'regional' or (job / 'regions').is_dir():
-            advice = 'PyConSolv cannot add bonds in a job with --independent.'
-        else:
-            lines = '\n'.join(f'{m} @{names[i]} {i}' for m, i in pairs)
-            both = job.name == 'substructure' or (job / 'substructure').is_dir()
-            advice = (f'{condition}, append the lines below to {job / directory.name}/metalConnections, write '
-                      f'multiwfn into {job}/pyconsolv.restart and repeat the command.'
-                      + ' With --fragment, do this for the capped model and for the full structure.' * both
-                      + f'\n{lines}')
-        print(color + f'{text.format(_named(names, x, pairs))} {advice}' + Color.END)
+        if pairs:
+            advice = _how_to_bind(directory, names, pairs)
+            advice = advice if advice.startswith('PyConSolv') else f'{condition}, {advice}'
+            print(color + f'{text.format(_named(names, x, pairs))} {advice}' + Color.END)
 
 
 def _crowded(name, number):
@@ -102,34 +141,57 @@ def _crowded(name, number):
 
 def warn_early(xyz, name):
     """Name what would stop an AMBER job only after the QM calculations. name is that of the XYZ file."""
+    from ..ensemble.complexes import RULES
+
     if 'B' in xyz.atoms:
         print(Color.RED + 'GAFF has no parameters for boron. Antechamber will stop at this ligand after the QM '
               'calculations.' + Color.END)
     near = neighbours(xyz.atoms, xyz.coords)
-    bonds = [(int(first), int(last)) for first, _, last in map(str.split, xyz.metalBonds)]
-    for metal in {m for m, _ in bonds}:
-        donors = [i for i, atom in enumerate(xyz.atoms) if atom in DONORS and xyz.Dmat[metal, i] <= REACH]
-        bound = {i for pair in bonds if metal in pair for i in pair} | {*donors}
+    bonds = {tuple(sorted((int(first), int(last)))) for first, _, last in map(str.split, xyz.metalBonds)}
+    centres = [i for i, atom in enumerate(xyz.atoms) if xyz.isMetal(atom)]
+    # MCPB.py finds these bonds itself. It is asked for all others.
+    known = {(m, i) for m in centres for i, atom in enumerate(xyz.atoms) if atom in DONORS and xyz.Dmat[m, i] <= REACH}
+    links = bonds | {(m, i) for m, i in known if xyz.atoms[m] not in RULES}  # unique_links removes the others
+    for metal in centres:
+        bound = {i for pair in links if metal in pair for i in pair}
         lengths = {i: xyz.Dmat[metal, i] for i in bound - {metal} if xyz.atoms[i] != 'H' or not near[i]}
         if surplus(lengths, near) is None:
             print(Color.RED + _crowded(f'{xyz.atoms[metal]}{metal + 1} of {name}', len(lengths)) + Color.END)
+    # MCPB.py needs one name for each donor that it finds, and one for each bond that it is asked for.
+    number = len({i for _, i in known}) + sum(pair not in known and pair[::-1] not in known for pair in bonds)
+    if number > MOST_NAMES:
+        print(Color.RED + f'MCPB.py has names for {MOST_NAMES} atoms bound to metals, but would need {number} for {name}. '
+              'It also counts Si, As, Se and other heavy elements as metals. It will stop after the QM calculations.'
+              + Color.END)
+    if not centres:
+        return
+    _, molecule = _molecules(len(near), [*links, *((i, j) for i, around in enumerate(near) for j in around)])
+    for n in sorted({*molecule} - {*molecule[centres]}):
+        atoms = ', '.join(f'{xyz.atoms[i]}{i + 1}' for i in np.flatnonzero(molecule == n))
+        print(Color.RED + f'{atoms} of {name} have no bond to a metal. Unless the QM optimization binds them, MCPB.py '
+              'will stop. Remove molecules that are not part of the complex.' + Color.END)
+
+
+def leap_bonds(directory, names, residues):
+    """The bonds to metals in the input of LEaP by the number of their line, as pairs of atoms."""
+    place = {f'mol.{residue}.{name}': i for i, (residue, name) in enumerate(zip(residues, names))}
+    lines = map(str.split, (Path(directory) / 'LIG_tleap.in').read_text().splitlines())
+    return {n: tuple(place[atom] for atom in fields[1:3]) for n, fields in enumerate(lines) if fields[:1] == ['bond']}
 
 
 def make_room(directory):
     """Leave out bonds in the input of LEaP where it has no room for all of them.
 
     It would drop the last ones, for example those to a whole ligand, and still report success. Returns
-    False if not every ligand can keep its place.
+    False if not every ligand can keep its place, or if the complex would fall apart.
     """
-    leap = Path(directory) / 'LIG_tleap.in'
-    names, residues, elements, x = _solute(directory)
-    place = {f'mol.{residue}.{name}': i for i, (residue, name) in enumerate(zip(residues, names))}
-    lines, near = leap.read_text().splitlines(keepends=True), neighbours(elements, x)
-    bonds = {n: tuple(place[atom] for atom in line.split()[1:3])
-             for n, line in enumerate(lines) if line.split()[:1] == ['bond']}
+    names, residues, elements, x = read_solute(directory)
+    bonds, near = leap_bonds(directory, names, residues), neighbours(elements, x)
     length = {n: np.linalg.norm(x[i] - x[j]) for n, (i, j) in bonds.items()}
 
-    single, held = [], {i for i, element in enumerate(elements) if element == 'H' and near[i]}
+    # LEaP takes the bonds within a residue from its MOL2 file. Atoms such as Si are residues of their own.
+    inner = [(i, j) for i, around in enumerate(near) for j in around if residues[i] == residues[j]]
+    single, held = [], {i for i, _ in inner if elements[i] == 'H'}
     for n in sorted(bonds, key=length.get):
         hydrogen = {i for i in bonds[n] if elements[i] == 'H'}
         if hydrogen & held:
@@ -143,6 +205,18 @@ def make_room(directory):
             print(Color.RED + _crowded(names[metal], len(mine)) + Color.END)
             return False
         ring += [mine[i] for i in out]
+    kept = [pair for n, pair in bonds.items() if n not in {*single, *ring}]
+    before, _ = _molecules(len(x), [*inner, *bonds.values()])
+    after, molecule = _molecules(len(x), [*inner, *kept])
+    if after > before:
+        apart = [pair for pair in (bonds[n] for n in single) if molecule[pair[0]] != molecule[pair[1]]]
+        ends = {i: pair[0] if pair[1] == i else pair[1] for pair in kept for i in pair if elements[i] == 'H'}
+        metals = {tuple(sorted((ends[i], pair[0] if pair[1] == i else pair[1])))
+                  for pair in apart for i in pair if elements[i] == 'H'}
+        print(Color.RED + 'LEaP makes only one bond per hydrogen atom. Without ' + _named(names, x, apart)
+              + ', the complex would fall apart. To bind the metals to each other, '
+              + _how_to_bind(directory, names, sorted(metals)) + Color.END)
+        return False
     if single:
         print(Color.YELLOW + 'LEaP makes only one bond per hydrogen atom, so the topology has none for '
               + _named(names, x, [bonds[n] for n in single]) + '.' + Color.END)
@@ -151,6 +225,8 @@ def make_room(directory):
               + _named(names, x, [bonds[n] for n in ring]) + '. The neighbours of these atoms are bound and hold them.'
               + Color.END)
     if single or ring:
+        leap = Path(directory) / 'LIG_tleap.in'
+        lines = leap.read_text().splitlines(keepends=True)
         leap.write_text(''.join(line for n, line in enumerate(lines) if n not in {*single, *ring}))
     return True
 

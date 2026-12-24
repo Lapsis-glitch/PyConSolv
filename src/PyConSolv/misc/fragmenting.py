@@ -5,6 +5,36 @@ from rdkit import Chem
 
 from .inputparser import XYZ
 
+SATURATED = {'C': 4, 'N': 3}  # with fewer neighbours, these atoms have double or conjugated bonds
+TABLE = Chem.GetPeriodicTable()
+
+
+def replaceable(atoms, links, distances, beside, i, j):
+    """Can a hydrogen atom take the place of atom j, which is bound to the retained atom i?
+
+    It cannot stand for one end of a double bond. End atoms, such as those of C=O or CF3, cost no more
+    than the hydrogen atom, so they stay as well. beside are the atoms next to a donor. MCPB.py lists
+    their angles to the metal by atom type, and GAFF has other types for -SH than for -SR, for example.
+    """
+    flat = all(len(links[k]) < SATURATED.get(atoms[k], 0) for k in (i, j))
+    single = TABLE.GetRcovalent(str(atoms[i])) + TABLE.GetRcovalent(str(atoms[j])) - 0.08
+    if len(links[j]) == 1 or flat and distances[i, j] < single:
+        return False
+    return i not in beside or atoms[i] == 'C' and not flat
+
+
+def attached(links, start, keep):
+    """The atoms of keep that are connected to those in start.
+
+    A ligand can fold back, so that some of its atoms are close to a metal while the chain to them is not.
+    Without this chain they would be a molecule of their own, at which MCPB.py stops.
+    """
+    found, new = set(), set(start)
+    while new:
+        found |= new
+        new = {j for i in new for j in links[i]} & keep - found
+    return found
+
 
 class Fragmentor:
     """Extract the union of all metal coordination environments from an XYZ file."""
@@ -67,7 +97,8 @@ class Fragmentor:
         self.findRings(maxsize=maxringsize)
         links = self.xyz.linkList
         direct = {n for m in self.metal_indices for n in links[m]}
-        keep = set(self.keep) | direct | {n for i in direct for n in links[i]}
+        beside = {n for i in direct for n in links[i]}
+        keep = set(self.keep) | direct | beside
 
         while True:
             previous = len(keep)
@@ -81,11 +112,13 @@ class Fragmentor:
                     keep.update(neighbours)
                 elif i not in keep:
                     parents = keep.intersection(neighbours)
-                    if len(parents) > 1 or (parents and self.xyz.atoms[i] == 'H'):
+                    if len(parents) > 1 or any(not replaceable(self.xyz.atoms, links, self.xyz.Dmat, beside, k, i)
+                                               for k in parents):
                         keep.add(i)
             if previous == len(keep):
                 break
 
+        keep = attached(links, self.metal_indices, keep)
         boundary = {j for i in keep for j in links[i]} - keep
         self.hydrogenate_list = sorted(boundary)
         self.keep = sorted(keep | boundary)

@@ -220,18 +220,6 @@ class TestIndependent(unittest.TestCase):
         self.assertEqual(sites[0][1][:2], [0, None])
         self.assertEqual(sites[1][1][0], 1)
 
-    def test_warning_for_zero_constants(self):
-        conf = PyConSolv(str(self.source), headless={})
-        self.assertTrue(conf.setup())
-        (self.root / 'MCPB_setup/LIG_mcpbpy.frcmod').write_text(
-            'BOND\nM1-Y1   28.7    2.0732\n\nANGL\nM1-Y1-ca    51.03     119.93\nY3-M1-Y1   0.00    139.26\n')
-        stream = StringIO()
-        with (patch.object(conf, 'MCPB_setup_step', return_value=1), redirect_stdout(stream),
-              patch.object(conf, 'MCPB_finalize', return_value=1) as finalize):
-            self.assertTrue(conf.MCPB_script())
-        finalize.assert_called_once()
-        self.assertIn('No force constant for Y3-M1-Y1.', stream.getvalue())
-
     def amber_tools(self, constant=187.5):
         """Supply vendor-shaped outputs, retaining the actual PyConSolv map,
         MCPB command routing, FCHK conversion and charge transfer."""
@@ -255,10 +243,11 @@ links = [tuple(int(v)+1 for v in row.split()[::2])
 metals = sorted(set(i for i,j in links))
 types = {i:f'M{k}' for k,i in enumerate(metals,1)}
 types.update({j:f'Y{k}' for k,(i,j) in enumerate(links,1)})
+elements = [row[76:78].strip().upper() for row in Path('Full_PDB.pdb').read_text().splitlines() if row[:6] == 'HETATM']
 if step == '1':
     with Path('LIG_standard.fingerprint').open('w') as out:
         for i in range(1,n+1):
-            print('1-B-X',i,'X ->',types.get(i,'c3'),file=out)
+            print('1-B-X',i,elements[i-1],'->',types.get(i,'c3'),file=out)
         for i,j in links:
             print('LINK',i,j,file=out)
 elif step in ('2','2b'):

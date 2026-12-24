@@ -409,6 +409,7 @@ class Complex(Organic):
     def __init__(self, mol, new_bonds=True):
         self.reference = self.given = x = mol.GetConformer().GetPositions()
         self.new_bonds = new_bonds  # may free donor atoms bind to a metal?
+        self.accepted = [self.reference]  # structures whose contacts of free donor atoms are wanted
         # The edges of the restraints slow the minimizer down. With 250 atoms it needs up to 6000 steps.
         self.settling = max(Organic.settling, 25 * mol.GetNumAtoms())
         self._places_of = {}  # see _arrangements
@@ -832,27 +833,28 @@ class Complex(Organic):
                 field.UFFAddTorsionConstraint(*quartet, False, low, high, 10.0)
         return field
 
-    def _bound_too(self, x):
+    def _bound_too(self, x, clear=0.0):
         """Contacts between metals and free donor atoms, with their lengths."""
         length = np.linalg.norm(x[self.loose[:, 0]] - x[self.loose[:, 1]], axis=1)
-        close = length < self.within
+        close = length < self.within - clear
         return list(zip(self.loose[close], length[close].tolist()))
 
-    def also_bound(self, x):
+    def also_bound(self, x, clear=0.0):
         """Free donor atoms that have bound to a metal, for the user. Atom numbers count from one.
 
-        Contacts of the input do not count, nor do neighbours of a donor, which are always close.
+        Contacts of the input do not count, nor do neighbours of a donor, which are always close. clear
+        is by how many angstrom these bonds have to be shorter than the longest ones that count.
         """
-        known = {(m, i) for (m, i), _ in self._bound_too(self.reference)}
+        known = {(m, i) for given in self.accepted for (m, i), _ in self._bound_too(given)}
         return [
             f"{self.elements[m]}{m + 1}-{self.elements[i]}{i + 1} {length:.2f}"
-            for (m, i), length in self._bound_too(np.asarray(x, dtype=float))
+            for (m, i), length in self._bound_too(np.asarray(x, dtype=float), clear)
             if (m, i) not in known and not set(self._near(int(i))) & set(self.metals[int(m)])
         ]
 
-    def overbound(self, x):
+    def overbound(self, x, clear=0.0):
         """Has a free donor atom bound to a metal although this is not wanted?"""
-        return not self.new_bonds and bool(self.also_bound(x))
+        return not self.new_bonds and bool(self.also_bound(x, clear))
 
     def tidy(self, x, drift=5.0, force=200.0, steps=60):
         """Remove clashes while no torsion moves more than drift degrees.

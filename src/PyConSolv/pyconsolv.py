@@ -211,6 +211,12 @@ def dispatch(args, job):
         raise ValueError('Water-interaction charges require CHARMM and cannot be combined with internal RESP')
     if args.forcefield == 'charmm' and (args.engine == 'gromacs' or args.restraint or args.cartesianrst):
         raise ValueError('CHARMM does not support GROMACS or restraint setup')
+    if args.forcefield == 'charmm' and not (args.qm_only or args.plan_regions or args.edit_regions):
+        from PyConSolv.interfaces.fftk import nonbonded_of
+        from PyConSolv.misc.inputparser import METALS
+        # Otherwise the job would stop only after the QM calculations.
+        elements = [line.split()[0] for line in path.read_text().splitlines()[2:] if line.strip()]
+        nonbonded_of(element for element in elements if element.upper() in METALS)
     if not (args.fragment or args.independent or args.plan_regions) and (args.fragment_charge is not None or args.fragment_multiplicity is not None):
         raise ValueError('Fragment charge and multiplicity require --fragment')
     if not math.isfinite(args.radius) or args.radius <= 0:

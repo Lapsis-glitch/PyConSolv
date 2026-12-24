@@ -12,11 +12,12 @@ from PyConSolv.interfaces.calculate import Calculation
 from PyConSolv.misc.Task import Task
 from PyConSolv.misc.fragmenting import Fragmentor
 from PyConSolv.misc.frcmod_merge import merge_fragment_frcmod
+from tests.helpers import write_pdb
 
 
 REFERENCE = Path(__file__).resolve().parent / 'TestReference'
-TWO_METALS = '''7
-Two platinum sites with a truncated carbon chain
+TWO_METALS = '''16
+Two platinum sites, one of them with a propyl chain
 N 2 0 0
 Pt 0 0 0
 C 3.4 0 0
@@ -24,6 +25,15 @@ C 4.9 0 0
 C 6.4 0 0
 N 14 0 0
 Pt 16 0 0
+H 3.4 0.9 0.6
+H 3.4 -0.9 0.6
+H 4.9 0.9 0.6
+H 4.9 -0.9 0.6
+H 6.8 0 1.03
+H 6.8 0.9 -0.5
+H 6.8 -0.9 -0.5
+H 1.7 0 -1
+H 14.3 0 1
 '''
 
 
@@ -38,7 +48,7 @@ class TestSubstructure(unittest.TestCase):
     def test_extract_both_centres_and_cap_beyond_coordination_angles(self):
         frag = Fragmentor(self.source, radius=1)
         frag.checkBreakPoint()
-        self.assertEqual(frag.keep, [0, 1, 2, 3, 5, 6])
+        self.assertEqual(frag.keep, [0, 1, 2, 3, 5, 6, 7, 8, 14, 15])
         self.assertEqual(frag.hydrogenate_list, [3])
         self.assertIn('H 4.49000000', frag.cutStructure())
         self.assertEqual(frag.cutStructure().count('Pt '), 2)
@@ -66,7 +76,7 @@ class TestSubstructure(unittest.TestCase):
                                    charge=0, fragment_charge=1, fragment_multiplicity=3)
         self.assertEqual(status, 1)
         self.assertEqual(self.source.read_text(), TWO_METALS)
-        self.assertEqual(charmm.call_args.kwargs['full_indices'], [1, 6, 0, 2, None, 5])
+        self.assertEqual(charmm.call_args.kwargs['full_indices'], [1, 6, 0, 2, None, 7, 8, 14, 5, 15])
         self.assertEqual(charmm.call_args.kwargs['charge'], 0)
         qm = self.root / 'substructure/orca_calculations'
         opt = (qm / 'opt/orca_opt.inp').read_text()
@@ -83,6 +93,7 @@ class TestSubstructure(unittest.TestCase):
     def test_site_type_transfer_reordered_sites_and_fail_closed(self):
         fragment = self.root / 'fragment'
         fragment.mkdir()
+        write_pdb(fragment, [(1, 'Fe', 0, 0, 0), (2, 'Fe', 9, 0, 0), (3, 'N', 2, 0, 0), (4, 'N', 11, 0, 0)])
         (fragment / 'Connections_old').write_text('0 1 2 3')
         (self.root / 'Connections_old').write_text('0 1 3 2 4')
         fingerprint = ('1-FE-FE 1 FE -> M1\n2-M2-FE 2 FE -> M2\n'

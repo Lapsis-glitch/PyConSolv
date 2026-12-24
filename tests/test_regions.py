@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+from rdkit import Chem
+from rdkit.Chem import AllChem
 
 from PyConSolv.misc.fragmenting import Fragmentor
 from PyConSolv.misc.region_editor import RegionEditor, edit_regions
@@ -16,6 +18,73 @@ from tests.test_molecules import copper_acetate
 
 
 DIMER = Path(TESTFILES, 'diplatinum.xyz')
+
+
+def complex_of(smiles):
+    """XYZ text of a zinc atom at the first atom of a molecule, on the side away from its neighbours."""
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    AllChem.EmbedMolecule(mol, randomSeed=7)
+    AllChem.MMFFOptimizeMolecule(mol)
+    x = mol.GetConformer().GetPositions()
+    away = sum((x[0] - x[a.GetIdx()]) / np.linalg.norm(x[0] - x[a.GetIdx()]) for a in mol.GetAtomWithIdx(0).GetNeighbors())
+    metal = x[0] + 2.05 * away / np.linalg.norm(away)
+    rows = [('Zn', *metal), *((a.GetSymbol(), *x[a.GetIdx()]) for a in mol.GetAtoms())]
+    return f'{len(rows)}\n\n' + ''.join('%s %.5f %.5f %.5f\n' % row for row in rows)
+
+
+class TestCuts(unittest.TestCase):
+    """--fragment and --independent put hydrogen atoms in the same places."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.model = Path(temp.name, 'model.xyz')
+
+    def cuts(self, radius=1.0, groups=None):
+        """Elements of the retained and the replaced atom of each cut, and the retained atoms."""
+        graph = Fragmentor(self.model, radius)
+        graph.checkBreakPoint()
+        replaced, atoms = set(graph.hydrogenate_list), graph.xyz.atoms
+        kept = set(graph.keep) - replaced
+        region, = plan_regions(self.model, radius, groups)
+        if not groups:
+            self.assertEqual({i for i in region.indices if i is not None}, kept)
+            self.assertEqual({j for _, j in region.boundary}, replaced)
+        inside = {i for i in region.indices if i is not None}
+        return sorted((str(atoms[i]), str(atoms[j])) for i, j in region.boundary), inside
+
+    def test_only_suitable_bonds_are_cut(self):
+        for smiles, cuts, elements in (
+                ('[NH-]C(=O)CCC', 1, 'CHNO'),  # the oxygen atom of C=O stays
+                ('OC(F)(F)F', 0, 'CFFFHO'),
+                ('NCC(F)(F)F', 1, 'CHHHHN'),  # the CF3 group is outside
+                ('[O-]SCCC', 1, 'CHHOS'),  # GAFF has another type for S-H
+                ('NCSCC', 1, 'CHHHHN'),
+                ('NN(CC)CC', 2, 'CCHHHHHHNN'),
+                ('NC=CCC', 1, 'CCHHHHN'),  # a double bond stays whole
+                ('NCC=CCC', 1, 'CHHHHN'),
+                ('n1ccccc1-c1ccccc1', 0, 'C' * 11 + 'H' * 9 + 'N'),  # nor does the type of carbon change here
+                ('n1ccc(-c2ccccc2)cc1', 1, 'C' * 5 + 'H' * 4 + 'N')):
+            with self.subTest(smiles):
+                self.model.write_text(complex_of(smiles))
+                found, kept = self.cuts()
+                self.assertEqual(len(found), cuts)
+                atoms = [line.split()[0] for line in self.model.read_text().splitlines()[2:]]
+                self.assertEqual(sorted(atoms[i] for i in kept if i), sorted(elements))
+
+    def test_parts_without_a_metal_are_left_out(self):
+        """The end of a ligand can be close to the metal although the chain to it is not."""
+        angle = np.radians(np.linspace(0, 330, 23))  # nearly a circle through the metal
+        ring = np.c_[5.8 - 5.8 * np.cos(angle), 5.8 * np.sin(angle), 0 * angle]
+        elements = ['Zn', 'N', *'C' * 21]
+        self.model.write_text(f'{len(ring)}\n\n' + ''.join('%s %.4f %.4f %.4f\n' % (e, *x) for e, x in zip(elements, ring)))
+        self.assertLess(np.linalg.norm(ring[-1]), 4.0)
+        found, kept = self.cuts(radius=4.0)
+        self.assertEqual(found, [('C', 'C')])
+        self.assertEqual(kept, set(range(len(kept))))
+        # Atoms that the user includes stay.
+        found, more = self.cuts(4.0, [{'metals': [1], 'include': [len(ring)]}])
+        self.assertEqual((len(found), more), (2, kept | {len(ring) - 1}))
 
 
 class TestRegionPlanner(unittest.TestCase):

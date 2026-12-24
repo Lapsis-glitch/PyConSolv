@@ -789,7 +789,7 @@ def test_bonds_that_the_input_does_not_have_are_named(monkeypatch):
     for i in (3, 5):  # a free oxygen atom and a nitrogen atom beside a donor
         x[i] = x[0] + 2.4 * (x[i] - x[0]) / np.linalg.norm(x[i] - x[0])
     assert system.also_bound(x.tolist()) == ["Pt1-O4 2.40"]
-    monkeypatch.setattr(system, "reference", x)
+    monkeypatch.setattr(system, "accepted", [system.reference, x])
     assert system.also_bound(x) == []
 
 
@@ -798,32 +798,59 @@ def test_new_bonds_to_a_metal_can_be_excluded(monkeypatch):
     system, _ = setup("AQAHUY")
     strict = Complex(load_complex(path("AQAHUY")), new_bonds=False)
     assert system.arms and not strict.arms and strict.validated(strict.reference) == ""
+
+    def moved(x, further):
+        """The same structure with the free donor atom further away from the metal."""
+        name, _ = system.also_bound(x)[0].split()
+        metal, free = (int("".join(c for c in atom if c.isdigit())) - 1 for atom in name.split("-"))
+        y = x.copy()
+        y[free] += further * (x[free] - x[metal]) / np.linalg.norm(x[free] - x[metal])
+        return y
+
     contacts, rng = explore.Contacts(system), np.random.default_rng(1)
-    made = (system.tidy(x) for x in (contacts.propose(rng) for _ in range(100)) if x is not None)
-    bound = next(x for x in made if x is not None and not system.validated(x) and system.also_bound(x))
-    assert strict.validated(bound) == "new_bond"
+    for x in (contacts.propose(rng) for _ in range(200)):
+        x = None if x is None else system.tidy(x)
+        if x is None or system.validated(x) or not system.also_bound(x):
+            continue
+        assert strict.validated(x) == "new_bond"
+        away, close = moved(x, 0.4), moved(x, -0.5)
+        if strict.validated(away) == system.validated(close) == "":
+            break
+    else:
+        raise AssertionError("No proposal has an additional bond")
+    assert strict.validated(close) == "new_bond"
 
-    # The free donor atom is on its way to the metal.
-    (name, _), start = system.also_bound(bound)[0].split(), bound.copy()
-    metal, free = (int("".join(c for c in atom if c.isdigit())) - 1 for atom in name.split("-"))
-    start[free] += 0.8 * (bound[free] - bound[metal]) / np.linalg.norm(bound[free] - bound[metal])
-    assert not system.also_bound(start)
+    class Springs:
+        """A surface whose only minimum has the distances of a given structure."""
 
-    class Spring:
-        evaluations = 0
+        def __init__(self, end):
+            self.first, self.second = np.triu_indices(len(end), 1)
+            self.lengths, self.evaluations = self.distances(end / BOHR)[1], 0
+
+        def distances(self, y):
+            vectors = y[self.first] - y[self.second]
+            return vectors, np.linalg.norm(vectors, axis=1)
 
         def __call__(self, y):
             self.evaluations += 1
-            slope = 0.3 * (y - bound / BOHR)
-            return (slope**2).sum() / 0.6, slope
+            vectors, lengths = self.distances(y)
+            change, slope = (lengths - self.lengths) / self.lengths, np.zeros_like(y)
+            pull = (0.5 * change / self.lengths / lengths)[:, None] * vectors
+            np.add.at(slope, self.first, pull)
+            np.add.at(slope, self.second, -pull)
+            return 0.25 * (change**2).sum(), slope
 
-    rows = []
-    for each in (system, strict):
-        monkeypatch.setattr(explore, "_worker", dict(system=each, surface=lambda: Spring()))
-        rows.append(explore._minimum(start.tolist()))
-    free_to_bind, dropped = rows
+    def minimum(which, begin, end):
+        monkeypatch.setattr(explore, "_worker", dict(system=which, surface=lambda: Springs(end)))
+        return explore._minimum(begin.tolist())
+
+    free_to_bind, dropped = (minimum(each, away, close) for each in (system, strict))
     assert "stopped" not in free_to_bind and "issue" not in free_to_bind
     assert dropped["stopped"] == "new_bond" and dropped["evaluations"] < free_to_bind["evaluations"]
+    # A contact at the beginning can open again. Every fifth conformer of some complexes was lost here.
+    assert strict.overbound(close, explore.CLEAR)
+    opened = minimum(strict, close, away)
+    assert "stopped" not in opened and "issue" not in opened and not strict.overbound(np.array(opened["x"]))
 
 
 def test_other_compounds_are_reported(surface, tmp_path, capsys):
@@ -1432,6 +1459,21 @@ def test_conformers_of_a_complex_from_a_file(tmp_path):
     write_structures(file, system.elements, [system.reference, other], ["", ""])
     with pytest.raises(ValueError, match="2 is no conformer of structure 1: orientation"):
         explicit._read(None, file, 0)
+
+
+def test_file_of_a_search_without_new_bonds(tmp_path):
+    """Then only those contacts of free donor atoms count that one of the structures has."""
+    system, _ = setup("AQAHUY")
+    contacts, rng = explore.Contacts(system), np.random.default_rng(1)
+    made = (system.tidy(x) for x in (contacts.propose(rng) for _ in range(100)) if x is not None)
+    bound = next(x for x in made if x is not None and not system.validated(x) and system.also_bound(x))
+    one, two = tmp_path / "one.xyz", tmp_path / "two.xyz"
+    write_structures(one, system.elements, [system.reference], [""])
+    write_structures(two, system.elements, [system.reference, bound], ["", ""])
+    for file, new_bonds, issue in ((one, True, ""), (one, False, "new_bond"), (two, False, "")):
+        assert explicit._read(None, file, 0, new_bonds)[0].validated(bound) == issue
+    with pytest.raises(ValueError, match="only for metal complexes"):
+        explicit.populations(tmp_path / "run", "conformers.sdf", new_bonds=False)
 
 
 def test_alkylidene_swings_as_far_as_in_the_conformers(tmp_path, monkeypatch):

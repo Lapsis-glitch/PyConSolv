@@ -10,10 +10,10 @@ import parmed as pmd
 
 from PyConSolv.interfaces.charmm import CharmmInterface
 from PyConSolv.interfaces.fftk import HA_BOHR2_TO_KCAL_ANG2, seminarioAngle
-from PyConSolv.misc.frcmod_merge import check_region_frcmod, fill_straight, merge_regions_frcmod, missing_constants
+from PyConSolv.misc.frcmod_merge import check_region_frcmod, fill_straight, merge_regions_frcmod
 from PyConSolv.misc.inputparser import XYZ
 from PyConSolv.misc.regions import RegionPlanner
-from tests.helpers import REFERENCE, TESTFILES, radii_files
+from tests.helpers import REFERENCE, TESTFILES, radii_files, write_pdb, write_site
 
 
 def geometry(path):
@@ -144,7 +144,9 @@ class TestRegionalAmber(unittest.TestCase):
             part.mkdir()
             (part / 'input.xyz').write_text('4\ncapped\nFe\nN\nC\nH\n')
             (part / 'Connections_old').write_text('0 2 1 3')
-            (part / 'LIG_standard.fingerprint').write_text('1-FE-FE 1 FE -> M1\n2-L-N 3 n3 -> Y1\n')
+            write_pdb(part, [(1, 'Fe', 0, 0, 0), (2, 'C', 2.5, 1.4, 0), (2, 'N', 2, 0, 0), (2, 'H', 3.6, 1.4, 0)])
+            (part / 'LIG_standard.fingerprint').write_text(
+                '1-FE-FE 1 FE -> M1\n2-L-C 2 c -> c\n2-L-N 3 n3 -> Y1\n2-L-H 4 hc -> hc\nLINK 1-FE 3-N\n')
             (part / 'LIG_mcpbpy.frcmod').write_text(
                 f'BOND\nM1-Y1 {120+i} 2.0\n\nANGL\nM1-Y1-c  {50+i} 110\n')
             self.jobs.append((part, mapping))
@@ -156,75 +158,84 @@ class TestRegionalAmber(unittest.TestCase):
                          'BOND\nM1-Y2   120 2.0\nY1-M2   121 2.0\nc -c  350 1.5\n\nANGL\n'
                          'c -Y2-M1   50 110\nM2-Y1-c    51 110\n\nDIHE\nM1-Y2-c -c  1 0 0 3\n')
 
-    def test_negative_seminario_constants(self):
-        # MCPB.py writes 0.00 for them. The first lines are those of a copper(I) iodide complex.
+    def test_unusable_constants_of_a_region(self):
         site = self.jobs[0][0]
         self.assertIsNone(check_region_frcmod(site))
-        (site / 'LIG_mcpbpy.frcmod').write_text(
-            'MASS\nM1 63.55 Cu ion\n\nBOND\nM1-Y1   28.7    2.0732    Created by Seminario method\n'
-            'ca-Y2  488.0    1.3390\n\nANGL\nY2-M1-Y1   6.80    81.44\nY3-M1-Y1   0.00    139.26\n'
-            'Y3-M1-Y2   0.00    139.24\nY1-M1-Y1   0.00    0.00\nM1-Y3-ca    nan    180.00\n'
-            'ca-Y1-ca    0.0      117.22\n\nDIHE\nM1-Y1-ca-c3    3       0.00       0.00   3.0\n')
-        # MCPB.py writes nan for an angle that is exactly straight.
-        self.assertEqual(missing_constants(site), ['Y3-M1-Y1', 'Y3-M1-Y2', 'M1-Y3-ca'])
-        with self.assertRaisesRegex(ValueError, 'M1-Y3-ca: nan'):
-            check_region_frcmod(site)
-        (site / 'LIG_mcpbpy.frcmod').write_text((site / 'LIG_mcpbpy.frcmod').read_text().replace('nan', '9.5'))
-        with self.assertRaisesRegex(ValueError, 'Y3-M1-Y1, Y3-M1-Y2: no force constant.*negative constant'):
-            check_region_frcmod(site)
-
-    def test_ligands_bound_through_neighbouring_atoms(self):
-        """Their bonds hold the angles within them, and one constant holds each pair of ligands."""
-        site = self.jobs[0][0]
-        bonds = 'BOND\n' + ''.join(f'M1-{t}   60.0    2.3\n' for t in ('Y1', 'Y2', 'Z1', 'Y3')) + (
-            'Y1-Y2  400.0   1.42\nY2-Z1  400.0   1.42\n\nANGL\n')
-        angles = {'M1-Y1-Y2': 0, 'Y1-M1-Z1': 0, 'Y1-Y2-Z1': 60, 'Y3-M1-Y1': 0, 'Y2-M1-Y3': 12.5, 'Z1-M1-Y3': 0,
-                  'M1-Y2-hc': 20}
-        for changed, missing in (({}, []), ({'M1-Y2-hc': 0}, ['M1-Y2-hc']),
-                                 ({'Y2-M1-Y3': 0}, ['Y3-M1-Y1', 'Y2-M1-Y3', 'Z1-M1-Y3'])):
-            with self.subTest(changed):
-                (site / 'LIG_mcpbpy.frcmod').write_text(
-                    bonds + ''.join(f'{types}   {k:.2f}   75.0\n' for types, k in {**angles, **changed}.items()))
-                self.assertEqual(missing_constants(site), missing)
-                if missing:
-                    self.assertRaises(ValueError, check_region_frcmod, site)
-                else:
-                    check_region_frcmod(site)
+        # MCPB.py writes 0.00 for a negative constant and nan for an angle that is exactly straight.
+        for constant, error in (('0.00', 'M1-Y1-c: no force constant.*negative constant'), ('nan', 'M1-Y1-c: nan')):
+            (site / 'LIG_mcpbpy.frcmod').write_text(
+                'MASS\nM1 63.55 Cu ion\n\nBOND\nM1-Y1   28.7    2.0732    Created by Seminario method\n'
+                f'c -Y1  488.0    1.3390\n\nANGL\nM1-Y1-c    {constant}    139.26\nY1-M1-Y1   0.00    0.00\n'
+                'c -Y1-c     0.0      117.22\n\nDIHE\nM1-Y1-c -hc    3       0.00       0.00   3.0\n')
+            with self.assertRaisesRegex(ValueError, error):
+                check_region_frcmod(site)
 
     def test_names_of_more_than_nine_donors(self):
-        """After Y9, MCPB.py continues with Z1. Sandwich complexes with --fragment failed because of this."""
-        donors = [*(f'Y{i}' for i in range(1, 10)), 'Z1']
-        atoms = ''.join(f'{i}-L-N{i} {i} n3 -> {name}\n' for i, name in enumerate(donors, 2))
-        for folder in (self.jobs[0][0], self.full):
-            (folder / 'input.xyz').write_text('11\n\nFe\n' + 'N\n' * 10)
-            (folder / 'Connections_old').write_text(' '.join(map(str, range(11))))
-            (folder / 'LIG_standard.fingerprint').write_text('1-FE-FE 1 FE -> M1\n' + atoms)
-        (self.jobs[0][0] / 'LIG_mcpbpy.frcmod').write_text(
-            'BOND\n' + ''.join(f'M1-{name}  {50 + i} 2.0\n' for i, name in enumerate(donors)) + '\nANGL\n')
-        self.target.write_text('BOND\n' + ''.join(f'M1-{name}  0 0\n' for name in donors) + '\nANGL\n')
-        types, = merge_regions_frcmod([(self.jobs[0][0], list(range(11)))], self.full)
-        self.assertEqual(types['Z1'], 'Z1')
-        self.assertIn('M1-Z1   59 2.0', self.target.read_text())
+        """After Y9, MCPB.py continues with Z1, but each region starts with Y1 again."""
+        corners = [(x, y, z) for x in (-1.2, 1.2) for y in (-1.2, 1.2) for z in (-1.2, 1.2)]
+        for count in (1, 2):  # one metal with ten donors, or two metals with six donors each
+            shape = corners + [(2.1, 0, 0), (-2.1, 0, 0)] if count == 1 else corners[:6]
+            metals = [('Fe', 9 * n, 0, 0) for n in range(count)]
+            ligands = [[[('N', x + 9 * n, y, z)] for x, y, z in shape] for n in range(count)]
+            write_site(self.full, metals, sum(ligands, []))
+            jobs = []
+            for n, (metal, donors) in enumerate(zip(metals, ligands)):
+                part = self.full / f'site{count}{n}'
+                bonds = {f'M1-{"YZ"[i // 9]}{i % 9 + 1}': 100.0 + 50 * n + i for i in range(len(shape))}
+                write_site(part, [metal], donors, bonds)
+                first = count + n * len(shape)
+                jobs.append((part, [n, *range(first, first + len(shape))]))
+            types = merge_regions_frcmod(jobs, self.full)
+            self.assertEqual(types[-1]['Y6'], 'Y6' if count == 1 else 'Z3')
+            last = 'M1-Z1   109.00' if count == 1 else 'M2-Z3   155.00'
+            self.assertIn(last, self.target.read_text())
+
+    def test_metals_that_are_bound_to_each_other(self):
+        """MCPB.py calls the second metal Y1, like a donor. Its terms were taken for those of a ligand."""
+        metals = [('Mn', 0, 0, 0), ('Mn', 2.9, 0, 0)]
+        ligands = [[('C', 2.9 * n, y, 0), ('O', 2.9 * n, 1.65 * y, 0)] for n in (0, 1) for y in (1.8, -1.8)]
+        part = self.full / 'dimer'
+        terms = write_site(part, metals, ligands, {'M1-Y1': 77.0, 'M1-Y1-Y4': 33.0, 'Y1-Y4-o': 22.0}, reach=2.95)
+        self.assertIn('Y1-Y4-o', terms)
+        write_site(self.full, metals, ligands, reach=2.95, default=0.0)
+        mapping, = merge_regions_frcmod([(part, list(range(10)))], self.full)
+        self.assertEqual(mapping['Y1'], 'Y1')
+        for line in ('M1-Y1   77.00', 'M1-Y1-Y4   33.00', 'Y1-Y4-o    22.00', 'Y4-Y1-Y5   50.00'):
+            self.assertIn(line, self.target.read_text())
+        # A metal of the region has to be one in the full structure, too.
+        fingerprint = self.full / 'LIG_standard.fingerprint'
+        self.assertEqual(fingerprint.read_text().count(' MN -> Y1'), 1)
+        fingerprint.write_text(fingerprint.read_text().replace(' MN -> Y1', ' n3 -> Y1'))
+        with self.assertRaisesRegex(ValueError, 'Cannot map fragment site Y1'):
+            merge_regions_frcmod([(part, list(range(10)))], self.full)
 
     def test_straight_angle_gets_a_constant(self):
         """MCPB.py writes nan. The energy here is k (theta - 180)^2, with the angles in both planes."""
-        site, k, (r, s) = self.jobs[0][0], 40.0, (2.3, 2.0)
-        x = np.array([[0, 0, 0], [0, 0, r], [0, 0, -s]])
-        hessian = np.zeros((9, 9))
-        for axis in (0, 1):
-            bend = np.zeros(9)
-            bend[[axis, 3 + axis, 6 + axis]] = -1 / r - 1 / s, 1 / r, 1 / s
-            hessian += 2 * k * np.outer(bend, bend)
+        site, (r, s) = self.jobs[0][0], (2.3, 2.0)
         (site / 'input.xyz').write_text('3\n\nHg 0 0 0\nCl 0 0 2.3\nCl 0 0 -2.0\n')
         (site / 'Connections_old').write_text('0 2 1')
-        (site / 'LIG_standard.fingerprint').write_text(
-            '1-HG-HG 1 HG -> M1\n2-B-CL0 2 Cl -> Y1\n3-C-CL1 3 Cl -> Y2\nLINK 1-HG 2-CL0\nLINK 1-HG 3-CL1\n')
-        (site / 'LIG_mcpbpy.frcmod').write_text(
-            'BOND\nM1-Y1  90.0  2.0\nM1-Y2  80.0  2.3\n\nANGL\nY1-M1-Y2    nan    180.00\n')
-        with patch('PyConSolv.interfaces.fftk.parseOrcaHessian', return_value=hessian / HA_BOHR2_TO_KCAL_ANG2):
-            fill_straight(site, site)
-        self.assertIn('Y1-M1-Y2   40.00    180.00 ', (site / 'LIG_mcpbpy.frcmod').read_text())
-        check_region_frcmod(site)
+        write_pdb(site, [(1, 'Hg', 0, 0, 0), (2, 'Cl', 0, 0, -s), (3, 'Cl', 0, 0, r)])
+        # The middle atom can also be a second metal, which MCPB.py calls Z2, for example.
+        for metal, k in (('M1', 40.0), ('Z2', 40.0), ('M1', -40.0)):
+            hessian = np.zeros((9, 9))
+            for axis in (0, 1):
+                bend = np.zeros(9)
+                bend[[axis, 3 + axis, 6 + axis]] = -1 / r - 1 / s, 1 / r, 1 / s
+                hessian += 2 * k * np.outer(bend, bend)
+            (site / 'LIG_standard.fingerprint').write_text(
+                f'1-HG-HG 1 HG -> {metal}\n2-B-CL0 2 Cl -> Y1\n3-C-CL1 3 Cl -> Y2\nLINK 1-HG 2-CL0\nLINK 1-HG 3-CL1\n')
+            (site / 'LIG_mcpbpy.frcmod').write_text(
+                f'BOND\n{metal}-Y1  90.0  2.0\n{metal}-Y2  80.0  2.3\n\nANGL\nY1-{metal}-Y2    nan    180.00\n')
+            with patch('PyConSolv.interfaces.fftk.parseOrcaHessian', return_value=hessian / HA_BOHR2_TO_KCAL_ANG2):
+                fill_straight(site, site)
+            text = (site / 'LIG_mcpbpy.frcmod').read_text()
+            if k > 0:
+                self.assertIn(f'Y1-{metal}-Y2   40.00    180.00 ', text)
+                check_region_frcmod(site)
+            else:  # MCPB.py writes zero for all other negative constants, too
+                self.assertIn(f'Y1-{metal}-Y2   0.00    180.00 ', text)
+                with self.assertRaisesRegex(ValueError, 'Y1-M1-Y2: no force constant'):
+                    check_region_frcmod(site)
 
     def test_missing_full_system_terms_rejected_before_update(self):
         for line, error in [('M1-Y2 0 0', 'donor bonds'), ('M2-Y1-c  0 0', 'angles')]:

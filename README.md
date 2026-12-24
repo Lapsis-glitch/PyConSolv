@@ -109,7 +109,7 @@ Large polyatomic ions can cause tleap to demand substantially more space than ex
 pyconsolv complex.xyz --fragment --radius 4.0 --fragment-charge 0 --fragment-multiplicity 1
 ```
 
-The fragment includes the neighborhoods of all detected metals, local rings and atoms needed to define coordination angles. Boundary atoms become hydrogen caps. Inspect `substructure/substructure.xyz` and verify the capped model's charge and spin, which otherwise default to the full system's values. Fragment hydrogens relax before the frequency calculation. The full structure still needs an optimization or single point and full-system charges. Only the fragment needs the costly Hessian. AMBER transfers metal bonds and angles by mapped atom identity. CHARMM uses the fragment Hessian with the full-system atom types. If the mapping fails, inspect the connectivity and try a larger fragment in a fresh directory.
+The fragment includes the neighborhoods of all detected metals, local rings and atoms needed to define coordination angles. Boundary atoms become hydrogen caps. Double bonds stay whole. Inspect `substructure/substructure.xyz` and verify the capped model's charge and spin, which otherwise default to the full system's values. Fragment hydrogens relax before the frequency calculation. The full structure still needs an optimization or single point and full-system charges. Only the fragment needs the costly Hessian. AMBER transfers metal bonds and angles by mapped atom identity. CHARMM uses the fragment Hessian with the full-system atom types. If the mapping fails, inspect the connectivity and try a larger fragment in a fresh directory.
 
 ### Two metal sites separated by an MM linker
 

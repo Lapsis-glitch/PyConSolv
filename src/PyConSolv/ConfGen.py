@@ -632,12 +632,6 @@ class PyConSolv:
             from .misc.frcmod_merge import merge_regions_frcmod
             sites = [(folder / 'MCPB_setup', ids) for folder, ids in self._mapped_regions()]
             merge_regions_frcmod(sites, Path(self.MCPB))
-        elif self.hasMetal and not self.fragment_full:
-            from .misc.frcmod_merge import missing_constants
-            free = missing_constants(self.MCPB)
-            if free:
-                print(Color.RED + f'No force constant for {", ".join(free)}. The Hessian gave a negative value, so '
-                      'nothing holds these terms. Check the geometry at the metal in every simulation.' + Color.END)
         return self.MCPB_finalize()
 
     def MCPB_setup_step(self, use_qm: bool = True):
@@ -772,7 +766,17 @@ class PyConSolv:
         if not box_line:
             raise ValueError('Missing solvatebox in LIG_tleap.in')
         self.amber.changeBoxSize(leap, self.boxsize - float(box_line.split()[3]))
-        self.status = self.amber.runTleap() if not self.hasMetal or make_room(self.MCPB) else 0
+        self.status = 1
+        if self.hasMetal:
+            self.status = int(make_room(self.MCPB))
+        if self.hasMetal and self.status:
+            from .misc.stiffness import missing_constants
+            free = missing_constants(self.MCPB)
+            if free:
+                print(Color.RED + f'No force constant for {", ".join(free)}. The Hessian gave a negative value, and '
+                      'nothing else holds these terms. Check the geometry at the metal in every simulation.' + Color.END)
+        if self.status:
+            self.status = self.amber.runTleap()
 
         if self.status == 0:
             error('Tleap')

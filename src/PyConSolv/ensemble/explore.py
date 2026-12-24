@@ -70,6 +70,9 @@ DEPTH = 30.0
 CLOSER, CLOSEST = 0.6, 0.3
 CANDIDATES = 4  # moves drawn for each one that is used; the pair model selects them
 LEAST, MOST = 0.02, 0.9  # limits for the chance of success that an optimization needs
+# An optimization ends early at an unwanted bond to a metal if the bond is shorter than the limit for the
+# final structure by this many angstrom and the next step promises at most this many kcal/mol.
+CLEAR, SETTLED = 0.2, 0.5
 # What an operator promises fades by the first factor with each batch of its own and by the second with
 # each batch of another one. Operators that were poor early on are therefore tried again. The pair
 # model improves with the amount of data, and a trial is cheap because poor starts only wait.
@@ -253,7 +256,8 @@ def _relax(job, watch=None):
     def stop(x, energy, change):
         if system.collapsed(x * BOHR):
             return dict(stopped="collapse")
-        if system.overbound(x * BOHR):
+        # Many contacts on the way open again.
+        if abs(change) * backends.HARTREE < SETTLED and system.overbound(x * BOHR, CLEAR):
             return dict(stopped="new_bond")
         return watch and watch(x, energy, change)
     try:

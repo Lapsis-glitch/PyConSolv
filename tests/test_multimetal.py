@@ -10,7 +10,7 @@ import numpy as np
 from PyConSolv.ConfGen import PyConSolv
 from PyConSolv.interfaces.amber import amberInterface, make_room, unique_links, warn_early, warn_unbound
 from PyConSolv.misc.inputparser import XYZ, missing_bonds, surplus
-from tests.helpers import TempDir, radii_files
+from tests.helpers import TempDir, radii_files, write_pdb
 
 
 # The oxygen precedes the Fe centres in the XYZ and bridges both. The
@@ -139,11 +139,30 @@ class TestMultipleMetals(unittest.TestCase):
     def test_each_bond_to_a_metal_is_listed_once(self):
         """MCPB.py divides by zero if one of two atoms that it counts as metals is bound to itself."""
         fingerprint = self.work / 'LIG_standard.fingerprint'
-        fingerprint.write_text('1-W-W-W W -> M1\n2-AS-AS-AS AS -> Y1\nLINK 1-W 3-C1\nLINK 1-W 2-AS\n'
-                               'LINK 2-AS 2-AS\nLINK 1-W 3-C1\nLINK 2-AS 1-W\n')
+        atoms = '1-RE-RE 1 RE -> M1\n2-M2-RE 2 RE -> Y1\n3-C-O1 3 O -> Y2\n'
+        fingerprint.write_text(atoms + 'LINK 1-RE 3-O1\nLINK 1-RE 2-RE\nLINK 2-RE 2-RE\nLINK 1-RE 3-O1\n'
+                                       'LINK 2-RE 1-RE\n')
         unique_links(self.work)
-        self.assertEqual(fingerprint.read_text(), '1-W-W-W W -> M1\n2-AS-AS-AS AS -> Y1\nLINK 1-W 3-C1\n'
-                                                  'LINK 1-W 2-AS\n')
+        self.assertEqual(fingerprint.read_text(), atoms + 'LINK 1-RE 3-O1\nLINK 1-RE 2-RE\n')
+
+    def test_selenium_is_not_bound_to_second_neighbours(self):
+        """MCPB.py counts it as a metal and binds all N, O, S and halogen atoms within 2.8 A to it."""
+        write_pdb(self.work, [(1, 'Fe', 0, 0, 0), (2, 'Se', 2.35, 0, 0), (3, 'C', 2.85, 1.864, 0),
+                              (3, 'O', 4.009, 2.174, 0), (4, 'N', 0, -2.0, 0)])
+        fingerprint, wanted = self.work / 'LIG_standard.fingerprint', self.work / 'metalConnections'
+        atoms = ('1-FE-FE1 1 FE -> M1\n2-SE-SE2 2 SE -> Y1\n3-C-C3 3 c -> Y2\n3-C-O4 4 {:<2} -> {:<2}\n'
+                 '4-D-N5 5 N -> Y4\n')
+        real = 'LINK 1-FE1 2-SE2\nLINK 1-FE1 5-N5\nLINK 2-SE2 3-C3\n'
+        found = atoms.format('o', 'Y3') + real + 'LINK 2-SE2 4-O4\nLINK 2-SE2 1-FE1\nLINK 2-SE2 2-SE2\n'
+        wanted.write_text('0 @SE2 1\n1 @C3 2\n0 @N5 4\n')
+        fingerprint.write_text(found)
+        unique_links(self.work)
+        self.assertEqual(fingerprint.read_text().split(), (atoms.format('o', 'o') + real).split())
+        # A bond that the user lists stays.
+        wanted.write_text(wanted.read_text() + '1 @O4 3\n')
+        fingerprint.write_text(found)
+        unique_links(self.work)
+        self.assertEqual(fingerprint.read_text(), atoms.format('o', 'Y3') + real + 'LINK 2-SE2 4-O4\n')
 
     def test_mcpb_failure_is_reported(self):
         (self.work / 'input.in').write_text('ion_ids 1\n')
@@ -259,6 +278,37 @@ class TestLongBonds(unittest.TestCase):
         self.assertIn('There is no bond for RH-RH (2.40 A), because ligands hold these metals together', text)
         self.assertTrue(text.split('\x1b')[1].endswith('\n0 @RH 1'), text)
 
+    def test_hydrides_do_not_hold_metals_together(self):
+        """LEaP makes one bond per hydrogen atom, so [H2Re2(CO)8] would fall into two halves."""
+        carbonyls = [(element, (0.5 * 3.14 + r * 0.6) * side, r * 0.8 * y, 0) for side in (1, -1) for y in (1, -1)
+                     for element, r in (('C', 1.95), ('O', 3.1))]
+        rows = [('Re', 1.57, 0, 0), ('Re', -1.57, 0, 0), ('H', 0, 0, 1.0), ('H', 0, 0, -1.0), *carbonyls]
+        xyz = perceived(*rows)
+        self.assertEqual({pair: round(length, 2) for pair, length in xyz.addedBonds.items()
+                          if 'H' not in xyz.atoms[list(pair)]}, {(0, 1): 3.14})
+        with TempDir() as tmp:
+            work, _ = self.leap_input(tmp, rows, centres=2)
+            before = (work / 'LIG_tleap.in').read_text()
+            message, result = printed(make_room, work)
+            self.assertFalse(result)  # there is no bond between the metals in this input
+            self.assertIn('the complex would fall apart. To bind the metals to each other, append', message)
+            self.assertIn('\n0 @RE 1', message)
+            self.assertEqual((work / 'LIG_tleap.in').read_text(), before)
+            (work / 'LIG_tleap.in').write_text(before.replace('quit', 'bond mol.1.RE mol.2.RE\nquit'))
+            message, result = printed(make_room, work)
+            self.assertTrue(result)
+            self.assertIn('LEaP makes only one bond per hydrogen atom', message)
+
+    def test_heavy_donors_in_a_chelate_are_bound(self):
+        """Tellurium and antimony are metals for MCPB.py, and the nitrogen atom already holds this ligand."""
+        chelate = [('N', -0.3, 2.13, 0), ('C', 1.0, 2.8, 0.4), ('C', 2.1, 2.3, -0.5)]
+        for element, length, bound in (('Te', 2.57, True), ('Sb', 2.50, True), ('Te', 3.3, False)):
+            with self.subTest(element, length=length):
+                xyz = perceived(('Pd', 0, 0, 0), (element, length, 0.2, 0), *chelate, ('Cl', 0, -2.3, 0), ('Cl', -2.3, 0, 0))
+                self.assertEqual((0, 1) in xyz.addedBonds, bound)
+        # An oxygen atom between them does not make a bond.
+        self.assertNotIn((0, 1), perceived(('Zr', 0, 0, 0), ('Sn', 3.5, 0, 0), ('O', 1.75, 0.9, 0)).addedBonds)
+
     def test_counterion_stays_free(self):
         xyz = perceived(('Zn', 0, 0, 0), ('Cl', 2.2, 0, 0), ('Cl', -2.2, 0, 0), ('I', 0, 0, 3.4))
         self.assertEqual(xyz.metalBonds, ['0 @Cl1 1', '0 @Cl2 2'])
@@ -294,6 +344,8 @@ class TestLongBonds(unittest.TestCase):
             self.assertTrue(amber.checkMCPBBonds(work))
 
             message, _ = printed(warn_unbound, work)
+            self.assertIn('but neighbours of these atoms are bound to the metal. If you want one, append', message)
+            self.assertNotIn('nothing will hold', message)
             self.assertIn(f'to {work}/metalConnections', message)
             self.assertIn(f'into {tmp}/pyconsolv.restart', message)
             lines = message.split('command.\n')[1].split('\x1b')[0].splitlines()
@@ -334,8 +386,8 @@ class TestLongBonds(unittest.TestCase):
                 bonds = missing_bonds(xyz.atoms, xyz.coords, [(0, 1), (0, 2), (0, 5)])
                 self.assertEqual(bonds, {})
 
-    def leap_input(self, tmp, rows):
-        """A folder as after the last step of MCPB.py with one bond per contact of the first atom."""
+    def leap_input(self, tmp, rows, centres=1):
+        """A folder as after the last step of MCPB.py with one bond per contact of the first atoms."""
         work = Path(tmp, 'MCPB_setup')
         work.mkdir()
         (work / 'input.xyz').write_text(written(rows))
@@ -344,11 +396,12 @@ class TestLongBonds(unittest.TestCase):
         labels = [f'mol.{int(line[22:26])}.{line[12:16].strip()}'
                   for line in (work / 'Full_PDB.pdb').read_text().splitlines() if line.startswith('HETATM')]
         order = [atom for group in xyz.connected for atom in group]
-        bound = [labels[order.index(i)] for i in sorted(range(1, len(rows)), key=order.index)
-                 if xyz.Dmat[0, i] < 2.7]
+        label = {i: labels[order.index(i)] for i in range(len(rows))}
+        bonds = [(label[m], label[i]) for m in range(centres)
+                 for i in sorted(range(centres, len(rows)), key=order.index) if xyz.Dmat[m, i] < 2.7]
         (work / 'LIG_tleap.in').write_text('mol = loadpdb LIG_mcpbpy.pdb\n' + ''.join(
-            f'bond {labels[order.index(0)]} {atom}\n' for atom in bound) + 'quit\n')
-        return work, bound
+            f'bond {metal} {atom}\n' for metal, atom in bonds) + 'quit\n')
+        return work, [atom for _, atom in bonds]
 
     def test_leap_keeps_every_ligand(self):
         """LEaP makes eight bonds per atom. It would drop the last ones, here the chlorides, without an error."""
@@ -397,6 +450,42 @@ class TestLongBonds(unittest.TestCase):
             self.assertEqual([line.split()[2] for line in before if line not in after],
                              [atom for atom in bound if atom.startswith('mol.2.H')])
             self.assertIn('only one bond per hydrogen atom', message)
+
+    def test_hydrogen_atoms_of_silicon_keep_their_bonds(self):
+        """Silicon is a residue of its own, so its bonds to hydrogen are in the input of LEaP as well."""
+        silyl = [('Si', 2.38, 0, 0), *(('H', 2.9, 1.39 * np.cos(a), 1.39 * np.sin(a)) for a in (0, 2.094, 4.189))]
+        with TempDir() as tmp:
+            work, _ = self.leap_input(tmp, [('Co', 0, 0, 0), *silyl])
+            leap = work / 'LIG_tleap.in'
+            names = [f'mol.{int(line[22:26])}.{line[12:16].strip()}' for line in (work / 'Full_PDB.pdb')
+                     .read_text().splitlines() if line.startswith('HETATM')]
+            silicon, *hydrogens = [name for symbol in ('SI', 'H') for name in names if name.split('.')[2].startswith(symbol)]
+            leap.write_text(leap.read_text().replace('quit', ''.join(
+                f'bond {silicon} {name}\n' for name in hydrogens) + 'quit'))
+            before = leap.read_text()
+            self.assertEqual((before.count('bond'), len(hydrogens)), (4, 3))
+            self.assertEqual(printed(make_room, work), ('', True))
+            self.assertEqual(leap.read_text(), before)
+
+    def test_limits_of_mcpb_are_named_before_the_qm_calculations(self):
+        """It stops at a molecule without a metal, and it has 36 names for atoms bound to metals."""
+        dioxide = [('C', 9, 0, 0), ('O', 10.16, 0, 0), ('O', 7.84, 0, 0)]
+        chlorides = [('Cl', 2.2, 0, 0), ('Cl', -2.2, 0, 0)]
+        message, _ = printed(warn_early, perceived(('Zn', 0, 0, 0), *chlorides, *dioxide), 'a.xyz')
+        self.assertIn('C4, O5, O6 of a.xyz have no bond to a metal', message)
+        self.assertEqual(printed(warn_early, perceived(('Zn', 0, 0, 0), *chlorides), 'a.xyz')[0], '')
+        self.assertEqual(printed(warn_early, perceived(*dioxide), 'a.xyz')[0], '')
+        # MCPB.py binds N, O, S and halogens within 2.8 A itself.
+        for length, warned in ((2.6, False), (2.9, True)):
+            thiocyanate = [('N', 0, length, 0), ('C', 0, length + 1.17, 0), ('S', 0, length + 2.8, 0)]
+            message, _ = printed(warn_early, perceived(('Ni', 0, 0, 0), *chlorides, *thiocyanate), 'a.xyz')
+            self.assertEqual('N4, C5, S6 of a.xyz have no bond' in message, warned)
+        corners = [(1.3, 1.3, 1.3), (-1.3, -1.3, 1.3), (-1.3, 1.3, -1.3), (1.3, -1.3, -1.3)]
+        for count, warned in ((9, False), (10, True)):
+            rows = [(element, x + 9 * n, y, z) for n in range(count) for element, places in (
+                ('Zn', [(0, 0, 0)]), ('Cl', corners)) for x, y, z in places]
+            message, _ = printed(warn_early, perceived(*rows), 'a.xyz')
+            self.assertEqual('names for 36 atoms bound to metals, but would need 40 for a.xyz' in message, warned)
 
     def test_rings_give_way_before_single_atoms(self):
         """Six atoms of an arene, a hydride and three phosphines, as in many ruthenium catalysts."""
