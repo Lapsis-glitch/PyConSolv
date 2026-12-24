@@ -70,6 +70,32 @@ class TestAmberInterface(unittest.TestCase):
             self.assertIn('parmchk2', cmd)
             self.assertIn('LIG.mol2', cmd)
 
+    def test_equilibration_on_the_cpu(self):
+        # The box of step 1 changes too much for the GPU code, and step 2 fails.
+        for cpus, installed, program in ((4, '/bin/pmemd.MPI', 'mpirun -np 4 pmemd.MPI'),
+                                         (4, None, 'pmemd'), (1, '/bin/pmemd.MPI', 'pmemd')):
+            commands = []
+
+            def run(command, **kwargs):
+                commands.append(command)
+                gpu = command.startswith('pmemd.cuda')
+                text = b' Periodic box dimensions have changed too much from their initial values' if gpu else None
+                failed = '02.in' in command
+                return mock.Mock(returncode=int(failed), stdout=b'' if failed else text)
+
+            with TempDir() as d, mock.patch('subprocess.run', run), mock.patch('shutil.which', return_value=installed):
+                setup, equilibration = os.path.join(d, 'MCPB_setup'), os.path.join(d, 'equilibration')
+                os.mkdir(setup)
+                os.mkdir(equilibration)
+                self.assertEqual(amberInterface(setup).equilibrate(cpus), 0)
+                with open(os.path.join(equilibration, 'restart_equil.sh')) as f:
+                    script = f.read().splitlines()
+            files = ' -O -i 0{0}.in -o 0{0}.out -p LIG_solv.prmtop -c 0{1}.rst7 -r 0{0}.rst7 -ref 0{1}.rst7'
+            self.assertEqual(commands, ['pmemd.cuda' + files.format(1, 0), program + files.format(1, 0),
+                                        'pmemd.cuda' + files.format(2, 1)])
+            self.assertEqual(script[:3], ['pmemd.cuda' + files.format(2, 1), program + files.format(3, 2),
+                                          'pmemd.cuda' + files.format(4, 3)])
+
     def test_missing_ligand_parameters_are_reported(self):
         # parmchk2 output for an alkylidene ligand without its metal, with a dihedral added
         text = ('Remark line goes here\nMASS\n\nBOND\n\nANGLE\n'

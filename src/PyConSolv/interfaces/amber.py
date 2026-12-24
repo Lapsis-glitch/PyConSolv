@@ -167,10 +167,12 @@ ion_mol2files {ion_mol2files}
         """
 
         os.chdir(self.path + '/../equilibration')
+        arguments = ' -O -i {:02d}.in -o {:02d}.out -p LIG_solv.prmtop -c {:02d}.rst7 -r {:02d}.rst7 -ref {:02d}.rst7'
+        # Only pmemd.MPI shares the work. mpirun with pmemd starts copies that all write the same files.
+        parallel = cpus > 1 and shutil.which('pmemd.MPI')
         equilibrateCommand = [
-            'pmemd.cuda -O -i {:02d}.in -o {:02d}.out -p LIG_solv.prmtop -c {:02d}.rst7 -r {:02d}.rst7 -ref {:02d}.rst7',
-            'mpirun -np {} pmemd -O -i {:02d}.in -o {:02d}.out -p LIG_solv.prmtop -c {:02d}.rst7 -r {:02d}.rst7 -ref {:02d}.rst7',
-            # 4
+            'pmemd.cuda' + arguments,
+            (f'mpirun -np {cpus} pmemd.MPI' if parallel else 'pmemd') + arguments,
             ]
         gpucodeerror = ' Periodic box dimensions have changed too much from their initial values'
         boxsizeerror = ' Small box detected'
@@ -183,10 +185,7 @@ ion_mol2files {ion_mol2files}
             if calc.stdout is not None:
                 if gpucodeerror in calc.stdout.decode():
                     print('{}. Switching to CPU code for this step.\n'.format(gpucodeerror))
-                    if cpus == 1:
-                        calc = subprocess.run(equilibrateCommand[0].format(i, i, i - 1, i, i - 1).replace('.cuda',''), shell=True)
-                    else:
-                        calc = subprocess.run(equilibrateCommand[1].format(cpus, i, i, i - 1, i, i - 1), shell=True)
+                    calc = subprocess.run(equilibrateCommand[1].format(i, i, i - 1, i, i - 1), shell=True)
             if calc.stdout is not None:
                 if boxsizeerror in calc.stdout.decode():
                     print('{}. Increasing box size to fix this issue.\n'.format(boxsizeerror))
@@ -219,7 +218,7 @@ ion_mol2files {ion_mol2files}
                     if j != 3:
                         f.write(equilibrateCommand[0].format(j, j, j - 1, j, j - 1) + '\n')
                     else:
-                        f.write(equilibrateCommand[1].format(cpus, j, j, j - 1, j, j - 1) + '\n')
+                        f.write(equilibrateCommand[1].format(j, j, j - 1, j, j - 1) + '\n')
                 f.close()
                 return self.status
             i += 1
