@@ -749,12 +749,26 @@ def test_optimizations_end_when_a_donor_falls_into_the_metal(monkeypatch):
     assert state.input_problem == "collapse" and state.changed == {} and state.lost["failed"] == 1
 
 
+def test_bonds_that_the_input_does_not_have_are_named(monkeypatch):
+    """GFN2 likes to bind a second oxygen atom of a triflate. The user has to see this."""
+    system, _ = setup("HEKHUA")
+    assert system.also_bound(system.reference) == []
+    x = system.reference.copy()
+    for i in (3, 5):  # a free oxygen atom and a nitrogen atom beside a donor
+        x[i] = x[0] + 2.4 * (x[i] - x[0]) / np.linalg.norm(x[i] - x[0])
+    assert system.also_bound(x.tolist()) == ["Pt1-O4 2.40"]
+    monkeypatch.setattr(system, "reference", x)
+    assert system.also_bound(x) == []
+
+
 def test_other_compounds_are_reported(surface, tmp_path, capsys):
     """Minima with another coordination do not count, but the user hears of them."""
     describe = lambda m, o, e: dict(method=m, solvent=o.solvent, executable="")
     surface.setattr(backends, "describe", describe)
 
     surface.setattr(explore, "_relax", sometimes_changed)
+    bonds = iter([["Pt1-O4 2.40"]])
+    surface.setattr(Complex, "also_bound", lambda self, x: next(bonds, []))
     command = ["--xyz", str(path("HEKHUA")), "--refine", "gfn2", "--explore", "300", "--workers", "2"]
     assert main([*command, "--output", str(tmp_path / "run")]) == 0
     stage = json.loads((tmp_path / "run" / "summary.json").read_text())["stages"][0]
@@ -765,6 +779,17 @@ def test_other_compounds_are_reported(surface, tmp_path, capsys):
     assert "below the best conformer" in text
     elements, structures, comments = read_xyz(tmp_path / "run" / "changed.xyz", every=True)
     assert len(structures) == 1 and comments[0].endswith("kcal/mol coordination")
+    # A conformer with an additional bond to the metal
+    assert stage["also_bound"] == 1
+    assert f"In 1 of {stage['distinct']} conformers, a free donor atom has bound to a metal. search.xyz" in text
+    result = tmp_path / "run" / "search.xyz"
+    assert read_xyz(result, every=True)[2][0] == "0.0000 kcal/mol search-000000, Pt1-O4 2.40"
+    mols = list(Chem.SDMolSupplier(str(result.with_suffix(".sdf")), sanitize=False))
+    assert [m.HasProp("also_bound") for m in mols] == [1] + [0] * (stage["distinct"] - 1)
+    rows, (*_, conformers) = json.loads(result.with_suffix(".json").read_text()), explicit._read(None, result, 0)
+    assert [c["id"] for c in conformers] == [f"{i}-{row['id']}" for i, row in enumerate(rows, 1)]
+    energies = [row["energy"] - rows[0]["energy"] for row in rows]
+    assert np.allclose([c["energy"] for c in conformers], energies, atol=1e-4) and energies[-1] > 0
 
 
 def test_charge_and_options():

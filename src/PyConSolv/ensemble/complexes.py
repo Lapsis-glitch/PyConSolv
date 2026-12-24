@@ -822,6 +822,18 @@ class Complex(Organic):
         close = length < self.within
         return list(zip(self.loose[close], length[close].tolist()))
 
+    def also_bound(self, x):
+        """Free donor atoms that have bound to a metal, for the user. Atom numbers count from one.
+
+        Contacts of the input do not count, nor do neighbours of a donor, which are always close.
+        """
+        known = {(m, i) for (m, i), _ in self._bound_too(self.reference)}
+        return [
+            f"{self.elements[m]}{m + 1}-{self.elements[i]}{i + 1} {length:.2f}"
+            for (m, i), length in self._bound_too(np.asarray(x, dtype=float))
+            if (m, i) not in known and not set(self._near(int(i))) & set(self.metals[int(m)])
+        ]
+
     def tidy(self, x, drift=5.0, force=200.0, steps=60):
         """Remove clashes while no torsion moves more than drift degrees.
 

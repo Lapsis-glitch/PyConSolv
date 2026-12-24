@@ -92,7 +92,7 @@ These are different compounds or isomers that rarely interconvert. To compare th
 
 **Which energies to trust.** GFN2 finds the structures. Its energies are less reliable for metals than for organic molecules, so add `--dft 10` to optimize the best ten with r²SCAN-3c. For a large complex, give each ORCA job several cores with `--dft-cores 8` and leave out the frequencies with `--no-dft-frequencies`. Together with `--workers`, this must not exceed the cores of the machine.
 
-GFN2 can also get the bonds at a metal wrong. Compare the lowest structures with one that is optimized with DFT, above all the distances and angles at the metal. For a second opinion, search on the g-xTB surface with `--refine gxtb --gxtb /path/to/xtb`. This is slower, only possible in vacuum, and does not replace the comparison with DFT.
+GFN2 can also get the bonds at a metal wrong. It may, for example, bind a triflate through a second oxygen atom. The program says in how many conformers a free donor atom has bound to a metal, and `search.xyz` names these bonds behind the energy of the conformer. Compare the lowest structures with one that is optimized with DFT, above all the distances and angles at the metal. For a second opinion, search on the g-xTB surface with `--refine gxtb --gxtb /path/to/xtb`. This is slower, only possible in vacuum, and does not replace the comparison with DFT.
 
 **In explicit solvent.** GAFF2 has no metals. `--explicit` therefore needs a finished AMBER topology of the complex without solvent, such as `MCPB_setup/LIG_dry.prmtop` from the `pyconsolv` command:
 

@@ -424,6 +424,10 @@ def _weigh(groups, identity):
 
 def _export(root, system, identity, method, groups, records):
     path = root / (method + ".sdf")
+    metal = isinstance(system, Complex)
+    if metal:
+        for row in groups:
+            row["also_bound"] = system.also_bound(row["x"])
     if groups:
         _weigh(groups, identity)
         temp = path.with_suffix(".sdf.tmp")
@@ -442,6 +446,7 @@ def _export(root, system, identity, method, groups, records):
                     parent=row.get("parent"),
                     rescue=row.get("rescue", False),
                     lowest_cm=row.get("lowest_cm"),
+                    also_bound=", ".join(row.get("also_bound", ())) or None,
                     members=" ".join(row["members"]),
                 )
                 for k, v in props.items():
@@ -449,9 +454,12 @@ def _export(root, system, identity, method, groups, records):
                         mol.SetProp(k, str(v))
                 writer.write(mol)
         temp.replace(path)
-        if isinstance(system, Complex):  # not every program reads metals from SDF
+        if metal:  # not every program reads metals from SDF
             low, structures = groups[0]["energy"], [row["x"] for row in groups]
-            text = [f"{row['energy'] - low:.4f} kcal/mol {row['id']}" for row in groups]
+            text = [
+                ", ".join([f"{row['energy'] - low:.4f} kcal/mol {row['id']}", *row["also_bound"]])
+                for row in groups
+            ]
             write_structures(path.with_suffix(".xyz"), system.elements, structures, text)
     _atomic(root / (method + ".json"), groups)
     failures = [dict(id=r["id"], reason=r["error"]) for r in records if "error" in r]
@@ -466,6 +474,7 @@ def _export(root, system, identity, method, groups, records):
         failures=failures,
         accepted=len(records) - len(failures),
         distinct=len(groups),
+        **(dict(also_bound=sum(bool(row["also_bound"]) for row in groups)) if metal else {}),
         summed_seconds=sum(r["seconds"] for r in records),
         representatives=[r["id"] for r in groups],
     )

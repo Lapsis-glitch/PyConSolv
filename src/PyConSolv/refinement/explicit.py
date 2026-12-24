@@ -706,7 +706,7 @@ def _read(sdf, xyz, charge):
         if middle:
             system = Complex(perceive(elements, geometries[middle], charge, bonds))
         for i, (x, text) in enumerate(zip(geometries, comments), 1):
-            own = re.fullmatch(r"(-?[\d.]+) kcal/mol (\S+)", text)  # written by the search
+            own = re.fullmatch(r"(-?[\d.]+) kcal/mol ([^\s,]+)(, .*)?", text)  # written by the search
             name, energy = (f"{i}-{own[2]}", float(own[1])) if own else (str(i), 0.0)
             conformers.append(dict(id=name, energy=energy, x=x))
         for c in conformers:

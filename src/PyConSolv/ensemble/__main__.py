@@ -202,6 +202,12 @@ def main(argv=None):
             print(f"Warning: the input itself has no minimum with this method ({stage['input_problem']})")
         if stage.get("changed"):
             print(_other_compounds(stage))
+        if stage.get("also_bound"):
+            check = "" if stage["method"] == "orca" else ". Check with DFT whether they are real"
+            print(
+                f"In {stage['also_bound']} of {stage['distinct']} conformers, a free donor atom has bound "
+                f"to a metal. {stage['method']}.xyz names these bonds{check}"
+            )
     print(f"{output}/{summary['final_sdf']}")
     return 0
 
