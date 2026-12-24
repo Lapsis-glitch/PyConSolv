@@ -21,11 +21,8 @@ class Rearranged(ValueError):
     """The ligands of the complex have another arrangement at the metal than those of the topology."""
 
 
-def read(path):
-    """The numerical sections of a topology that are needed here."""
-    wanted = "ATOMIC_NUMBER CHARGE BOND_FORCE_CONSTANT BOND_EQUIL_VALUE ANGLE_FORCE_CONSTANT"
-    wanted += " ANGLE_EQUIL_VALUE BONDS_INC_HYDROGEN BONDS_WITHOUT_HYDROGEN ANGLES_INC_HYDROGEN"
-    wanted += " ANGLES_WITHOUT_HYDROGEN"
+def _sections(path, wanted):
+    """These numerical sections of a topology."""
     out = {}
     for part in Path(path).read_text(errors="replace").split("%FLAG ")[1:]:
         name, *lines = part.splitlines()
@@ -35,6 +32,14 @@ def read(path):
     missing = set(wanted.split()) - set(out)
     if missing:
         raise ValueError(f"{path} is not a complete AMBER topology: {', '.join(sorted(missing))} missing")
+    return out
+
+
+def read(path):
+    """Atomic numbers, total charge, and the bonds and angles with their force constants and equilibrium values."""
+    wanted = "ATOMIC_NUMBER CHARGE BOND_FORCE_CONSTANT BOND_EQUIL_VALUE ANGLE_FORCE_CONSTANT"
+    wanted += " ANGLE_EQUIL_VALUE BONDS_INC_HYDROGEN BONDS_WITHOUT_HYDROGEN ANGLES_INC_HYDROGEN"
+    out = _sections(path, wanted + " ANGLES_WITHOUT_HYDROGEN")
     terms = {}
     for kind, size in (("BOND", 2), ("ANGLE", 3)):
         rows = np.concatenate([out[f"{kind}S_{k}_HYDROGEN"] for k in ("INC", "WITHOUT")])
@@ -229,6 +234,24 @@ def metal_bonds(system, path, order):
     pairs, _, lengths = read(path)[2]["BOND"]
     chosen = np.isin(order[pairs], list(system.metals)).any(axis=1)
     return pairs[chosen], lengths[chosen]
+
+
+def loose(system, path, order):
+    """Bonds to a metal about which a ligand can turn, although the topology has no torsion term there.
+
+    MCPB.py sets these terms to zero, so that only non-bonded forces decide how the ligand turns.
+    """
+    out = _sections(path, "DIHEDRAL_FORCE_CONSTANT DIHEDRALS_INC_HYDROGEN DIHEDRALS_WITHOUT_HYDROGEN")
+    rows = np.concatenate([out[f"DIHEDRALS_{k}_HYDROGEN"] for k in ("INC", "WITHOUT")])
+    rows = rows.astype(int).reshape(-1, 5)
+    real = (rows[:, 3] >= 0) & (out["DIHEDRAL_FORCE_CONSTANT"][rows[:, 4] - 1] != 0)  # without impropers
+    stiff = {frozenset(pair) for pair in order[np.abs(rows[real, 1:3]) // 3].tolist()}
+    found = set()
+    for _, i, j, _ in system.q:
+        pair = sorted((int(i), int(j)), key=lambda a: a not in system.metals)
+        if pair[0] in system.metals and frozenset(pair) not in stiff and system.mol.GetBondBetweenAtoms(*pair):
+            found.add(tuple(pair))
+    return [f"{system.elements[i]}{i + 1}-{system.elements[j]}{j + 1}" for i, j in sorted(found)]
 
 
 def compared(system, path, order, x, equilibrium=()):

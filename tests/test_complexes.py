@@ -30,7 +30,7 @@ from PyConSolv.ensemble.optimizer import Internal
 from PyConSolv.ensemble.search import Numberings, Organic
 from PyConSolv.ensemble.surface import BOHR
 from PyConSolv.refinement import explicit, quench
-from PyConSolv.refinement.topology import atom_order, balanced, compared, fitting, metal_bonds, misfit, read
+from PyConSolv.refinement.topology import atom_order, balanced, compared, fitting, loose, metal_bonds, misfit, read
 
 TESTS = Path(__file__).parent
 FILES = TESTS / "Testfiles" / "complexes"
@@ -939,6 +939,28 @@ def test_calixarene_and_its_topology():
     assert np.array_equal(fit, system.reference)
 
 
+def test_ligands_that_turn_without_torsion_terms(tmp_path):
+    """MCPB.py sets the torsion terms at a metal to zero, so the user has to check the conformers."""
+    system = Complex(load_complex(path("HEKHUA")))
+    about = [q for q in system.q if set(q[1:3]) & set(system.metals)]
+    every = np.arange(len(system.reference))
+    names = lambda torsions: (
+        write_topology(system, tmp_path / "own.prmtop", torsions=torsions),
+        loose(system, tmp_path / "own.prmtop", every),
+    )[1]
+    found = names([])
+    assert found and len(found) == len({frozenset(q[1:3]) for q in about})
+    assert names([(*q, 0.0) for q in about]) == found
+    first = [int(i) for i in about[0]]
+    assert names([(*first[:3], -first[3], 1.0)]) == found  # an improper torsion
+    rest = names([(*first, 1.0)])
+    assert len(rest) == len(found) - 1 and set(rest) < set(found)
+    # The copper atom of the calixarene only binds iodide and a rigid chelate
+    mol, topology = load_complex(path("calixarene")), path("calixarene").with_suffix(".prmtop")
+    system = Complex(mol)
+    assert loose(system, topology, atom_order(system, topology)) == []
+
+
 def test_topology_of_another_complex(tmp_path):
     system, _ = setup("cisplatin")
     n, cl = ([i for i in system.metals[0] if system.elements[i] == e] for e in ("N", "Cl"))
@@ -1105,8 +1127,11 @@ def test_equivalent_atoms_get_the_same_charge(tmp_path):
     assert len(read(tmp_path / "even.prmtop")[0]) == len(charges)
 
 
-def write_topology(system, path, charges=None, without=()):
-    """The parts of an AMBER topology that the program reads, for a complex in its input geometry."""
+def write_topology(system, path, charges=None, without=(), torsions=()):
+    """The parts of an AMBER topology that the program reads, for a complex in its input geometry.
+
+    Each torsion has its four atoms and its force constant.
+    """
     x, atoms = system.reference, system.mol.GetAtoms()
     bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in system.mol.GetBonds()]
     bonds = [pair for pair in bonds if {*pair} != {*without}]
@@ -1124,6 +1149,11 @@ def write_topology(system, path, charges=None, without=()):
         ANGLES_INC_HYDROGEN=[],
         ANGLES_WITHOUT_HYDROGEN=[
             n for t, (i, j, k) in enumerate(angles, 1) for n in (3 * i, 3 * j, 3 * k, t)
+        ],
+        DIHEDRAL_FORCE_CONSTANT=[row[4] for row in torsions],
+        DIHEDRALS_INC_HYDROGEN=[],
+        DIHEDRALS_WITHOUT_HYDROGEN=[
+            n for t, row in enumerate(torsions, 1) for n in (*(3 * i for i in row[:4]), t)
         ],
     )
     path.write_text("".join(f"%FLAG {k}\n%FORMAT(any)\n{' '.join(map(str, v))}\n" for k, v in sections.items()))
@@ -1162,28 +1192,46 @@ def test_random_starts_have_the_arrangement_of_the_topology(tmp_path):
     assert misfit(system, tmp_path / "five.prmtop", order, other).max() > 50
 
 
-def test_conformers_that_do_not_fit_get_no_population(monkeypatch, tmp_path):
-    """They have the same torsions as others, and differ in the angles at the metal."""
-    system, topology = five(), tmp_path / "five.prmtop"
+def weighed(monkeypatch, root, system, others=lambda topology: []):
+    """Text and result for frames close to the input, as if a simulation had written them."""
+    topology, x, identity = root / "own.prmtop", system.reference, ComplexIdentity(system)
     write_topology(system, topology)
-    order, x, identity = atom_order(system, topology), system.reference, ComplexIdentity(system)
-    trans = next(y for y in map(system.embed, range(1, 40, 2)) if fitting(system, identity, topology, [x, y])[1] is None)
     frames = x + np.random.default_rng(2).normal(0, 0.03, (3, 50, 3, *x.shape))
     mixing = dict(round_trips=5, closest_copies=9.0, nanoseconds=1.0, acceptance=[])
     monkeypatch.setattr(explicit, "simulate", lambda *a, **k: None)
     monkeypatch.setattr(explicit, "load", lambda folder: (frames, mixing))
-    (tmp_path / "explicit").mkdir()
-    (tmp_path / "explicit" / "job.json").write_text(json.dumps(dict(order=order.tolist())))
-    np.savez(tmp_path / "explicit" / "restart.npz", blocks=1)  # as from an earlier version
-    known = [dict(id="lowest", energy=0.0, x=trans), dict(id="own", energy=2.0, x=x)]
-    args = tmp_path, system, identity, known
+    (root / "explicit").mkdir()
+    order = atom_order(system, topology).tolist()
+    (root / "explicit" / "job.json").write_text(json.dumps(dict(order=order)))
+    np.savez(root / "explicit" / "restart.npz", blocks=1)  # as from an earlier version
+    args = root, system, identity, [*others(topology), dict(id="own", energy=2.0, x=x)]
     text = explicit.weigh(*args, solvent="water", nanoseconds=1.0, optimizer=None, topology=topology)["text"]
-    result = json.loads((tmp_path / "explicit.json").read_text())
+    return text, json.loads((root / "explicit.json").read_text())
+
+
+def test_conformers_that_do_not_fit_get_no_population(monkeypatch, tmp_path):
+    """They have the same torsions as others, and differ in the angles at the metal."""
+    system = five()
+    x, identity = system.reference, ComplexIdentity(system)
+
+    def lowest(topology):
+        starts = map(system.embed, range(1, 40, 2))
+        trans = next(y for y in starts if fitting(system, identity, topology, [x, y])[1] is None)
+        return [dict(id="lowest", energy=0.0, x=trans)]
+
+    text, result = weighed(monkeypatch, tmp_path, system, lowest)
     assert result["misfits"] == ["lowest"] and "does not fit 1 of 2 conformers" in text
     assert [(s["conformers"], s["population"]) for s in result["states"]] == [(["own"], 1.0)]
     assert result["states"][0]["implicit_weight"] == 1 and result["covered"] == 1
     assert all(r["equilibrium"] == r["topology"] for r in result["metal_bonds"])
     assert (tmp_path / "explicit.xyz").read_text().splitlines()[1] == "100.00% own"
+    assert result["without_torsion_terms"] == [] and "torsion terms" not in text
+
+
+def test_user_should_check_ligands_that_turn(monkeypatch, tmp_path):
+    text, result = weighed(monkeypatch, tmp_path, Complex(load_complex(path("HEKHUA"))))
+    assert result["without_torsion_terms"] == ["Pt1-N7"]
+    assert "Ligands can turn about Pt1-N7, but the topology has no torsion terms there. Compare" in text
 
 
 def test_frames_in_mirror_images_count(monkeypatch):

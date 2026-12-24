@@ -47,6 +47,7 @@ from .topology import (
     balanced,
     compared,
     fitting,
+    loose,
     metal_bonds,
     misfit,
     renumberings,
@@ -723,6 +724,7 @@ def weigh(
             used = 10 * last["lengths"] if "lengths" in last else ()
         later = x[:, x.shape[1] // 5 :]
         result["metal_bonds"] = compared(system, settings["topology"], order, later, used)
+        result["without_torsion_terms"] = loose(system, settings["topology"], order)
     if optimizer and frames:
         optimizer = dict(optimizer, most=frames)
         result.update(quench(system, identity, x, conformers, optimizer, temperature=temperature))
@@ -757,6 +759,11 @@ def weigh(
     ]
     if strained:
         text += ". Bonds to the metal are not as long as in the topology (angstrom): " + ", ".join(strained)
+    if result.get("without_torsion_terms"):
+        text += (
+            f". Ligands can turn about {', '.join(result['without_torsion_terms'])}, but the topology has no "
+            "torsion terms there. Compare the main conformers with DFT before you use their populations"
+        )
     if result["closest_copies"] < 4:
         text += ". Copies touched each other, so treat the result with care"
     keys = "solvent nanoseconds covered round_trips closest_copies".split()
