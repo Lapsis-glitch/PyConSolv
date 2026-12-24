@@ -101,6 +101,33 @@ def test_distance_rejection_preserves_membership(merge):
     assert grouped(rows, identity) == exact
 
 
+def test_fast_filter_keeps_equivalent_structures():
+    """It was off for molecules with many equivalent numberings, which made long searches slow."""
+    from PyConSolv.ensemble.identity import DistanceIndex
+    from PyConSolv.ensemble.search import Identity, Organic
+
+    mol = load_molecule(Options(smiles="OCC(CO)(CO)COCC(CO)(CO)CO"))
+    system, identity, rng = Organic(mol), Identity(mol, merge_mirrors=True), np.random.default_rng(5)
+    assert len(identity._maps) == 72
+    index, known, orders, found = DistanceIndex(identity), [], identity.orders(identity._keep), []
+    for seed in range(12):
+        known.append(np.asarray(system.embed(seed + 1)))
+        index.add(known[-1])
+    for x in known:
+        for noise in (0.0, 0.08, 0.13, 0.17, 0.25):
+            order, sign = orders[rng.integers(len(orders))]
+            turn = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+            y = sign * np.linalg.det(turn) * x[order] @ turn + 3 + rng.normal(0, noise, x.shape)
+            near = index.candidates(y, len(known)).tolist()
+            same = [k for k, other in enumerate(known) if identity.equivalent(other, y)]
+            assert set(same) <= set(near)
+            found.append((len(same), len(near)))
+    same, near = np.sum(found, axis=0)
+    assert 24 <= same < len(found) and near < 2 * same
+    index.add(known[3], 0)
+    assert 0 in index.candidates(known[3], len(known)) and index.size == len(known)
+
+
 @pytest.mark.parametrize("direct", [False, True])
 def test_marginal_target(direct):
     from PyConSolv.ensemble.flow import marginal_sample

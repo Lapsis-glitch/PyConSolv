@@ -2,6 +2,8 @@
 
 import numpy as np
 from rdkit import Chem
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial.distance import cdist
 
 POLAR = {7, 8, 16}
 MAX_XH_TURN = 40.0  # degrees an X-H bond may rotate after global superposition
@@ -303,6 +305,8 @@ class Identity:
         ok = np.sqrt(moved.mean(axis=1)) <= self.rmsd
         if self.shift:
             ok &= moved.max(axis=1) <= self.shift**2
+        if not ok.any():
+            return ok
         # A flipped OH is diluted in the RMSD of a large molecule, so test each X-H direction.
         p, q = (c[:, self._xh[:, 1]] - c[:, self._xh[:, 0]] for c in (xs, ys))
         lengths = np.linalg.norm(p, axis=2) * np.linalg.norm(q, axis=2)
@@ -316,39 +320,61 @@ class Identity:
 class DistanceIndex:
     """Conservative rejection filter. Final assignment still requires Identity.equivalent.
 
-    For aligned n-atom poses, the sum of squared pair-distance changes cannot
-    exceed n times the sum of squared positional changes, by reverse triangle
-    inequality and the centered pairwise sum-of-squares identity. Apply this
-    necessary condition to every allowed mapping before attempting SVD.
+    A superposition moves no atom by less than its distance from the centre changes. The first test
+    compares these distances in sorted order, separately for each set of equivalent atoms, because no
+    map gives smaller changes. The second one compares the distances between all pairs of n atoms for
+    each map. The sum of their squared changes cannot exceed n times the sum of squared positional
+    changes, by reverse triangle inequality and the centered pairwise sum-of-squares identity.
     """
 
+    MOST = 65536  # lengths in the second test. With more maps, it takes longer than it saves
+
     def __init__(self, identity):
-        self.identity = identity
-        n = len(identity._keep)
-        self.threshold = (n * identity.rmsd) ** 2
-        self.i, self.j = np.triu_indices(n, 1)
-        self.enabled = not identity.exchanges and len(identity._maps) * len(self.i) <= 16384
-        self.reference, self.size = np.zeros((64, len(self.i))), 0
+        self.identity, self.size = identity, 0
+        n, maps = len(identity._keep), identity._maps
+        alike = np.zeros((n, n), dtype=bool)
+        for i in range(n):
+            alike[i, maps[:, i]] = True
+        sure = np.arange(n)
+        for pairs in identity.exchanges:
+            alike[pairs[:, 0], pairs[:, 1]] = True
+            sure = np.setdiff1d(sure, pairs)
+        self.kind = connected_components(alike, directed=False)[1]
+        self.i, self.j = (sure[k] for k in np.triu_indices(len(sure), 1))
+        self.pairwise = 0 < len(maps) * len(self.i) <= self.MOST
+        self.moved = n * identity.rmsd**2 * (1 + 1e-9)
+        self.changed = len(sure) * self.moved
+        self.coords, self.radii = np.zeros((64, n, 3)), np.zeros((64, n))
+
+    def _sorted(self, coords):
+        radii = np.linalg.norm(coords, axis=1)
+        return radii[np.lexsort((radii, self.kind))]
 
     def add(self, x, index=None):
-        if not self.enabled:
-            return
         if index is None:
             index = self.size
             self.size += 1
-            if self.size > len(self.reference):
-                self.reference = np.concatenate([self.reference, np.zeros_like(self.reference)])
-        coords = self.identity._coords(x)
-        self.reference[index] = np.linalg.norm(coords[self.i] - coords[self.j], axis=1)
+            if self.size > len(self.radii):
+                self.coords = np.concatenate([self.coords, np.zeros_like(self.coords)])
+                self.radii = np.concatenate([self.radii, np.zeros_like(self.radii)])
+        self.coords[index] = coords = self.identity._coords(x)
+        self.radii[index] = self._sorted(coords)
 
     def candidates(self, x, size, among=None):
         """Indices below size, or among the given ones, that may be equivalent to x."""
         among = np.arange(size) if among is None else among
-        if not self.enabled or not len(among):
+        if not len(among):
             return among
-        from scipy.spatial.distance import cdist
-
-        coords = self.identity._coords(x)[self.identity._maps]
-        probe = np.linalg.norm(coords[:, self.i] - coords[:, self.j], axis=2)
-        least = cdist(self.reference[among], probe, "sqeuclidean").min(axis=1)
-        return among[least <= self.threshold + 1e-9]
+        coords = self.identity._coords(x)
+        apart = (self.radii[among] - self._sorted(coords)) ** 2
+        close = apart.sum(axis=1) <= self.moved
+        if self.identity.shift:
+            close &= apart.max(axis=1) <= self.identity.shift**2 * (1 + 1e-9)
+        among = among[close]
+        if len(among) < 2 or not self.pairwise:
+            return among
+        known, probe = (
+            np.linalg.norm(z[:, self.i] - z[:, self.j], axis=2)
+            for z in (self.coords[among], coords[self.identity._maps])
+        )
+        return among[cdist(known, probe, "sqeuclidean").min(axis=1) <= self.changed]

@@ -26,6 +26,7 @@ from PyConSolv.ensemble.complexes import (
     read_xyz,
     write_structures,
 )
+from PyConSolv.ensemble.identity import DistanceIndex
 from PyConSolv.ensemble.optimizer import Internal
 from PyConSolv.ensemble.search import Numberings, Organic
 from PyConSolv.ensemble.surface import BOHR
@@ -240,7 +241,10 @@ def test_sides_of_rings_can_be_compared_one_by_one(name):
     keep, rng = np.array(full._keep), np.random.default_rng(3)
     shapes = [system.reference, *filter(lambda x: x is not None, map(system.embed, range(1, 4)))]
     same = []
-    for x in shapes:
+    filters = DistanceIndex(short), DistanceIndex(full)
+    for number, x in enumerate(shapes):
+        for index in filters:
+            index.add(x)
         assert short.degeneracy(x) == full.degeneracy(x)
         for maps, sign in ((full._proper, 1), (full._improper, -1)):
             for noise in (0.02, 0.12, 0.3):
@@ -249,6 +253,7 @@ def test_sides_of_rings_can_be_compared_one_by_one(name):
                 y = y @ np.linalg.qr(rng.normal(size=(3, 3)))[0] + rng.normal(0, noise, y.shape)
                 same.append(full.equivalent(x, y))
                 assert short.equivalent(x, y) == same[-1]
+                assert not same[-1] or all(number in f.candidates(y, number + 1) for f in filters)
         for y in shapes:
             assert short.equivalent(x, y) == full.equivalent(x, y)
     assert len(set(same)) == 2
