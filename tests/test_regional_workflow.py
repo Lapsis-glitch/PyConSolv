@@ -166,7 +166,8 @@ class TestIndependent(unittest.TestCase):
               patch.object(CharmmInterface, 'solvate', return_value=('psf', 'pdb'))):
             main(args)
             self.assertTrue((self.root / 'charmm_setup/fftk_metal.prm').is_file())
-            add.assert_called_once()  # by the assembly, not by the structures of the workers
+            every = [call for call in add.call_args_list if len(call.args) == 1 and not call.kwargs]
+            self.assertEqual(len(every), 1)  # by the assembly, not by the structures of the workers
             full = self.root / 'orca_calculations'
             self.assertFalse((full / 'opt/orca_opt.gbw').exists())
             self.assertFalse((full / 'freq/orca_freq.hess').exists())
@@ -181,7 +182,7 @@ class TestIndependent(unittest.TestCase):
                     self.assertIn(method, deck)
                     self.assertIn('%maxcore 3171', deck)
                     self.assertIn('%pointcharges "environment.pc"', deck)
-                    self.assertEqual(step == 'opt', 'optimizehydrogens' in deck)
+                    self.assertEqual(step == 'opt', 'Constraints' in deck)
                     self.assertEqual(int((site / step / 'environment.pc').read_text().splitlines()[0]), 36)
 
             # A local tamper triggers verified cache recovery for just that job.

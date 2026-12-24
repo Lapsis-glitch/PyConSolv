@@ -18,7 +18,7 @@ from .inputparser import XYZ
 from .regional_charges import assemble_charges, validate_charge_budget, write_embedding
 from .regional_jobs import executable_key, file_digest, run_jobs, write_job_inputs
 from .regions import plan_regions, SETTING_KEYS
-from .Task import _HYDROGEN_OPT
+from .Task import hydrogen_opt
 
 
 def original_geometry(path):
@@ -97,8 +97,8 @@ def _check_residues(names, charges, total, label):
 def _check_relaxation(start, end, embedded=False):
     """Refuse an optimized model in which more than the hydrogens moved.
 
-    ORCA can shift and turn the whole model by some thousandths of an angstrom, so distances are
-    compared instead of coordinates. Only point charges around the model fix its place.
+    It does no harm if the whole model shifts or turns, so distances are compared instead of
+    coordinates. Only point charges around the model fix its place.
     """
     framework = []
     for first, last in zip(start, end, strict=True):
@@ -133,7 +133,7 @@ def _worker(cache=None):
     conf.qm_fit_charges = data['regional_resp']
     conf.qm_hydrogens_only = True
     if not conf.setup(**data['qm'], opt=relax, prepare_ions=False,
-                      customOrcaInput=_HYDROGEN_OPT if relax else None):
+                      customOrcaInput=hydrogen_opt if relax else None):
         raise RuntimeError('Regional setup failed')
     order = [conf.map.mapAtom(i + 1) - 1 for i in range(count)]
     if sorted(order) != list(range(count)):

@@ -1,12 +1,14 @@
 """Cross-check XYZ, PDB, MCPB and RESP atom identities without external executables."""
+import shutil
 import unittest
 from pathlib import Path
+from subprocess import run
 from unittest.mock import Mock, patch
 
 import numpy as np
 
 from PyConSolv.ConfGen import PyConSolv
-from PyConSolv.interfaces.amber import amberInterface, make_room, warn_early, warn_unbound
+from PyConSolv.interfaces.amber import amberInterface, make_room, unique_links, warn_early, warn_unbound
 from PyConSolv.misc.inputparser import XYZ, missing_bonds, surplus
 from tests.helpers import TempDir, radii_files
 
@@ -119,7 +121,32 @@ class TestMultipleMetals(unittest.TestCase):
             self.assertEqual(len(labels), count)
             self.assertLessEqual(max(map(len, labels)), 4)
 
+    def test_mcpb_knows_the_element_of_every_metal(self):
+        """It would take a second iridium atom, in residue M2, for iodine, and stop at arsenic."""
+        self.input.write_text('3\n\nIr 0 0 0\nIr 3.5 0 0\nAs 9 0 0\n')
+        self.xyz.prepareMCPB(str(self.input))
+        residues = [Path(name).stem for name in self.xyz.filenames]
+        self.assertEqual(residues, ['IR', 'M2', 'AS'])
+        (self.work / 'input.in').write_text('ion_mol2files ' + ' '.join(f'{name}.mol2' for name in residues) + '\n')
+        python = shutil.which('MCPB.py') and Path(shutil.which('MCPB.py')).read_text().splitlines()[0][2:].strip()
+        if not python or run([python, '-c', 'import pymsmt'], capture_output=True).returncode:
+            self.skipTest('needs MCPB.py')
+        script = ("from pymsmt.mol.element import METAL_PDB as known, Atnum\n"
+                  "print([Atnum[known[pair][0]] for pair in [('IR', 'IR'), ('M2', 'IR'), ('AS', 'AS')]])")
+        result = run([python, '-c', script], env=self.amber._environment(), capture_output=True, text=True)
+        self.assertEqual(result.stdout, '[77, 77, 33]\n', result.stderr)
+
+    def test_each_bond_to_a_metal_is_listed_once(self):
+        """MCPB.py divides by zero if one of two atoms that it counts as metals is bound to itself."""
+        fingerprint = self.work / 'LIG_standard.fingerprint'
+        fingerprint.write_text('1-W-W-W W -> M1\n2-AS-AS-AS AS -> Y1\nLINK 1-W 3-C1\nLINK 1-W 2-AS\n'
+                               'LINK 2-AS 2-AS\nLINK 1-W 3-C1\nLINK 2-AS 1-W\n')
+        unique_links(self.work)
+        self.assertEqual(fingerprint.read_text(), '1-W-W-W W -> M1\n2-AS-AS-AS AS -> Y1\nLINK 1-W 3-C1\n'
+                                                  'LINK 1-W 2-AS\n')
+
     def test_mcpb_failure_is_reported(self):
+        (self.work / 'input.in').write_text('ion_ids 1\n')
         with patch('subprocess.run') as run:
             run.return_value.returncode = 1
             self.assertEqual(self.amber.runMCPB('1'), 0)
@@ -203,6 +230,35 @@ class TestLongBonds(unittest.TestCase):
             (message,), _ = show.call_args
             self.assertIn('W1 and P2 of input.xyz are 2.52 A apart and treated as bonded', message)
 
+    def test_metals_that_no_ligand_holds_together_are_bound(self):
+        """Only the bond between them keeps the halves of Mn2(CO)10 together, but not those of Rh2(OAc)4."""
+        half = [('Mn', 0, 0, 1.46), ('C', 0, 0, 3.26), ('O', 0, 0, 4.41),
+                *((element, x * r, y * r, 1.5) for x, y in ((1, 0), (0, 1), (-1, 0), (0, -1))
+                  for element, r in (('C', 1.85), ('O', 3.0)))]
+        turn = np.sqrt(0.5)
+        other = [(element, turn * (x - y), turn * (x + y), -z) for element, x, y, z in half]
+        xyz = perceived(*half, *other)
+        self.assertEqual({pair: round(length, 2) for pair, length in xyz.addedBonds.items()}, {(0, 11): 2.92})
+        self.assertEqual(len(xyz.metalBonds), 11)
+
+        bridges = [(element, x * r, y * r, z) for x, y in ((1, 0), (0, 1), (-1, 0), (0, -1)) for element, r, z in (
+            ('O', 2.03, 1.12), ('O', 2.03, -1.12), ('C', 2.65, 0), ('H', 3.75, 0))]
+        with TempDir() as tmp:
+            work = Path(tmp, 'MCPB_setup')
+            work.mkdir()
+            (work / 'input.xyz').write_text(written([('Rh', 0, 0, 1.2), ('Rh', 0, 0, -1.2), *bridges]))
+            xyz = XYZ(*radii_files())
+            xyz.prepareMCPB(str(work / 'input.xyz'))
+            self.assertEqual((len(xyz.metalBonds), xyz.addedBonds), (8, {}))
+            xyz.writeConnections(str(work))
+            xyz.writeMetalConnections(str(work))
+            pairs = [line.split() for line in (work / 'metalConnections').read_text().splitlines()]
+            (work / 'LIG_standard.fingerprint').write_text(''.join(
+                f'LINK {int(metal) + 1}-RH {int(atom) + 1}-O\n' for metal, _, atom in pairs))
+            text, _ = printed(warn_unbound, work)
+        self.assertIn('There is no bond for RH-RH (2.40 A), because ligands hold these metals together', text)
+        self.assertTrue(text.split('\x1b')[1].endswith('\n0 @RH 1'), text)
+
     def test_counterion_stays_free(self):
         xyz = perceived(('Zn', 0, 0, 0), ('Cl', 2.2, 0, 0), ('Cl', -2.2, 0, 0), ('I', 0, 0, 3.4))
         self.assertEqual(xyz.metalBonds, ['0 @Cl1 1', '0 @Cl2 2'])
@@ -261,9 +317,9 @@ class TestLongBonds(unittest.TestCase):
             self.assertEqual(printed(warn_unbound, work)[0], '')
 
     def test_metals_within_a_ligand_do_not_count(self):
-        """Bromine is in the list of metals. Its bond to carbon does not bind the phosphine to tungsten."""
+        """Selenium is in the list of metals. Its bond to carbon does not bind the phosphine to tungsten."""
         xyz = perceived(('W', 0, 0, 0), ('P', 0, 0, -2.52), ('H', 1.17, 0, -3.31), ('H', -0.585, 1.013, -3.31),
-                        ('C', -0.89, -1.55, -3.12), ('Br', 0.1, -3.2, -3.0), ('H', -1.6, -1.55, -2.3),
+                        ('C', -0.89, -1.55, -3.12), ('Se', 0.1, -3.2, -3.0), ('H', -1.6, -1.55, -2.3),
                         ('H', -1.4, -1.6, -4.1), ('C', 0, 0, 2.02), ('O', 0, 0, 3.17))
         self.assertEqual({pair: round(length, 2) for pair, length in xyz.addedBonds.items()}, {(0, 1): 2.52})
 
@@ -372,6 +428,30 @@ class TestLongBonds(unittest.TestCase):
             xyz = perceived((metal, 0, 0, 0), ('Cl', -2.3, 0, 0), ('C', length, 0, 0), ('C', *second))
             self.assertLess(xyz.Dmat[0, 3], 2.95)
             self.assertEqual(xyz.metalBonds, ['0 @Cl1 1', '0 @C2 2'], metal)
+
+    def test_bromine_is_a_ligand_like_the_other_halogens(self):
+        """It was in the list of metals, so that bromides and molecules with bromine fell to pieces."""
+        ammonia = [(element, x, y, z) for sx, sy in ((-1, 0), (0, -1)) for element, x, y, z in (
+            ('N', 2.05 * sx, 2.05 * sy, 0), ('H', 2.4 * sx + 0.95 * sy, 2.4 * sy + 0.95 * sx, 0),
+            ('H', 2.4 * sx - 0.47 * sy, 2.4 * sy - 0.47 * sx, 0.82), ('H', 2.4 * sx - 0.47 * sy, 2.4 * sy - 0.47 * sx, -0.82))]
+        xyz = perceived(('Pt', 0, 0, 0), ('Br', 2.45, 0, 0), ('Br', 0, 2.45, 0), *ammonia)
+        self.assertEqual([len(group) for group in xyz.connected], [1, 1, 1, 4, 4])
+        self.assertEqual(sorted(bond.split()[1] for bond in xyz.metalBonds), ['@Br1', '@Br2', '@N3', '@N7'])
+        corner = np.array([[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]) / np.sqrt(3)
+        xyz = perceived(('C', 0, 0, 0), ('Br', *(1.94 * corner[0])), *(('H', *(1.09 * u)) for u in corner[1:]))
+        self.assertEqual(([len(group) for group in xyz.connected], xyz.metalBonds), ([5], []))
+
+    def test_silicon_arsenic_and_selenium_have_covalent_bonds(self):
+        """The radius of the selenide ion reached the hydrogen atoms of a methyl group and other ligands."""
+        methyl = [(element, *np.add((1.7, side * 1.5, 0.35), shift)) for side in (1, -1) for element, shift in (
+            ('C', (0, 0, 0)), ('H', (1.0, 0, 0.4)), ('H', (-0.4, side * 1.0, 0.2)), ('H', (-0.2, side * 0.2, -1.05)))]
+        # A selenium ligand SeMe2 at platinum with two chlorides next to it, 3.2 A from selenium
+        turned = [(element, 2.45 + z, y, x - 0.6) for element, x, y, z in methyl]
+        xyz = perceived(('Pt', 0, 0, 0), ('Se', 2.45, 0, 0), ('Cl', 0, 2.3, 0), ('Cl', 0, -2.3, 0), *turned)
+        bonds = {frozenset(map(int, bond.split()[::2])) for bond in xyz.metalBonds}
+        self.assertEqual(bonds, {frozenset(pair) for pair in ((0, 1), (0, 2), (0, 3), (1, 4), (1, 8))})
+        for element, length in (('Si', 2.35), ('As', 2.45), ('Se', 2.35)):  # bonds between two of them
+            self.assertEqual(perceived((element, 0, 0, 0), (element, 0, 0, length)).metalBonds, [f'0 @{element}1 1'])
 
     def test_boron_has_bonds(self):
         """Its radius was missing in the table, so that every ligand with boron fell to pieces."""

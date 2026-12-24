@@ -127,7 +127,7 @@ def seminarioAngle(H_bohr: np.ndarray, coords_ang: np.ndarray,
     # Plane normal and in-plane perpendiculars
     n = np.cross(u_jk, u_ji)
     n_norm = float(np.linalg.norm(n))
-    if n_norm < 1e-8:
+    if n_norm < 2e-4:  # within 0.01 degrees
         # A linear angle has no unique bending plane. Use the mean stiffness
         # of the two transverse modes. The squared projections of eigenvector
         # v onto any such pair sum to 1 - (v . bond_axis)**2.

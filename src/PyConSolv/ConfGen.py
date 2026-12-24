@@ -261,7 +261,7 @@ class PyConSolv:
 
     def setup(self, charge: int = 0, method: str = 'PBE0', basis: str = 'def2-SVP', dsp: str = None,
               cpcm: str = 'Water', cpu: int = 12, multiplicity: int = 1, memory: int = 2000,
-              opt: bool = True, customOrcaInput: str = None, prepare_ions: bool = True) -> int:
+              opt: bool = True, customOrcaInput=None, prepare_ions: bool = True) -> int:
         """
         Run setup for creating the appropriate folders and parse XYZ file
 
@@ -275,7 +275,8 @@ class PyConSolv:
             :param int multiplicity: multiplicity for the system
             :param int memory: memory to used for ORCA calculations
             :param bool opt: whether to perform geometry optimization
-            :param string customOrcaInput: custom ORCA input template (optional)
+            :param customOrcaInput: custom ORCA input template, or a function that returns it for the path of the
+                reordered XYZ file (optional)
 
         Class variables:
         """
@@ -328,7 +329,8 @@ class PyConSolv:
             setup = Setup(self.inputpath + '/' + self.inputFile, charge=charge, multi=multiplicity, memory=memory, opt=opt,
                           overwrite=overwrite, resp_engine=self.resp_engine, qm_backend=self.qm_backend)
             if customOrcaInput and self.qm_backend == 'orca':
-                setup.orca_inp = customOrcaInput
+                setup.orca_inp = (customOrcaInput(Path(self.inputpath, 'input.xyz')) if callable(customOrcaInput)
+                                  else customOrcaInput)
             setup.Method(method, basis, dsp, cpcmname, cpu, self.epsilon, self.refrac)
             self.status = setup.run()
             if self.status == 0:
@@ -691,6 +693,9 @@ class PyConSolv:
         if self.status == 0:
             error('MCPB step {}'.format(step))
             return 0
+        if use_qm:
+            from .misc.frcmod_merge import fill_straight
+            fill_straight(self.MCPB, Path(self.inputpath, 'orca_calculations/freq'))
 
         return 1
 

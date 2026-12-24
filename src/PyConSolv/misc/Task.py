@@ -13,7 +13,9 @@ _HYDROGEN_OPT = '''{}
 
 %PAL NPROCS {} END
 %maxcore {}
-%geom optimizehydrogens true
+%geom Constraints
+FIXED
+end
 end
 
 %scf
@@ -22,6 +24,17 @@ end
 
 * xyzfile {} {} input.xyz
 '''
+
+
+def hydrogen_opt(path):
+    """Template of an ORCA optimization in which only the hydrogens of this XYZ file can move.
+
+    ORCA's own option for this, optimizehydrogens, leaves out angles of 180 degrees. A ligand of a
+    square-planar metal could then bend out of its place.
+    """
+    atoms = [line.split()[0].upper() for line in Path(path).read_text().splitlines()[2:] if line.strip()]
+    fixed = '\n'.join(f'{{{{C {i} C}}}}' for i, atom in enumerate(atoms) if atom != 'H')
+    return _HYDROGEN_OPT.replace('FIXED', fixed)
 
 
 class Task:
@@ -109,7 +122,7 @@ class Task:
         qm = dict(method=method, basis=basis, dsp=dsp, cpu=cpu, memory=memory)
         if not model.setup(charge=fragment_charge, multiplicity=fragment_multiplicity,
                            cpcm=solvent, opt=relax_h, prepare_ions=False,
-                           customOrcaInput=_HYDROGEN_OPT if relax_h else None, **qm):
+                           customOrcaInput=hydrogen_opt if relax_h else None, **qm):
             return 0
         if not model.run_qm(opt=relax_h, freq=True):
             return 0

@@ -27,6 +27,23 @@ def _linked(directory):
     return {tuple(sorted(int(field.split('-')[0]) for field in row[1:3])) for row in rows if row[:1] == ['LINK']}
 
 
+def unique_links(directory):
+    """List each bond to a metal once.
+
+    MCPB.py writes many of them twice. If two atoms that it counts as metals are bound to each other, it also
+    writes a bond from one of them to itself, and then divides by zero in its next step.
+    """
+    file, seen, lines = Path(directory) / 'LIG_standard.fingerprint', set(), []
+    for line in file.read_text().splitlines():
+        if line.startswith('LINK'):
+            pair = frozenset(line.split()[1:3])
+            if len(pair) < 2 or pair in seen:
+                continue
+            seen.add(pair)
+        lines.append(line + '\n')
+    file.write_text(''.join(lines))
+
+
 def _solute(directory):
     """Name, residue number, element and coordinates of each atom, in the order of MCPB.py and LEaP."""
     rows = [line for line in (Path(directory) / 'Full_PDB.pdb').read_text().splitlines()
@@ -45,6 +62,8 @@ def warn_unbound(directory):
 
     It only adds bonds to N, O, S and halogens to those that PyConSolv recognizes.
     """
+    from ..ensemble.complexes import RULES
+
     directory = Path(directory)
     names, _, elements, x = _solute(directory)
     bonds = [(a - 1, b - 1) for a, b in _linked(directory)]
@@ -54,19 +73,26 @@ def warn_unbound(directory):
         out = surplus({i: np.linalg.norm(x[metal] - x[i]) for i in bound}, near)
         # LEaP has no room for the bonds in out, and make_room would remove them again.
         found = [(m, i) for m, i in found if m != metal or out is not None and i not in out]
-    if not found:
-        return
+    metals = [(m, i) for m, i in found if elements[i] not in RULES]
+    others = [pair for pair in found if pair not in metals]
     job = directory.resolve().parent
-    if job.name == 'regional' or (job / 'regions').is_dir():
-        advice = 'PyConSolv cannot add bonds in a job with --independent.'
-    else:
-        lines = '\n'.join(f'{m} @{names[i]} {i}' for m, i in found)
-        both = job.name == 'substructure' or (job / 'substructure').is_dir()
-        advice = (f'If they are bound, append the lines below to {job / directory.name}/metalConnections, write '
-                  f'multiwfn into {job}/pyconsolv.restart and repeat the command.'
-                  + ' With --fragment, do this for the capped model and for the full structure.' * both + f'\n{lines}')
-    print(Color.RED + f'MCPB.py has made no bond for {_named(names, x, found)}, so nothing will hold these atoms in '
-          f'a simulation. {advice}' + Color.END)
+    for pairs, color, text, condition in (
+            (others, Color.RED, 'MCPB.py has made no bond for {}, so nothing will hold these atoms in a simulation.',
+             'If they are bound'),
+            (metals, Color.YELLOW, 'There is no bond for {}, because ligands hold these metals together.',
+             'If you want one')):
+        if not pairs:
+            continue
+        if job.name == 'regional' or (job / 'regions').is_dir():
+            advice = 'PyConSolv cannot add bonds in a job with --independent.'
+        else:
+            lines = '\n'.join(f'{m} @{names[i]} {i}' for m, i in pairs)
+            both = job.name == 'substructure' or (job / 'substructure').is_dir()
+            advice = (f'{condition}, append the lines below to {job / directory.name}/metalConnections, write '
+                      f'multiwfn into {job}/pyconsolv.restart and repeat the command.'
+                      + ' With --fragment, do this for the capped model and for the full structure.' * both
+                      + f'\n{lines}')
+        print(color + f'{text.format(_named(names, x, pairs))} {advice}' + Color.END)
 
 
 def _crowded(name, number):
@@ -236,6 +262,31 @@ ion_mol2files {ion_mol2files}
 
         return self.status
 
+    def _environment(self):
+        """The environment for MCPB.py, in which it knows the element of every metal.
+
+        It looks this up by the names of residue and atom, and else takes the first letter of the atom. The
+        second iridium atom of a complex, in residue M2, would be iodine. None if it knows all of them.
+        """
+        folder, names = Path(self.path), []
+        for line in (folder / 'input.in').read_text().splitlines():
+            if line.startswith('ion_mol2files '):
+                residues = [Path(name).stem for name in line.split()[1:]]
+                names = [(residue, (folder / f'{residue}.pdb').read_text()[12:16].strip()) for residue in residues]
+        names = [(residue, atom) for residue, atom in names if residue != atom or atom == 'AS']
+        if not names:
+            return None
+        site = folder / 'pymsmt_names'
+        site.mkdir(exist_ok=True)
+        # Python runs a file with this name before any script.
+        (site / 'sitecustomize.py').write_text(f'''"""Written by PyConSolv. Metals that MCPB.py does not know by these names."""
+from pymsmt.mol.element import METAL_PDB
+
+known = {{atom: entry for (_, atom), entry in METAL_PDB.items()}}
+METAL_PDB.update({{(residue, atom): known[atom] for residue, atom in {names}}})
+''')
+        return dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [str(site), os.getenv('PYTHONPATH')])))
+
     def runMCPB(self, step: str):
         """
         Run MCPB.py
@@ -247,9 +298,11 @@ ion_mol2files {ion_mol2files}
         """
         os.chdir(self.path)
         MCPBCommand = 'MCPB.py -i input.in -s {} > MCPB_s{}.out'.format(step, step)
-        calc = subprocess.run([MCPBCommand], shell=True)
+        calc = subprocess.run([MCPBCommand], shell=True, env=self._environment())
         if calc.returncode == 0:
             print('MCPB.py step {} completed successfully\n'.format(step))
+            if step == '1':
+                unique_links(self.path)
             self.status = 1
         else:
             self.status = 0

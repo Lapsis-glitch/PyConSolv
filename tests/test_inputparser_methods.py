@@ -18,7 +18,7 @@ class TestXYZIsMetal(unittest.TestCase):
             self.assertTrue(self.xyz.isMetal(m), '{} should be metal'.format(m))
 
     def test_non_metals(self):
-        for e in ('C', 'H', 'N', 'O', 'S', 'P', 'Cl', 'F'):
+        for e in ('C', 'H', 'N', 'O', 'S', 'P', 'F', 'Cl', 'Br', 'I'):
             self.assertFalse(self.xyz.isMetal(e), '{} should not be metal'.format(e))
 
 

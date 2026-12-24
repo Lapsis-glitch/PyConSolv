@@ -9,7 +9,7 @@ from unittest import mock
 import tests  # noqa: F401
 from PyConSolv.interfaces.amber import amberInterface
 from PyConSolv.utils.charge import ChargeChanger
-from tests.helpers import TempDir
+from tests.helpers import TempDir, write
 
 
 class TestAmberInterface(unittest.TestCase):
@@ -79,6 +79,8 @@ class TestAmberInterface(unittest.TestCase):
     def test_runMCPB_builds_command(self):
         with TempDir() as d:
             iface = amberInterface(d)
+            write(os.path.join(d, 'input.in'), 'ion_ids 1\n')
+            write(os.path.join(d, 'LIG_standard.fingerprint'), '1-FE-FE 1 FE -> M1\n')
             with mock.patch('subprocess.run') as run:
                 run.return_value = mock.Mock(returncode=0)
                 iface.runMCPB('1')

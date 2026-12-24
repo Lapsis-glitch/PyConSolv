@@ -3,13 +3,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import parmed as pmd
 
 from PyConSolv.interfaces.charmm import CharmmInterface
 from PyConSolv.interfaces.fftk import HA_BOHR2_TO_KCAL_ANG2, seminarioAngle
-from PyConSolv.misc.frcmod_merge import check_region_frcmod, merge_regions_frcmod, missing_constants
+from PyConSolv.misc.frcmod_merge import check_region_frcmod, fill_straight, merge_regions_frcmod, missing_constants
 from PyConSolv.misc.inputparser import XYZ
 from PyConSolv.misc.regions import RegionPlanner
 from tests.helpers import REFERENCE, TESTFILES, radii_files
@@ -166,8 +167,64 @@ class TestRegionalAmber(unittest.TestCase):
             'ca-Y1-ca    0.0      117.22\n\nDIHE\nM1-Y1-ca-c3    3       0.00       0.00   3.0\n')
         # MCPB.py writes nan for an angle that is exactly straight.
         self.assertEqual(missing_constants(site), ['Y3-M1-Y1', 'Y3-M1-Y2', 'M1-Y3-ca'])
-        with self.assertRaisesRegex(ValueError, 'Y3-M1-Y1: 0.00 .*negative constant'):
+        with self.assertRaisesRegex(ValueError, 'M1-Y3-ca: nan'):
             check_region_frcmod(site)
+        (site / 'LIG_mcpbpy.frcmod').write_text((site / 'LIG_mcpbpy.frcmod').read_text().replace('nan', '9.5'))
+        with self.assertRaisesRegex(ValueError, 'Y3-M1-Y1, Y3-M1-Y2: no force constant.*negative constant'):
+            check_region_frcmod(site)
+
+    def test_ligands_bound_through_neighbouring_atoms(self):
+        """Their bonds hold the angles within them, and one constant holds each pair of ligands."""
+        site = self.jobs[0][0]
+        bonds = 'BOND\n' + ''.join(f'M1-{t}   60.0    2.3\n' for t in ('Y1', 'Y2', 'Z1', 'Y3')) + (
+            'Y1-Y2  400.0   1.42\nY2-Z1  400.0   1.42\n\nANGL\n')
+        angles = {'M1-Y1-Y2': 0, 'Y1-M1-Z1': 0, 'Y1-Y2-Z1': 60, 'Y3-M1-Y1': 0, 'Y2-M1-Y3': 12.5, 'Z1-M1-Y3': 0,
+                  'M1-Y2-hc': 20}
+        for changed, missing in (({}, []), ({'M1-Y2-hc': 0}, ['M1-Y2-hc']),
+                                 ({'Y2-M1-Y3': 0}, ['Y3-M1-Y1', 'Y2-M1-Y3', 'Z1-M1-Y3'])):
+            with self.subTest(changed):
+                (site / 'LIG_mcpbpy.frcmod').write_text(
+                    bonds + ''.join(f'{types}   {k:.2f}   75.0\n' for types, k in {**angles, **changed}.items()))
+                self.assertEqual(missing_constants(site), missing)
+                if missing:
+                    self.assertRaises(ValueError, check_region_frcmod, site)
+                else:
+                    check_region_frcmod(site)
+
+    def test_names_of_more_than_nine_donors(self):
+        """After Y9, MCPB.py continues with Z1. Sandwich complexes with --fragment failed because of this."""
+        donors = [*(f'Y{i}' for i in range(1, 10)), 'Z1']
+        atoms = ''.join(f'{i}-L-N{i} {i} n3 -> {name}\n' for i, name in enumerate(donors, 2))
+        for folder in (self.jobs[0][0], self.full):
+            (folder / 'input.xyz').write_text('11\n\nFe\n' + 'N\n' * 10)
+            (folder / 'Connections_old').write_text(' '.join(map(str, range(11))))
+            (folder / 'LIG_standard.fingerprint').write_text('1-FE-FE 1 FE -> M1\n' + atoms)
+        (self.jobs[0][0] / 'LIG_mcpbpy.frcmod').write_text(
+            'BOND\n' + ''.join(f'M1-{name}  {50 + i} 2.0\n' for i, name in enumerate(donors)) + '\nANGL\n')
+        self.target.write_text('BOND\n' + ''.join(f'M1-{name}  0 0\n' for name in donors) + '\nANGL\n')
+        types, = merge_regions_frcmod([(self.jobs[0][0], list(range(11)))], self.full)
+        self.assertEqual(types['Z1'], 'Z1')
+        self.assertIn('M1-Z1   59 2.0', self.target.read_text())
+
+    def test_straight_angle_gets_a_constant(self):
+        """MCPB.py writes nan. The energy here is k (theta - 180)^2, with the angles in both planes."""
+        site, k, (r, s) = self.jobs[0][0], 40.0, (2.3, 2.0)
+        x = np.array([[0, 0, 0], [0, 0, r], [0, 0, -s]])
+        hessian = np.zeros((9, 9))
+        for axis in (0, 1):
+            bend = np.zeros(9)
+            bend[[axis, 3 + axis, 6 + axis]] = -1 / r - 1 / s, 1 / r, 1 / s
+            hessian += 2 * k * np.outer(bend, bend)
+        (site / 'input.xyz').write_text('3\n\nHg 0 0 0\nCl 0 0 2.3\nCl 0 0 -2.0\n')
+        (site / 'Connections_old').write_text('0 2 1')
+        (site / 'LIG_standard.fingerprint').write_text(
+            '1-HG-HG 1 HG -> M1\n2-B-CL0 2 Cl -> Y1\n3-C-CL1 3 Cl -> Y2\nLINK 1-HG 2-CL0\nLINK 1-HG 3-CL1\n')
+        (site / 'LIG_mcpbpy.frcmod').write_text(
+            'BOND\nM1-Y1  90.0  2.0\nM1-Y2  80.0  2.3\n\nANGL\nY1-M1-Y2    nan    180.00\n')
+        with patch('PyConSolv.interfaces.fftk.parseOrcaHessian', return_value=hessian / HA_BOHR2_TO_KCAL_ANG2):
+            fill_straight(site, site)
+        self.assertIn('Y1-M1-Y2   40.00    180.00 ', (site / 'LIG_mcpbpy.frcmod').read_text())
+        check_region_frcmod(site)
 
     def test_missing_full_system_terms_rejected_before_update(self):
         for line, error in [('M1-Y2 0 0', 'donor bonds'), ('M2-Y1-c  0 0', 'angles')]:

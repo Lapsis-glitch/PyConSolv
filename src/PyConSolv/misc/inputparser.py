@@ -40,15 +40,23 @@ def missing_bonds(elements, x, bonds):
     """What looks like a bond to a metal, but is not among these bonds: {(metal, atom): (length, usual)}.
 
     The rule is that of the conformer search. Lengths are in angstrom. A bond is not usual if it is only
-    the closest contact of a ligand without any shorter one, such as a counterion.
+    the closest contact of a ligand without any shorter one, such as a counterion. A bond between two
+    metals is only usual if no ligand holds them together. The distance alone does not tell.
     """
     from ..ensemble.complexes import BOUND, RULES, TABLE, connect
 
     elements, x = [e.capitalize() for e in elements], np.asarray(x, dtype=float)
     bonds, seen, near, found = {frozenset(pair) for pair in bonds}, connect(elements, x), neighbours(elements, x), {}
+    graph = np.zeros((len(elements), len(elements)))
+    for i, j in (*map(tuple, bonds), *seen):
+        graph[i, j] = elements[i] in RULES or elements[j] in RULES
+    _, part = connected_components(graph)
     for pair in seen:
         m, i = sorted(pair, key=lambda k: elements[k] in RULES)
-        if elements[m] in RULES or elements[i] not in RULES or frozenset(pair) in bonds:
+        if elements[m] in RULES or frozenset(pair) in bonds:
+            continue
+        if elements[i] not in RULES:
+            found[m, i] = float(np.linalg.norm(x[m] - x[i])), part[m] != part[i]
             continue
         bound = {k for other in (*bonds, *seen) if m in other for k in other}
         distance = np.linalg.norm(x - x[m], axis=1)
@@ -144,19 +152,20 @@ class XYZ:
         df = df.groupby(['Ion']).max()
         self.metalRadius = df.to_dict().get('Ionic Radius')
         # The largest radii of these ions are for 6 to 12 neighbours. In a complex, they would reach atoms
-        # that are not bound, such as the ortho carbon atoms of a phenyl ligand at gold.
-        self.metalRadius.update(AU=0.85, AG=1.05, CD=1.05)
+        # that are not bound, such as the ortho carbon atoms of a phenyl ligand at gold. The largest radius
+        # of tellurium is that of its anion.
+        self.metalRadius.update(AU=0.85, AG=1.05, CD=1.05, TE=0.97)
 
         self.metalList = ['LI', 'BE', 'NA', 'MG', 'AL', 'SI', 'K', 'CA', 'SC', 'TI', 'V', 'CR', 'MN', 'FE',
                           'CO', 'NI', 'CU', 'ZN',
-                          'GA', 'GE', 'AS', 'SE', 'BR', 'RB', 'SR', 'Y', 'ZR', 'NB', 'MO', 'TC', 'RU', 'RH', 'PD', 'AG',
+                          'GA', 'GE', 'AS', 'SE', 'RB', 'SR', 'Y', 'ZR', 'NB', 'MO', 'TC', 'RU', 'RH', 'PD', 'AG',
                           'CD', 'IN', 'SN', 'SB',
                           'TE', 'CS', 'BA', 'LA', 'CE', 'PR', 'ND', 'PM', 'SM', 'EU', 'GD', 'TB', 'DY', 'HO', 'ER',
                           'TM', 'YB', 'YB', 'LU', 'HF',
                           'TA', 'W', 'RE', 'OS', 'IR', 'PT', 'AU', 'HG', 'TL', 'PB', 'BI', 'PO', 'AT', 'FR', 'RA', 'AC',
                           'TH', 'PA', 'U', 'NP',
                           'PU', 'AM', 'CM', 'BK', 'CF', 'ES', 'FM', 'MD', 'NO',
-                          'LR']  # Metals supported by MCPB, F and CL were moved
+                          'LR']  # Metals supported by MCPB, the halogens were moved
         self.metals = []
         self.ligands = []
         self.filenames = []
@@ -219,8 +228,14 @@ class XYZ:
         Class variables:
         """
 
+        from ..ensemble.complexes import RULES, connect
         self.Adjmat = np.zeros(self.Dmat.shape)
         self.metalBonds = []
+        # MCPB.py treats Si, As and Se as metals, but their bonds are covalent. Ionic radii miss some of them,
+        # and that of selenium reaches atoms 3.7 A away.
+        covalent = [self.isMetal(atom) and atom.capitalize() in RULES for atom in self.atoms]
+        seen = ({frozenset(pair) for pair in connect([atom.capitalize() for atom in self.atoms], self.coords)}
+                if any(covalent) else set())
         for i, first in enumerate(self.atoms):
             for j in range(i + 1, len(self.atoms)):
                 second = self.atoms[j]
@@ -237,7 +252,7 @@ class XYZ:
                 limit = self.metalRadius[self.atoms[metal].upper()] + radius
                 if self.atoms[metal].upper() == 'CD' and element.capitalize() in DONORS:
                     limit = max(limit, REACH)  # many of its weaker bonds are longer than its radius allows
-                if self.Dmat[i, j] <= limit:
+                if {i, j} in seen if covalent[i] or covalent[j] else self.Dmat[i, j] <= limit:
                     self.metalBonds.append(f'{metal} @{element}{partner} {partner}')
         elements, near = [atom.capitalize() for atom in self.atoms], [{*np.flatnonzero(row)} for row in self.Adjmat]
         ends = [(int(first), int(last)) for first, _, last in map(str.split, self.metalBonds)]
@@ -246,16 +261,13 @@ class XYZ:
 
         # The table of radii is too short for some bonds, for example W-P and Re-C. MCPB.py stops if a
         # ligand has no bond at all, so such a ligand gets those that the conformer search would see.
-        # isMetal is also true for Br, Si, As and Se, whose bonds within a ligand do not bind it.
-        from ..ensemble.complexes import RULES
         _, ligand = connected_components(self.Adjmat)
-        real = [self.isMetal(atom) and atom.capitalize() not in RULES for atom in self.atoms]
+        real = [self.isMetal(atom) and not inner for atom, inner in zip(self.atoms, covalent)]
         ends = [(int(first), int(last)) for first, _, last in map(str.split, self.metalBonds)]
         settled = {ligand[i] for pair in ends if real[pair[0]] or real[pair[1]] for i in pair}
-        settled |= {ligand[i] for i in np.flatnonzero(real)}
         self.addedBonds = {}
-        if any(real) and not settled >= {*ligand}:
-            self.addMissingBonds(lambda i: ligand[i] not in settled)
+        if any(real):
+            self.addMissingBonds(lambda i: real[i] or ligand[i] not in settled)
 
     def addMissingBonds(self, chosen=lambda atom: True):
         """Bind the chosen atoms that the conformer search would bind, but the table of radii does not."""

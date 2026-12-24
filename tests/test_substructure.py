@@ -1,5 +1,6 @@
 """Fragment workflow regressions using recorded ORCA/MCPB files and mock executables."""
 from pathlib import Path
+import re
 import shutil
 from tempfile import TemporaryDirectory
 import unittest
@@ -73,10 +74,11 @@ class TestSubstructure(unittest.TestCase):
         for deck in (opt, freq):
             self.assertIn('%maxcore 4321', deck)
             self.assertIn('* xyzfile 1 3 input.xyz', deck)
-        self.assertIn('optimizehydrogens true', opt)
+        atoms = [line.split()[0] for line in (qm / 'opt/input.xyz').read_text().splitlines()[2:]]
+        self.assertEqual(re.findall(r'{C (\d+) C}', opt), [str(i) for i, atom in enumerate(atoms) if atom != 'H'])
         self.assertNotIn('FREQ', opt)
         self.assertIn('! FREQ', freq)
-        self.assertNotIn('optimizehydrogens', freq)
+        self.assertNotIn('Constraints', freq)
 
     def test_site_type_transfer_reordered_sites_and_fail_closed(self):
         fragment = self.root / 'fragment'

@@ -1,8 +1,16 @@
 """Transfer metal force constants from independent MCPB regions to the full system."""
+from itertools import combinations
 import math
 from numbers import Integral
 from pathlib import Path
 import re
+
+import numpy as np
+
+
+# MCPB.py names the metals M1 to M9, X1 and so on, and the atoms bound to them Y1 to Y9, Z1 to Z9, A1, B1.
+_METAL = re.compile(r'[MX]\d')
+_SITE = re.compile(r'[MXYZAB]\d')
 
 
 def _site_data(directory):
@@ -15,19 +23,19 @@ def _site_data(directory):
     types = {}
     for line in (directory / 'LIG_standard.fingerprint').read_text().splitlines():
         fields = line.split()
-        if '->' not in fields or not fields[-1].startswith(('M', 'Y')):
+        if '->' not in fields or not _SITE.match(fields[-1]):
             continue
         serial = int(fields[1])
         if not 1 <= serial <= len(order) or order[serial - 1] in types:
             raise ValueError(f'Invalid MCPB atom serial in {line!r}')
         types[order[serial - 1]] = fields[-1]
-    if not any(t.startswith('M') for t in types.values()) or len(set(types.values())) != len(types):
+    if not any(map(_METAL.match, types.values())) or len(set(types.values())) != len(types):
         raise ValueError(f'Missing or ambiguous metal-site types in {directory}')
     return types, len(order)
 
 
-def _metal_terms(lines):
-    """Yield metal bonds and angles, allowing spaces around single-letter types."""
+def _terms(lines):
+    """Yield bonds and angles, allowing spaces around single-letter types."""
     count = 0
     for i, line in enumerate(lines):
         text = line.strip()
@@ -44,39 +52,105 @@ def _metal_terms(lines):
             types = tuple(re.split(r'\s*-\s*', match[1]))
             if len(types) != count:
                 raise ValueError(f'Invalid MCPB bonded types: {line!r}')
-            if any(t.startswith('M') for t in types):
-                yield i, types, match[2]
+            yield i, types, match[2]
+
+
+def _metal_terms(lines):
+    """Yield metal bonds and angles, without the self-angles from duplicate LINK records."""
+    for i, types, values in _terms(lines):
+        if any(map(_METAL.match, types)) and (len(types) == 2 or types[0] != types[2] or not _SITE.match(types[0])):
+            yield i, types, values
 
 
 def _constants(types, values):
-    """Force constant and equilibrium value of a metal term, which must both be positive."""
+    """Force constant and equilibrium value of a metal term."""
     numbers = tuple(map(float, values.split()[:2]))
-    if (len(numbers) != 2 or not all(math.isfinite(x) and x > 0 for x in numbers)
+    if (len(numbers) != 2 or not all(map(math.isfinite, numbers)) or numbers[0] < 0 or numbers[1] <= 0
             or (len(types) == 3 and numbers[1] > 180)):
-        raise ValueError(f'Invalid fragment parameters for {"-".join(types)}: {values}. MCPB.py writes zero if the '
-                         'Hessian gives a negative constant. Check the geometry of the fragment or enlarge it.')
+        raise ValueError(f'Invalid fragment parameters for {"-".join(types)}: {values}.')
     return numbers
 
 
-def _site_terms(directory):
-    """Metal bonds and angles of an MCPB job, without the self-angles from duplicate LINK records."""
-    for _, types, values in _metal_terms((Path(directory) / 'LIG_mcpbpy.frcmod').read_text().splitlines()):
-        if len(types) == 2 or types[0] != types[2] or not types[0].startswith(('M', 'Y')):
-            yield types, values
+def missing_constants(directory):
+    """Metal terms without a force constant that nothing else holds either.
+
+    MCPB.py writes zero where the Hessian gives a negative constant. This is common and does no harm in
+    ligands bound through neighbouring atoms, such as cyclopentadienyl. Bonds hold the angles within
+    them, and one angle at the metal is enough to hold such a ligand relative to another one.
+    """
+    lines = (Path(directory) / 'LIG_mcpbpy.frcmod').read_text().splitlines()
+    bonds = {frozenset(types) for _, types, _ in _terms(lines) if len(types) == 2}
+    group = {t: {t} for pair in bonds for t in pair if _SITE.match(t) and not _METAL.match(t)}
+    for pair in bonds:
+        if len(pair) == 2 and pair <= group.keys():
+            joined = set().union(*(group[t] for t in pair))
+            group.update(dict.fromkeys(joined, joined))
+
+    def ligands(types):
+        return types[1], frozenset(min(group.get(t, {t})) for t in types[::2])
+
+    terms = [(types, float(values.split()[0]) > 0) for _, types, values in _metal_terms(lines)]
+    held = {ligands(types) for types, positive in terms if len(types) == 3 and positive}
+    missing = []
+    for types, positive in terms:
+        if len(types) == 3 and _METAL.match(types[1]):
+            positive |= ligands(types) in held or len(ligands(types)[1]) == 1
+        elif len(types) == 3:
+            positive |= frozenset(types[::2]) in bonds
+        if not positive:
+            missing.append('-'.join(types))
+    return missing
 
 
 def check_region_frcmod(directory):
     """Refuse unusable metal terms of a region before the QM calculation of the full system."""
-    for types, values in _site_terms(directory):
+    for _, types, values in _metal_terms((Path(directory) / 'LIG_mcpbpy.frcmod').read_text().splitlines()):
         _constants(types, values)
+    missing = missing_constants(directory)
+    if missing:
+        raise ValueError(f'Invalid fragment parameters for {", ".join(missing)}: no force constant. MCPB.py writes '
+                         'zero if the Hessian gives a negative constant. Check the geometry of the fragment or '
+                         'enlarge it.')
 
 
-def missing_constants(directory):
-    """Metal terms to which MCPB.py gave no force constant, so that nothing holds them.
+def fill_straight(directory, freq):
+    """Compute the constants of angles at metals that are exactly straight.
 
-    It writes zero for a negative constant and nan for an angle that is exactly straight.
+    Idealized structures have such angles. They have no plane, so MCPB.py divides by zero and writes nan,
+    or takes a plane from rounding errors. This uses the mean of the two directions in which they can bend.
     """
-    return ['-'.join(types) for types, values in _site_terms(directory) if not float(values.split()[0]) > 0]
+    from ..interfaces.fftk import parseOrcaHessian, seminarioAngle
+    from .inputparser import neighbours
+
+    directory, freq = Path(directory), Path(freq)
+    file = directory / 'LIG_mcpbpy.frcmod'
+    lines = file.read_text().splitlines()
+    missing = {min(types, types[::-1]): (i, types) for i, types, values in _metal_terms(lines)
+               if len(types) == 3 and not float(values.split()[1]) < 179.99}  # also true for nan
+    if not missing:
+        return
+    rows = [line.split() for line in (freq / 'input.xyz').read_text().splitlines()[2:] if line.strip()]
+    x = np.array([row[1:4] for row in rows], dtype=float)
+    near, kind = neighbours([row[0] for row in rows], x), {}
+    order = [int(i) for i in (directory / 'Connections_old').read_text().split()]
+    for fields in map(str.split, (directory / 'LIG_standard.fingerprint').read_text().splitlines()):
+        if '->' in fields:
+            kind[order[int(fields[1]) - 1]] = fields[-1]
+        elif fields[:1] == ['LINK']:
+            i, j = (order[int(field.split('-')[0]) - 1] for field in fields[1:3])
+            near[i].add(j)
+            near[j].add(i)
+    hessian, found = parseOrcaHessian(freq / 'orca_freq.hess'), {}
+    for j, around in enumerate(near):
+        for i, k in combinations(sorted(around), 2):
+            types = kind[i], kind[j], kind[k]
+            found.setdefault(min(types, types[::-1]), []).append(seminarioAngle(hessian, x, i, j, k))
+    for key, (n, types) in missing.items():
+        if key in found:
+            constant, angle = np.mean(found[key], axis=0)
+            lines[n] = '-'.join(f'{t:<2}' for t in types) + (
+                f'   {constant:.2f}    {angle:.2f}    Straight angle, Seminario method in PyConSolv')
+    file.write_text('\n'.join(lines) + '\n')
 
 
 def _elements(directory, size):
@@ -134,17 +208,15 @@ def merge_regions_frcmod(regions, full_dir: Path):
         covered_sites.update(translation.values())
         translations.append(translation)
 
-        source_lines = (directory / 'LIG_mcpbpy.frcmod').read_text().splitlines()
-        for _, types, values in _metal_terms(source_lines):
+        check_region_frcmod(directory)
+        for _, types, values in _metal_terms((directory / 'LIG_mcpbpy.frcmod').read_text().splitlines()):
             # A stray local label could otherwise resolve to a different
             # region's global metal or donor with the same spelling.
-            if any(t.startswith(('M', 'Y')) and t not in translation for t in types):
+            if any(_SITE.match(t) and t not in translation for t in types):
                 raise ValueError(f'Unmapped MCPB site type in {directory}: {types}')
             key = tuple(translation.get(t, t) for t in types)
             key = min(key, key[::-1])
-            if len(key) == 3 and key[0] == key[2] and key[0] in covered_sites:
-                continue  # spurious self-angle from duplicate MCPB LINK records
-            numbers = _constants(key, values)
+            numbers = _constants(types, values)
             if key in parameters and tuple(map(float, parameters[key].split()[:2])) != numbers:
                 raise ValueError(f'Conflicting fragment parameters for {"-".join(key)}')
             parameters[key] = values
@@ -155,10 +227,12 @@ def merge_regions_frcmod(regions, full_dir: Path):
     lines = target.read_text().splitlines()
     matched = set()
     used = set()
-    for i, types, _ in _metal_terms(lines):
+    for i, types, _ in _terms(lines):
         # Duplicate LINK records in MCPB may produce spurious self-angles.
         if len(types) == 3 and types[0] == types[2] and types[0] in covered_sites:
             lines[i] = None
+            continue
+        if not any(map(_METAL.match, types)):
             continue
         key = min(types, types[::-1])
         values = parameters.get(key)

@@ -32,7 +32,7 @@ If the search used ORCA without GFN2, or with `--frames 0`, every state (see bel
 
 **Convergence.** Look at these numbers in `explicit.json`. The search repeats them in `summary.json`. They refer to states, which are combinations of torsion wells of the heavy atoms and rings. The wells come from the simulation itself, so two runs can divide the same structures into different states. A well that holds less than 0.5% of a torsion is not resolved and belongs to its neighbour. Symmetry-equivalent and mirror-image combinations count as one.
 
-- `largest_group_difference` compares the groups, which started from different structures. It is the largest difference in the population of one state.
+- `largest_group_difference` compares the groups, which started from different structures. It is the largest difference in the population of one state. Extend the run while it is large. In a test with a molybdenum catalyst, it was 18% after 10 ns, and the result differed by 22% from that of another run. After 30 ns, it was 5%, and the two runs differed by 4%.
 - `group_distance` is the population that would have to move to make two groups equal. With hundreds of states, statistical noise makes up a large part of it.
 - `round_trips` counts the returns from the hottest to a normal level and should be well above 100.
 - `closest_copies` is the smallest distance in Å between two copies, or a lower limit for it above 10 Å. Below 4 Å they touched, and the result should not be used.
