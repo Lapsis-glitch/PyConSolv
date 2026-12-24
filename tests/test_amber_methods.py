@@ -1,11 +1,14 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import os
+from pathlib import Path
+import shutil
 import unittest
 from unittest import mock
 
 import tests  # noqa: F401
 from PyConSolv.interfaces.amber import amberInterface
+from PyConSolv.utils.charge import ChargeChanger
 from tests.helpers import TempDir
 
 
@@ -42,6 +45,29 @@ class TestAmberInterface(unittest.TestCase):
             self.assertIn('antechamber', cmd)
             self.assertIn('LIG.pdb', cmd)
             self.assertIn('LIG.mol2', cmd)
+
+    @unittest.skipUnless(shutil.which('antechamber'), 'needs AmberTools')
+    def test_ligand_file_without_an_optimization(self):
+        # RESP charges replace those of antechamber, so one AM1 energy is enough.
+        reference = Path(__file__).parent / 'TestReference/MCPB_setup'
+
+        def read(file):
+            part = dict(entry.split('\n', 1) for entry in Path(file).read_text().split('@<TRIPOS>')[1:])
+            atoms = [line.split() for line in part['ATOM'].splitlines() if line.strip()]
+            bonds = [line.split()[1:] for line in part['BOND'].splitlines() if line.strip()]
+            return [a[:6] for a in atoms], bonds, sum(float(a[-1]) for a in atoms), part['MOLECULE'].split()
+
+        with TempDir() as d:
+            shutil.copy(reference / 'B.pdb', d)
+            self.assertEqual(amberInterface(d).antechamber('B', 0), 1)
+            atoms, bonds, charge, _ = read(Path(d, 'B.mol2'))
+            self.assertEqual((atoms, bonds), read(reference / 'B.mol2')[:2])
+            self.assertAlmostEqual(charge, 0, delta=0.01)
+            self.assertIn('maxcyc=0', Path(d, 'sqm.in').read_text())
+            ChargeChanger().change(Path(d, 'B.mol2'), Path(d, 'B1.mol2'), 'B1', [[0.1], [0.2], [-0.4], [0.1]])
+            *_, header = read(Path(d, 'B1.mol2'))
+            self.assertEqual(header[0], 'B1')
+            self.assertEqual(header[-2:], ['RESP', 'Charge'])
 
     def test_antechamber_failure(self):
         with TempDir() as d:

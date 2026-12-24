@@ -113,8 +113,11 @@ ion_mol2files {ion_mol2files}
         Class variables:
         """
         print('Running antechamber for {}.pdb'.format(name))
-        antechamberCommand = 'antechamber -fi pdb -fo mol2 -i {}.pdb -o {}.mol2 -c bcc -pf y -nc {} > antechamber_{}.out'.format(
-            name, name, int(float(charge)), name)
+        # RESP charges replace these ones, and only their sum is used before. One AM1 energy is therefore
+        # enough. The optimization and the search for BCC corrections take hours for a large macrocycle.
+        antechamberCommand = (
+            'antechamber -fi pdb -fo mol2 -i {}.pdb -o {}.mol2 -c mul -ek "qm_theory=\'AM1\', maxcyc=0, '
+            'ndiis_attempts=700" -pf y -nc {} > antechamber_{}.out').format(name, name, int(float(charge)), name)
         calc = subprocess.run([antechamberCommand], shell=True)
         if calc.returncode == 0:
             print('Antechamber completed successfully for {}.pdb\n'.format(name))

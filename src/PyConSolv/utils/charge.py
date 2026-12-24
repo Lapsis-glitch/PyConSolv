@@ -43,8 +43,8 @@ class ChargeChanger:
                     fout.write(resname + '\n')
                     switch = 0
                 else:
-                    if 'bcc' in line:
-                        fout.write(line.replace('bcc', 'RESP Charge'))
+                    if line.strip() in ('bcc', 'mul'):  # kind of the charges before
+                        fout.write('RESP Charge\n')
                     else:
                         fout.write(line.replace('ar', '1'))
         fout.close()
