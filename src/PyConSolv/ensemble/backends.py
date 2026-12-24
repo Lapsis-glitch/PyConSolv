@@ -76,7 +76,8 @@ def describe(method, options, elements):
         binary = options.mace_python or sys.executable
     elif method == "orca":
         binary = options.orca
-        info["theory"] = "r2SCAN-3c TightSCF TightOpt Freq"
+        info["theory"] = "r2SCAN-3c TightSCF TightOpt" + " Freq" * options.dft_frequencies
+        info.update(threads=options.dft_cores, frequencies=options.dft_frequencies)
     else:
         binary = options.gxtb if method == "gxtb" else options.xtb
         info["frequencies"] = options.frequencies
@@ -183,7 +184,8 @@ def parse(folder, info, elements, log):
             raise ValueError("Missing CPCM confirmation")
         x = read_xyz(folder / "job.xyz", elements)
         energy = float(re.findall(r"FINAL SINGLE POINT ENERGY\s+([-\d.]+)", log)[-1]) * HARTREE
-        modes = [float(f) for f in re.findall(r"^\s*\d+:\s+([-\d.]+) cm\*\*-1", log, re.M)]
+        if info.get("frequencies", True):
+            modes = [float(f) for f in re.findall(r"^\s*\d+:\s+([-\d.]+) cm\*\*-1", log, re.M)]
     elif method == "mace":
         data = json.loads((folder / "result.json").read_text())
         if data["elements"] != elements or not data["converged"]:
@@ -220,8 +222,11 @@ def optimize(folder, info, elements, x, timeout):
     if method == "orca":
         medium = "" if solvent == "gas" else f" CPCM({solvent})"
         coord = "".join((folder / "input.xyz").read_text().splitlines(keepends=True)[2:])
+        cores = info.get("threads", 1)
+        parallel = f"%pal nprocs {cores} end\n" if cores > 1 else ""
         (folder / "job.inp").write_text(
-            f"! {info['theory']}{medium}\n%maxcore 900\n* xyz {info.get('charge', 0)} 1\n{coord}*\n"
+            f"! {info['theory']}{medium}\n%maxcore 900\n{parallel}"
+            f"* xyz {info.get('charge', 0)} 1\n{coord}*\n"
         )
         cmd += ["job.inp"]
     elif method == "mace":

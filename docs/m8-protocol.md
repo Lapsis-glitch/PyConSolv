@@ -142,4 +142,4 @@ Everything above is unchanged since the runs. The code went on:
 
 - **Explicit solvent.** `explicit.py` can now optimize frames of the simulation with the method of the search. The table planned in part 3 comes out the same with the new code, byte for byte. The comparison with optimized frames in the [results](m8-results.md#explicit-water) was not planned here. It was added after the planned results were known.
 - **Search.** The code now also handles metal complexes, which none of these runs contain. F7-3 was repeated with the new code and gave the identical ensemble.
-- **Source.** `tools/m8_score.py verify` only accepts searches made with the source code that it runs with. The tested version is archived in `runs/m8/source-2026-12-23.tgz`. Unpack it and set `PYTHONPATH` to its `src` and `tools` to repeat the scoring.
+- **Source.** `tools/m8_score.py verify` only accepts searches made with the source code that it runs with. The tested version is archived in `runs/m8/source-2026-12-23.tgz`. Unpack it and set `PYTHONPATH` to its `src` and `tools` to repeat the scoring. Commit 1be4989 holds the same code, apart from `explicit.py`.

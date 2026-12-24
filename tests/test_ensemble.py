@@ -281,6 +281,31 @@ def test_reject_unverified_saddle(tmp_path):
     )
 
 
+def test_dft_without_frequencies(tmp_path, monkeypatch):
+    """A program that writes what ORCA would write after an optimization alone."""
+    program = tmp_path / "orca"
+    program.write_text(
+        "#!/bin/sh\ncp job.inp seen.inp\nsed 1,2d input.xyz > atoms\n"
+        "(wc -l < atoms; echo; cat atoms) > job.xyz\n"
+        "echo 'THE OPTIMIZATION HAS CONVERGED'\necho 'FINAL SINGLE POINT ENERGY -155.0'\n"
+        "echo 'ORCA TERMINATED NORMALLY'\n"
+    )
+    program.chmod(0o755)
+    arguments = ["--smiles", "CCO", "--attempts", "4", "--dft", "1", "--orca", str(program)]
+    fast = [*arguments, "--no-dft-frequencies", "--dft-cores", "4"]
+    assert main([*fast, "--output", str(tmp_path / "fast")]) == 0
+    seen = next((tmp_path / "fast").rglob("seen.inp")).read_text()
+    assert "Freq" not in seen and "%pal nprocs 4 end" in seen
+    # By default, frequencies are expected and missing here.
+    with pytest.raises(SystemExit):
+        main([*arguments, "--output", str(tmp_path / "full")])
+    seen = next((tmp_path / "full").rglob("seen.inp")).read_text()
+    assert "TightOpt Freq" in seen and "%pal" not in seen
+    for wrong in (dict(dft_cores=4), dict(dft_frequencies=False), dict(dft=1, dft_cores=0)):
+        with pytest.raises(ValueError, match="dft"):
+            Options(smiles="CCO", **wrong).validate()
+
+
 def test_cli(tmp_path):
     assert main(["--smiles", "CCO", "--attempts", "4", "--output", str(tmp_path)]) == 0
     with pytest.raises(SystemExit):

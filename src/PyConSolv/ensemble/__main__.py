@@ -106,6 +106,13 @@ def main(argv=None):
         help="Additional raw proposals for first refinement, within cap for direct DFT",
     )
     p.add_argument("--dft", type=int, default=0, help="Maximum ORCA r2SCAN-3c jobs, 0 to disable")
+    p.add_argument("--dft-cores", type=int, default=1, help="Cores for each ORCA job (default 1)")
+    p.add_argument(
+        "--no-dft-frequencies",
+        dest="dft_frequencies",
+        action="store_false",
+        help="Skip the check of ORCA minima with frequencies, which takes days for large molecules",
+    )
     p.add_argument(
         "--frequencies",
         action="store_true",
@@ -167,8 +174,9 @@ def main(argv=None):
     try:
         options = Options(**args)
         if options.dft:
+            kind = "including" if options.dft_frequencies else "without"
             print(
-                f"ORCA job cap: {options.dft}, including frequencies. Retries per job: {options.retries}.",
+                f"ORCA job cap: {options.dft}, {kind} frequencies. Retries per job: {options.retries}.",
                 flush=True,
             )
         if options.xyz:

@@ -49,6 +49,8 @@ class Options:
     rescue: int = 0
     direct_grid: int = 0
     dft: int = 0
+    dft_cores: int = 1
+    dft_frequencies: bool = True
     frequencies: bool = False
     workers: int = 1
     timeout: int = 3600
@@ -83,11 +85,12 @@ class Options:
             "rescue",
             "direct_grid",
             "dft",
+            "dft_cores",
             "workers",
             "timeout",
         ):
             v = getattr(self, key)
-            minimum = int(key in ("attempts", "workers", "timeout"))
+            minimum = int(key in ("attempts", "dft_cores", "workers", "timeout"))
             if type(v) is not int or v < minimum:
                 raise ValueError(f"{key} must be an integer >= {minimum}")
         if self.policy not in (
@@ -126,7 +129,7 @@ class Options:
             raise ValueError("A direct grid requires --refine gfn2")
         if self.frequencies and self.refine not in ("gfn2", "gxtb"):
             raise ValueError(
-                "--frequencies applies to xTB stages. ORCA always includes frequencies."
+                "--frequencies applies to xTB stages. ORCA includes them by default."
             )
         if not (np.isfinite(self.window) and 0 < self.window <= 10):
             raise ValueError("The energy window must be between 0 and 10 kcal/mol")
@@ -161,6 +164,8 @@ class Options:
                 raise ValueError("--explicit needs --topology for a complex, and only then")
             if self.charge:
                 raise ValueError("--explicit only applies to neutral complexes")
+        if not self.dft and (self.dft_cores > 1 or not self.dft_frequencies):
+            raise ValueError("--dft-cores and --no-dft-frequencies only apply to --dft")
         if self.refine == "none" and self.dft and self.rescue >= self.dft:
             raise ValueError("Direct DFT rescue must leave at least one regular DFT slot")
         if type(self.charge) is not int or (self.charge and not self.xyz):

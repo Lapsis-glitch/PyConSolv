@@ -90,7 +90,7 @@ These are different compounds or isomers that rarely interconvert. To compare th
 
 **What it does not cover.** Ligands bound through neighbouring atoms, such as alkenes, cyclopentadienyl and arenes, metal–metal bonds, and radicals or high-spin complexes. The program refuses such input, but it cannot recognize a high-spin complex with an even number of electrons. It also refuses a few complexes with so much symmetry that their equivalent atoms can be numbered in more than 150,000 ways, for example with many isopropyl groups. Several triphenylphosphines are no problem.
 
-**Which energies to trust.** GFN2 finds the structures. Its energies are less reliable for metals than for organic molecules, so add `--dft 10` to optimize the best ten with r²SCAN-3c.
+**Which energies to trust.** GFN2 finds the structures. Its energies are less reliable for metals than for organic molecules, so add `--dft 10` to optimize the best ten with r²SCAN-3c. For a large complex, give each ORCA job several cores with `--dft-cores 8` and leave out the frequencies with `--no-dft-frequencies`. Together with `--workers`, this must not exceed the cores of the machine.
 
 **In explicit solvent.** GAFF2 has no metals. `--explicit` therefore needs a finished AMBER topology of the complex without solvent, such as `MCPB_setup/LIG_dry.prmtop` from the `pyconsolv` command:
 
@@ -113,7 +113,7 @@ python -m PyConSolv.ensemble --smiles OCCO --attempts 24 --seed 41 \
     --dft 1 --workers 2 --output runs/eg-solution
 ```
 
-The example requires local licensed ORCA and xTB installations. Substitute executable paths with `--orca` and `--xtb` if needed. The output stages are MMFF94 in vacuum, GFN2-xTB with ALPB water, and r²SCAN-3c with CPCM water. Each ORCA job includes a frequency calculation. Large jobs can take considerable time and disk space. A value of zero for `--dft` disables the DFT stage. The workflow never submits external jobs.
+The example requires local licensed ORCA and xTB installations. Substitute executable paths with `--orca` and `--xtb` if needed. The output stages are MMFF94 in vacuum, GFN2-xTB with ALPB water, and r²SCAN-3c with CPCM water. Each ORCA job includes a frequency calculation, unless you add `--no-dft-frequencies`. Then nothing confirms that the result is a minimum. Large jobs can take considerable time and disk space. A value of zero for `--dft` disables the DFT stage. The workflow never submits external jobs.
 
 ## Which route should I use?
 
@@ -173,7 +173,7 @@ The output directory must be new or match the existing manifest. Repeating the e
 | `summary.json` | Completion state, accepted and failed attempts, distinct representatives and rescue-only counts |
 | `STAGE.json` and `STAGE.sdf` | Lowest-energy representative and member list for each class within a model |
 
-`--workers` controls independent external jobs. Each gets one numerical thread. `--timeout` is the maximum seconds per external attempt. `--retries` allows fresh attempts on process errors and timeouts. These are also attempted again on resume. Structures that were calculated and rejected are not. The search with `--explore` instead repeats an xTB job that crashed or ran out of time once, and stops if more than a tenth of a batch still fails. The same command then continues after the last complete batch. A saddle point found by `--frequencies` is left along its lowest mode and optimized again. A stage with no valid output stops the run, preserving earlier stages. Inspect the failure list even if a run completes. Times summed across attempts do not give parallel wall time. Use local Linux scratch for large campaigns when WSL mount I/O dominates.
+`--workers` controls independent external jobs. Each gets one numerical thread, apart from ORCA jobs with `--dft-cores`. `--timeout` is the maximum seconds per external attempt. `--retries` allows fresh attempts on process errors and timeouts. These are also attempted again on resume. Structures that were calculated and rejected are not. The search with `--explore` instead repeats an xTB job that crashed or ran out of time once, and stops if more than a tenth of a batch still fails. The same command then continues after the last complete batch. A saddle point found by `--frequencies` is left along its lowest mode and optimized again. A stage with no valid output stops the run, preserving earlier stages. Inspect the failure list even if a run completes. Times summed across attempts do not give parallel wall time. Use local Linux scratch for large campaigns when WSL mount I/O dominates.
 
 Optimized structures are candidate minima. ORCA and optional xTB `--frequencies` filter nonpositive projected vibrational frequencies. MMFF and MACE return optimization endpoints. For chemistry outside this panel, inspect bonding, protonation, stereochemistry and low modes, and validate the ranking independently. Differences between stages include solvent models and optimizer effects. Boltzmann weights use electronic energies only, with the implicit solvent if there is one.
 
