@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 import shutil
+import subprocess
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -45,11 +47,12 @@ def test_wells_are_symmetric_and_ignore_shallow_dips():
 
     three = np.concatenate([normal(65, 12, 30000), normal(180, 14, 40000)])
     three = np.concatenate([three, -three])
-    assert np.degrees(explicit.basins(three)) == pytest.approx([-120, 0, 120], abs=4)
-    assert len(explicit.basins(normal(180, 20, 10000))) == 0
-    assert len(explicit.basins(rng.uniform(-np.pi, np.pi, 100000))) == 0
+    basins = lambda angles: explicit.basins(explicit.histogram(angles))
+    assert np.degrees(basins(three)) == pytest.approx([-120, 0, 120], abs=4)
+    assert len(basins(normal(180, 20, 10000))) == 0
+    assert len(basins(rng.uniform(-np.pi, np.pi, 100000))) == 0
     rare = np.concatenate([normal(65, 12, 99700), normal(180, 12, 300)])
-    assert len(explicit.basins(rare)) == 0
+    assert len(basins(rare)) == 0
 
 
 def test_states_merge_symmetry_and_reflection():
@@ -393,6 +396,48 @@ def test_conformers_from_a_file(surface, tmp_path):
         explicit.populations(tmp_path / "d", tmp_path / "in.sdf", **job)
 
 
+def test_finished_simulations_can_be_analysed_with_new_code(monkeypatch, tmp_path):
+    """The code of the worker only matters for blocks that are still missing."""
+    system, _, x = setup("CCCC")
+    monkeypatch.setattr(explicit, "interpreter", lambda python: "python")
+    monkeypatch.setattr(explicit, "_prepare", lambda folder, *rest: dict(order=[]))
+    started = []
+
+    def finish(command, **options):
+        started.append(command)
+        (Path(command[-1]) / "block-0000.npz").touch()
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(explicit.subprocess, "run", finish)
+    run = lambda **options: explicit.simulate(tmp_path / "a", system, [x], nanoseconds=1.0, **options)
+    assert run()["blocks"] == 1 and len(started) == 1
+    monkeypatch.setattr(explicit, "digest", lambda path: "new")
+    assert run()["blocks"] == 1 and len(started) == 1
+    with pytest.raises(ValueError, match="Changed settings"):
+        run(solvent="methanol")
+    (tmp_path / "a" / "block-0000.npz").unlink()
+    with pytest.raises(ValueError, match="Another version"):
+        run()
+
+
+def test_symmetric_ligands_do_not_need_much_memory():
+    """Three phenyl groups can be numbered in 48 ways, or 96 with mirror images."""
+    system, identity, x = setup("CC(c1ccccc1)(c1ccccc1)c1ccccc1")
+    states = explicit.States(system, identity)
+    assert len(states.sign) >= 96 and len(states.torsions) <= 18
+    frames = x + np.random.default_rng(1).normal(0, 0.03, (20000, *x.shape))
+    tracemalloc.start()
+    wells, angles = states.fit(frames).assign(frames)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert peak < 0.3 * 8 * len(states.sign) * angles.size  # of a complete list
+    # The same as a comparison of complete lists
+    every = np.array([[s * explicit.dihedrals(frames[:50], [states.torsions[k]])[:, 0] for k in image] for s, image in zip(states.sign, states.image)])
+    own = [[np.searchsorted(c, explicit.wrap(a)) % max(1, len(c)) for a, c in zip(row, states.cuts)] for row in every]
+    lowest = [min(tuple(int(w[f]) for w in row) for row in own) for f in range(50)]
+    assert [tuple(w) for w in wells[:50].tolist()] == lowest
+
+
 def test_round_trips_and_lattice():
     path = np.array([0, 1, 3, 4, 8, 7, 8, 2, 5, 8, 6])
     assert explicit.round_trips(path[:, None]) == 1
@@ -542,8 +587,35 @@ def test_held_torsions(worker):
         energy = context.getState(getEnergy=True, groups=group).getPotentialEnergy()._value
         off = np.abs(np.angle(np.exp(1j * fold * (now - wanted)))) / fold
         expected = 0.5 * worker.STIFF * np.maximum(0, off - room) ** 2
+        for k in (0, 1):  # the torsion loses its meaning where three atoms are in line
+            u, v = x[:, atoms[k]] - x[:, atoms[k + 1]], x[:, atoms[k + 2]] - x[:, atoms[k + 1]]
+            sine = np.linalg.norm(np.cross(u, v), axis=1) / np.linalg.norm(u, axis=1) / np.linalg.norm(v, axis=1)
+            part = np.minimum(1, sine / np.sin(np.radians(180 - worker.STRAIGHT)))
+            expected *= part**2 * (3 - 2 * part)
         assert energy == pytest.approx(expected.sum(), abs=1e-3)
     assert "kept" not in worker.compose(solute, 1, dict(solute), 0, [9.0] * 3)[1]
+
+
+@pytest.mark.parametrize("bend", [120, 165, 170, 175, 178, 179.99])
+def test_held_torsions_let_go_of_straight_ligands(worker, bend):
+    """Close to a straight angle, a torsion changes fast. The forces on it had no limit there."""
+    import openmm as mm
+
+    solute = worker.amber(FILES / "glycol.prmtop")
+    n, angle = len(solute["mass"]), np.radians(bend)
+    x = np.random.default_rng(1).normal(0, 0.2, (n, 3))
+    x[:4] = [[0.1, 0, 0.1], [0, 0, 0], [0, 0, -0.15], [0, 0.15 * np.sin(angle), -0.15 + 0.15 * np.cos(angle)]]
+    held = [[0, 1, 2, 3, 2.0 - np.pi / 2, 0.0, 1]]  # 115 degrees away
+    system, forces, _ = worker.compose(solute, 1, dict(solute), 0, [9.0] * 3, held=held)
+    context = mm.Context(system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+    context.setPositions(x)
+    state = context.getState(getForces=True, getEnergy=True, groups={list(forces).index("kept")})
+    force = np.linalg.norm(state.getForces(asNumpy=True)._value, axis=1).max()
+    full = 0.5 * worker.STIFF * 2.0**2
+    assert force < 2e4  # 9e5 at 179.99 degrees with the full wall
+    energy = state.getPotentialEnergy()._value
+    assert energy == pytest.approx(full) if bend < 160 else 0 < energy < full
+    assert bend < 179 or energy < 0.01 * full
 
 
 def test_short_run_and_restart(worker, tmp_path, monkeypatch):

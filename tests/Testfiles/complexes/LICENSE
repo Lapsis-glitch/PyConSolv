@@ -1,5 +1,12 @@
-The XYZ files in this directory are entries of the tmQM dataset (https://github.com/uiocompcat/tmQM),
-which is distributed under the following licence.
+calixarene.xyz is the structure 1_calix of "Encapsulation Enhances the Catalytic Activity of C-N Coupling:
+Reaction Mechanism of a Cu(I)/Calix[8]arene Supramolecular Catalyst - XYZ Structure files" by
+R. A. Talmazan, J. R. Monroy, F. del Río-Portilla, I. Castillo and M. Podewitz
+(https://doi.org/10.5281/zenodo.7008048), licensed under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/). Only the comment line was changed. calixarene.prmtop is
+an AMBER topology that was made from this structure with PyConSolv.
+
+The other XYZ files in this directory are entries of the tmQM dataset
+(https://github.com/uiocompcat/tmQM), which is distributed under the following licence.
 
 MIT License
 

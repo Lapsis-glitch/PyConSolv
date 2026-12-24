@@ -82,7 +82,7 @@ A comparison with CREST on nine held-out complexes is under way ([protocol](m9-p
 
 - all bonds to the metal,
 - the arrangement of four or six donors around any other metal, so cis or trans, fac or mer, Λ or Δ. The donors may bend, for example from a square toward a tetrahedron, as long as no two of them change places,
-- ligands with a double bond to the metal, such as a syn or anti alkylidene,
+- the orientation of ligands with a double bond to the metal, such as a syn or anti alkylidene. A bent imido ligand has no such forms, so its bend can turn to any side,
 - stereocentres. A donor atom is one too if it carries different groups, such as the nitrogen atom of a bound secondary amine or the sulfur atom of a thioether,
 - double bonds, for example of imines, and the axes of biaryls that are too crowded to turn.
 
@@ -102,7 +102,7 @@ python -m PyConSolv.ensemble --xyz complex.xyz --refine gfn2 --solvent chlorofor
     --output runs/complex
 ```
 
-The order of the atoms in the two files can differ. [More on this step](refinement.md#metal-complexes-in-explicit-solvent).
+The order of the atoms in the two files can differ. The ligands must have the same arrangement at the metal, or the program stops before the search. [More on this step](refinement.md#metal-complexes-in-explicit-solvent).
 
 ## Force-field route with DFT
 

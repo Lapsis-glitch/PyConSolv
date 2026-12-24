@@ -41,7 +41,7 @@ from PyConSolv.ensemble.workflow import Options, _atomic, _lock
 from PyConSolv.sampling.molecule import wrap
 from .gaff import _bonds, parametrize
 from .quench import MOST, averages, minima, quench
-from .topology import WRONG, atom_order, balanced, fitting, misfit, strained
+from .topology import WRONG, atom_order, balanced, fitting, misfit, renumberings, strained
 
 # SMILES for GAFF2 and density in g/mL at 298 K. Water is TIP3P.
 SOLVENTS = {
@@ -61,6 +61,7 @@ LEVELS, UNSCALED = 9, 3  # copies per group and how many of them are not tempere
 GAP = 1.0  # nm between the closest approach of neighbouring copies, more than the cutoff
 STRIDE, FRAMES = 250, 1000  # steps of 4 fs between frames, frames per file
 LEAST = 0.005  # share of a torsion that a well needs
+PORTION = 2**21  # numberings times structures that are compared at once
 ROOM = 40.0  # degrees by which the axis of a crowded biaryl can turn freely
 WORKER = Path(__file__).with_name("explicit_worker.py")
 CODE = ("explicit", "explicit_worker", "gaff", "topology")  # what a simulation depends on
@@ -110,14 +111,20 @@ def dihedrals(x, quartets):
     return np.arctan2(sine, (u * v).sum(-1))
 
 
-def basins(angles, width=np.radians(12), prominence=0.7, share=LEAST):
-    """Boundaries between the populated wells of one torsion, at the minima of its distribution.
+def histogram(angles):
+    """How many angles there are in each degree of a full turn, from -180 degrees on."""
+    place = np.floor((wrap(np.ravel(angles)) + np.pi) * 180 / np.pi).astype(int) % 360
+    return np.bincount(place, minlength=360)
+
+
+def basins(count, width=np.radians(12), prominence=0.7, share=LEAST):
+    """Boundaries between the populated wells of one torsion, at the minima of its histogram.
 
     Neighbouring maxima belong to one well if the density between them stays above `prominence`
     times the lower maximum. Wells with less than `share` of the samples join a neighbour.
     """
     bins = 180
-    count, _ = np.histogram(wrap(angles), np.linspace(-np.pi, np.pi, bins + 1))
+    count = count.reshape(bins, 2).sum(axis=1)
     grid = 2 * np.pi * np.arange(bins) / bins
     kernel = np.exp((np.cos(grid) - 1) / width**2)
     density = np.fft.irfft(np.fft.rfft(count) * np.fft.rfft(kernel / kernel.sum()), bins)
@@ -159,28 +166,44 @@ def basins(angles, width=np.radians(12), prominence=0.7, share=LEAST):
     return np.zeros(0)
 
 
+def portions(count, numberings=1):
+    """Slices of a list of structures that are small enough to compare all numberings at once."""
+    size = max(1, min(4096, PORTION // numberings))
+    return [slice(k, k + size) for k in range(0, count, size)]
+
+
 class States:
     """Assign heavy-atom conformers, with symmetry-related ones merged."""
 
     def __init__(self, system, identity):
         self.quartets = coordinates(system)
         used = sorted({a for q in self.quartets for a in q})
-        self.maps = [  # quartets after a symmetry operation, and the sign for reflections
-            ([tuple(order[list(q)].tolist()) for q in self.quartets], sign)
-            for order, sign in identity.orders(used)
-        ]
+        orders = [(np.asarray(order), sign) for order, sign in identity.orders(used)]
+        images = [[tuple(order[list(q)].tolist()) for q in self.quartets] for order, _ in orders]
+        # Symmetric ligands have thousands of equivalent numberings, but few different torsions.
+        self.torsions = sorted({q for image in images for q in image})
+        place = {q: k for k, q in enumerate(self.torsions)}
+        shape = len(orders), len(self.quartets)
+        self.image = np.array([[place[q] for q in image] for image in images], int).reshape(shape)
+        self.sign = np.array([sign for _, sign in orders])  # -1 for reflections
+        # Half a turn of these rings gives an equivalent numbering that is not among those above.
+        rings = {identity._keep[k] for pairs in identity.exchanges for k in pairs.ravel()}
+        self.fold = np.array([1 + bool({q[0], q[-1]} & rings) for q in self.quartets], int)
         self.cuts = None
-
-    def angles(self, x):
-        """Angles for every symmetry operation, shape (operations, structures, torsions)."""
-        return np.array([sign * dihedrals(x, image) for image, sign in self.maps])
 
     def fit(self, x):
         """Locate the wells from a sample of structures."""
-        angles = self.angles(x)
-        torsions = [angles[..., q].ravel() for q in range(len(self.quartets))]
-        self.cuts = [basins(t) for t in torsions]
-        self.count = [np.histogram(wrap(t), np.linspace(-np.pi, np.pi, 73))[0] for t in torsions]
+        angles = np.concatenate([dihedrals(x[part], self.torsions) for part in portions(len(x))])
+        seen, self.cuts, self.count = {}, [], []
+        for image, fold in zip(self.image.T, self.fold.tolist()):
+            total = np.zeros(360, dtype=int)
+            pairs, times = np.unique(np.c_[image, self.sign], axis=0, return_counts=True)
+            for (k, sign), number in zip(pairs.tolist(), times.tolist()):
+                if (k, sign, fold) not in seen:
+                    seen[k, sign, fold] = histogram(sign * fold * angles[:, k])
+                total += number * seen[k, sign, fold]
+            self.cuts.append(basins(total))
+            self.count.append(total.reshape(72, 5).sum(axis=1))
         return self
 
     def visited(self, angles):
@@ -191,23 +214,45 @@ class States:
         good = np.ones(len(angles), dtype=bool)
         for q, count in enumerate(self.count):
             near = sum(np.roll(count, k) for k in range(-3, 4))
-            place = np.floor((wrap(angles[:, q]) + np.pi) * 36 / np.pi).astype(int) % 72
+            turned = wrap(self.fold[q] * angles[:, q])
+            place = np.floor((turned + np.pi) * 36 / np.pi).astype(int) % 72
             good &= near[place] >= LEAST * count.sum()
         return good
 
     def assign(self, x):
-        """Canonical well indices of each structure and the operation that leads to them."""
-        angles = self.angles(x)
-        wells = np.zeros(angles.shape, dtype=int)
-        for q, cuts in enumerate(self.cuts):
+        """Canonical well indices of each structure, and the torsions that lead to them."""
+        parts = [self._canonical(x[part]) for part in portions(len(x), len(self.sign))]
+        wells, angles = zip(*parts)
+        return np.concatenate(wells), np.concatenate(angles)
+
+    def _canonical(self, x):
+        """The same for a few structures.
+
+        Of all equivalent numberings, the one with the lowest indices counts. They are compared
+        torsion by torsion.
+        """
+        angles, structures = dihedrals(x, self.torsions), np.arange(len(x))
+        mirrored = (self.sign < 0).astype(int)
+        lowest, places = np.ones((len(self.sign), len(x)), dtype=bool), []
+        for image, fold, cuts in zip(self.image.T, self.fold.tolist(), self.cuts):
+            turned = [np.searchsorted(cuts, wrap(sign * fold * angles)) for sign in (1, -1)]
+            places.append((np.array(turned) % max(1, len(cuts))).astype(np.int16))
             if len(cuts):
-                wells[..., q] = np.searchsorted(cuts, wrap(angles[..., q])) % len(cuts)
-        code = np.zeros(wells.shape[:2], dtype=object if len(self.cuts) > 30 else np.int64)
-        for q, cuts in enumerate(self.cuts):
-            code = code * max(1, len(cuts)) + wells[..., q]
-        best = code.argmin(axis=0)
-        pick = np.arange(angles.shape[1])
-        return wells[best, pick], angles[best, pick]
+                mine = places[-1][mirrored, :, image]
+                mine[~lowest] = len(cuts)
+                lowest &= mine == mine.min(axis=0)
+        best = lowest.argmax(axis=0)
+        wells = [place[mirrored[best], structures, image[best]] for place, image in zip(places, self.image.T)]
+        shape = len(x), len(self.quartets)
+        return (
+            np.array(wells, dtype=int).T.reshape(shape),
+            self.sign[best][:, None] * angles[structures[:, None], self.image[best]],
+        )
+
+    def mean(self, angles):
+        """Mean torsions of structures in one state, and which structure is closest to them."""
+        mean = np.angle(np.exp(1j * self.fold * angles).mean(axis=0)) / self.fold
+        return mean, int(np.cos(self.fold * (angles - mean)).sum(axis=1).argmax())
 
 
 # Simulation ----------------------------------------------------------------------------------
@@ -278,10 +323,17 @@ def simulate(
     )
     if topology:
         settings["topology"] = digest(topology)
+    # The length is not part of the settings, so that a finished run can be extended.
+    blocks = int(np.ceil(nanoseconds * 1e6 / 4 / STRIDE / FRAMES))
+    finished = (folder / f"block-{blocks - 1:04}.npz").exists()
     done = folder / "settings.json"
     if done.exists():
-        if json.loads(done.read_text()) != json.loads(json.dumps(settings)):
-            raise ValueError("Changed settings or code. Use a new directory.")
+        old, new = json.loads(done.read_text()), json.loads(json.dumps(settings))
+        code = old.pop("code"), new.pop("code")
+        if old != new:
+            raise ValueError("Changed settings. Use a new directory.")
+        if code[0] != code[1] and not finished:
+            raise ValueError("Another version of PyConSolv has begun this simulation. Use a new directory.")
     else:
         if folder.exists():
             shutil.rmtree(folder)  # an earlier preparation was interrupted
@@ -290,11 +342,9 @@ def simulate(
         _atomic(folder / "job.json", job)
         _atomic(done, settings)
     job = json.loads((folder / "job.json").read_text())
-    # The length is not part of the settings, so that a finished run can be extended.
-    blocks = int(np.ceil(nanoseconds * 1e6 / 4 / STRIDE / FRAMES))
     job.update(blocks=blocks, platform=platform)
     _atomic(folder / "job.json", job)
-    if not (folder / f"block-{blocks - 1:04}.npz").exists():
+    if not finished:
         command = [python, str(WORKER), str(folder)]
         env = dict(os.environ, PYCONSOLV_CALLER=str(os.getpid()))
         with (folder / "worker.log").open("a") as log:
@@ -310,12 +360,9 @@ def _equivalents(system, atoms, conformers):
 
     Structures that differ only for other than the given atoms are listed once.
     """
-    alike = list(conformers)
-    for order, sign in ComplexIdentity(system).orders(atoms):
-        images = [np.asarray(x)[order] * [1.0, 1.0, sign] for x in conformers]
-        if any(not system.validated(y) for y in images):
-            alike += images
-    return np.array(alike)
+    allowed = renumberings(system, ComplexIdentity(system), atoms, conformers)
+    alike = [np.asarray(x)[order] * [1.0, 1.0, sign] for order, sign in allowed for x in conformers]
+    return np.array([*conformers, *alike])
 
 
 def _held(system, conformers):
@@ -511,8 +558,7 @@ def analyse(system, identity, x, conformers=(), *, discard=0.2, blocks=5, temper
     rows, label = [], label.ravel()
     for k in np.argsort(-population, kind="stable"):
         inside = np.flatnonzero(label == k)
-        mean = np.angle(np.exp(1j * angles[inside]).mean(axis=0))
-        typical = inside[np.cos(angles[inside] - mean).sum(axis=1).argmax()]
+        mean, typical = states.mean(angles[inside])
         found = members.pop(tuple(keys[k].tolist()), [])
         rows.append(
             dict(
@@ -522,7 +568,7 @@ def analyse(system, identity, x, conformers=(), *, discard=0.2, blocks=5, temper
                 error=float(error[k]),
                 groups=by_group[:, k].tolist(),
                 blocks=share[:, k].round(6).tolist(),
-                x=flat[typical].tolist(),
+                x=flat[inside[typical]].tolist(),
                 conformers=[conformers[i]["id"] for i in found],
                 implicit_weight=float(weight[found].sum()),
             )
@@ -545,7 +591,7 @@ def analyse(system, identity, x, conformers=(), *, discard=0.2, blocks=5, temper
     )
 
 
-def typical(system, states, conformers, least=0.001):
+def typical(system, states, conformers, least=0.001, identity=None):
     """Populated states as conformers. Used if there is no method to optimize frames with.
 
     The geometry is the lowest known conformer of the state. If there is none, it is a typical frame
@@ -558,6 +604,7 @@ def typical(system, states, conformers, least=0.001):
         inside = [known[i] for i in state["conformers"]]
         source = min(inside, key=lambda c: c["energy"], default=None)
         x = np.asarray(source["x"] if source else state["x"])
+        x = x if source or identity is None else identity.oriented(x)
         clean = None if source else system.tidy(x)
         rows.append(
             dict(
@@ -633,11 +680,12 @@ def weigh(
     if optimizer == "search":
         optimizer = _method_of_search(root)
     ranked = sorted(conformers, key=lambda c: c["energy"])
-    starts, misfits = [c["x"] for c in ranked], []
+    starts, misfits, able = [c["x"] for c in ranked], [], conformers
     if settings.get("topology"):
         fits = fitting(system, identity, settings["topology"], starts)
         misfits = [c["id"] for c, x in zip(ranked, fits) if x is None]
         starts = [x for x in fits if x is not None]
+        able = [c for c in conformers if c["id"] not in misfits]  # the simulation can reach these
         if not starts:
             raise ValueError("The ligands have another arrangement in the topology than in all conformers")
     if system.adapts:  # random starts and relaxed frames get the bond lengths of the lowest conformer
@@ -647,7 +695,7 @@ def weigh(
     )
     x, mixing = load(root / "explicit")
     temperature = settings.get("temperature", 298.15)
-    result = analyse(system, identity, x, conformers, temperature=temperature)
+    result = analyse(system, identity, x, able, temperature=temperature)
     result.update(solvent=solvent, misfits=misfits, **mixing)
     if settings.get("topology"):
         order = np.array(json.loads((root / "explicit" / "job.json").read_text())["order"])
@@ -657,7 +705,7 @@ def weigh(
         result.update(quench(system, identity, x, conformers, optimizer, temperature=temperature))
         rows = result["conformers"]
     else:
-        rows = typical(system, result["states"], conformers)
+        rows = typical(system, result["states"], able, identity=identity)
     _atomic(root / "explicit.json", result)
     write(root / "explicit.sdf", system, rows, solvent)
     major = [r for r in rows if r["population"] >= 0.01]
@@ -766,6 +814,12 @@ def populations(
         raise ValueError("method must be gfn2 or null")
     if (sdf is None) == (xyz is None):
         raise ValueError("Give either sdf or, for a metal complex, xyz")
+    if charge:
+        raise ValueError("Only neutral molecules and complexes can be simulated")
+    if xyz and not settings.get("topology"):
+        raise ValueError("A metal complex needs an AMBER topology, for example LIG_dry.prmtop")
+    if sdf and settings.get("topology"):
+        raise ValueError("The setting topology is only for metal complexes")
     system, identity, conformers = _read(sdf, xyz, charge)
     optimizer = None
     if method:

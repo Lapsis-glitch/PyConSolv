@@ -28,6 +28,7 @@ GAS_CONSTANT = 8.31446261815324e-3
 CUTOFF, SWITCH = 0.9, 0.8
 HOLD = 200.0  # restraint of the central atom of each copy, kJ/mol/nm^2
 STIFF = 130.0  # for torsions that must not change, kJ/mol/rad^2, about that of a metal-carbon double bond
+STRAIGHT = 160.0  # degrees, a torsion with three atoms more in line than this is held less and less
 HYDROGEN_MASS = 3.0  # allows steps of 4 fs with constrained bonds to hydrogen
 OVERLAP = 0.20  # solvent molecules closer than this to a solute atom are removed
 DALTON_PER_NM3 = 1.66053907e-3  # in g/mL
@@ -106,7 +107,8 @@ def compose(solute, copies, solvent, count, box, rigid=(), held=()):
     per-torsion value `level`. Torsions about the `rigid` bonds are never scaled, so that double
     bonds keep their configuration. Every entry of `held` has four atoms, an angle and a width in
     radians, and the number of equivalent orientations in a full turn. This torsion stays near the
-    angle or an equivalent one, without any force within the width.
+    angle or an equivalent one, without any force within the width. A torsion changes fast close to a
+    straight geometry and has no value there, so the hold on it fades away before.
     """
     system = mm.System()
     system.setDefaultPeriodicBoxVectors(*np.diag(box))
@@ -159,16 +161,20 @@ def compose(solute, copies, solvent, count, box, rigid=(), held=()):
     anchor.addGlobalParameter("hold", HOLD)
     for name in ("x0", "y0", "z0"):
         anchor.addPerParticleParameter(name)
-    kept = mm.CustomTorsionForce(
-        f"0.5*{STIFF}*max(0,turn-room)^2;turn=min(off,period-off);"
-        "off=away-period*floor(away/period);away=abs(theta-wanted)"
+    sine = float(np.sin(np.radians(STRAIGHT)))
+    kept = mm.CustomCompoundBondForce(
+        4,
+        f"0.5*{STIFF}*max(0,turn-room)^2*first^2*(3-2*first)*last^2*(3-2*last);"
+        f"first=min(1,sin(angle(p1,p2,p3))/{sine});last=min(1,sin(angle(p2,p3,p4))/{sine});"
+        "turn=min(off,period-off);off=away-period*floor(away/period);"
+        "away=abs(dihedral(p1,p2,p3,p4)-wanted)",
     )
     for name in ("wanted", "room", "period"):
-        kept.addPerTorsionParameter(name)
+        kept.addPerBondParameter(name)
     for c in range(copies):
         for *atoms, wanted, room, fold in held:
             atoms = [c * len(solute["mass"]) + a for a in atoms]
-            kept.addTorsion(*atoms, [wanted, room, 2 * np.pi / fold])
+            kept.addBond(atoms, [wanted, room, 2 * np.pi / fold])
     forces = dict(
         nonbonded=nonbonded, scaled=scaled, anchor=anchor, bond=bond, angle=angle, fixed=fixed
     )

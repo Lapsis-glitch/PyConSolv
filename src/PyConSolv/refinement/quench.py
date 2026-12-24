@@ -64,29 +64,38 @@ def sample(x, count, discard=0.2, blocks=5):
     return x[:, i * length // len(i), i % copies]
 
 
-def _minimum(x):
-    """Minimum that a geometry leads to. Runs in a worker."""
-    end = explore._minimum(x)
-    good = "x" in end and "issue" not in end  # not another compound
+def _minimum_of_frame(x):
+    """Minimum that a frame leads to, after relaxing bonds and angles, which vibrate in a simulation."""
+    y = explore._worker["system"].tidy(x)
+    return explore._minimum(x if y is None else y)
+
+
+def _accepted(end, identity):
+    """The end of an optimization, only with its evaluations if this is another compound or no minimum.
+
+    Equivalent atoms can change places in a simulation, and mirror images look like another isomer. If
+    other names for the atoms solve this, the result has these.
+    """
+    if "issue" in end and identity is not None:
+        x = identity.relabelled(end["x"])
+        if x is not None:
+            return dict(energy=end["energy"], x=x.tolist(), evaluations=end["evaluations"])
+    good = "x" in end and "issue" not in end
     return end if good else dict(evaluations=end["evaluations"])
 
 
-def _minimum_of_frame(x):
-    """The same after relaxing bonds and angles, which vibrate in a simulation."""
-    y = explore._worker["system"].tidy(x)
-    return _minimum(x if y is None else y)
-
-
-def minima(system, geometries, info, workers, timeout, frames=True):
+def minima(system, geometries, info, workers, timeout, frames=True, identity=None):
     """Energy (kcal/mol) and geometry x of the minimum that each geometry leads to.
 
     Also the number of evaluations. Without energy and x, the optimization failed.
     """
+    if frames and identity is not None:  # the restraints of tidy() refer to the input
+        geometries = [identity.oriented(x) for x in geometries]
     with ProcessPoolExecutor(
         workers, initializer=explore._start, initargs=(system, info, timeout)
     ) as pool:
-        work = _minimum_of_frame if frames else _minimum
-        return list(pool.map(work, geometries, chunksize=4))
+        work = _minimum_of_frame if frames else explore._minimum
+        return [_accepted(end, identity) for end in pool.map(work, geometries, chunksize=4)]
 
 
 class Conformers:
@@ -171,9 +180,10 @@ def quench(system, identity, x, conformers, method, *, temperature=298.15, block
     """Count the conformers that the frames x of a simulation lead to.
 
     x has the shape (groups, frames, copies, atoms, 3). method holds the arguments info, workers and
-    timeout of minima(), and most for the largest number of frames. conformers are minima of this method, dicts with id, energy (kcal/mol) and
-    x. Geometries with the same arrangement of the heavy atoms are one conformer here. The lowest
-    one of the search represents it or, if the search had none, the lowest minimum of a frame.
+    timeout of minima(), and most for the largest number of frames. conformers are minima of this
+    method, dicts with id, energy (kcal/mol) and x. Geometries with the same arrangement of the heavy
+    atoms are one conformer here. The lowest one of the search represents it or, if the search had
+    none, the lowest minimum of a frame.
     """
     search = Conformers(heavy_rule(identity, system.heavy))
     for c in conformers:
@@ -183,7 +193,7 @@ def quench(system, identity, x, conformers, method, *, temperature=298.15, block
     weight = copies * np.exp(-(energy - energy.min()) / (0.0019872 * temperature))
     weight /= weight.sum()
 
-    method = dict(method)
+    method = dict(method, identity=identity)
     most = method.pop("most", None)
     census, block = survey(system, search, x, method, blocks=blocks, most=most)
     # The number of the lowest one in the search, or a larger number for a new conformer

@@ -30,7 +30,7 @@ from PyConSolv.ensemble.optimizer import Internal
 from PyConSolv.ensemble.search import Numberings, Organic
 from PyConSolv.ensemble.surface import BOHR
 from PyConSolv.refinement import explicit, quench
-from PyConSolv.refinement.topology import atom_order, balanced, fitting, misfit, read
+from PyConSolv.refinement.topology import atom_order, balanced, fitting, misfit, read, strained
 
 TESTS = Path(__file__).parent
 FILES = TESTS / "Testfiles" / "complexes"
@@ -501,6 +501,38 @@ def test_alkylidene_keeps_its_orientation():
     assert np.allclose(explicit.dihedrals(x, [held[0]]), held[1])
 
 
+def test_bent_imido_ligand_has_no_fixed_orientation():
+    """It has no syn and anti form. Its bend turns through a straight geometry."""
+    first, _ = setup("HUJMUU")
+    ((metal, donors),) = first.metals.items()
+    nitrogen = next(d for d in donors if first.elements[d] == "N")
+    (carbon,) = (n for n in first._near(nitrogen) if n != metal)
+    assert not any({metal, nitrogen} == {*q[1:3]} for q in [*first.q, *first.torsions_held])  # straight
+
+    def bent(degrees, about):
+        x = first.reference
+        axis = np.cross(x[metal] - x[nitrogen], x[carbon] - x[nitrogen])
+        axis = Rotation.from_rotvec(np.radians(about) * (x[nitrogen] - x[metal]) / np.linalg.norm(x[nitrogen] - x[metal])).apply(axis)
+        turn, atoms, y = Rotation.from_rotvec(np.radians(degrees) * axis / np.linalg.norm(axis)), side(first.mol, metal, nitrogen), x.copy()
+        y[atoms] = turn.apply(x[atoms] - x[nitrogen]) + x[nitrogen]
+        return y
+
+    system = Complex(perceive(first.elements, bent(-10, 0)))
+    x = system.reference
+    assert 155 < np.degrees(AllChem.GetAngleRad(system.at(x).GetConformer(), metal, nitrogen, carbon)) < 162
+    assert len(system.torsions_held) == 1 and nitrogen not in system.torsions_held[0][1:3]  # the alkylidene
+    (torsion,) = (q for q in system.q if {metal, nitrogen} == {*q[1:3]})
+    y = turned(system, x, metal, nitrogen, 180)  # bent to the other side
+    assert not system.validated(y)
+    away = [np.degrees(explicit.dihedrals(z[None], [torsion]))[0, 0] for z in (x, y)]
+    assert abs((away[1] - away[0]) % 360 - 180) < 1
+    assert not ComplexIdentity(system).equivalent(x, y)
+    assert np.abs(system.fingerprint(x) - system.fingerprint(y)).max() > 1  # so the search does not mix them up
+    # Structures from distance geometry have it on all sides.
+    seen = [np.degrees(explicit.dihedrals(z[None], [torsion]))[0, 0] for z in map(system.embed, range(2, 60, 2)) if z is not None]
+    assert len(seen) > 10 and min(abs(np.exp(1j * np.radians(seen)).mean()), 1) < 0.8
+
+
 def test_alkoxides_turn_and_symmetric_groups_do_not_count():
     system, identity = setup("HUJMUU")
     ((metal, donors),) = system.metals.items()
@@ -842,6 +874,19 @@ def test_topology_with_another_order(tmp_path):
             assert abs(np.degrees(now - angle)) < 10
 
 
+def test_calixarene_and_its_topology():
+    """The largest example, with 252 atoms, and a topology that comes from the pipeline."""
+    mol, topology = load_complex(path("calixarene")), path("calixarene").with_suffix(".prmtop")
+    assert described(mol) == "Cu251 is bound to N105, N118, I252"
+    system = Complex(mol)
+    assert system.settling == 25 * 252
+    order = atom_order(system, topology)
+    assert sorted(order) == list(range(252)) and misfit(system, topology, order, system.reference) < 10
+    assert strained(system, topology, order, system.reference[None]) == []
+    (fit,) = fitting(system, ComplexIdentity(system), topology, [system.reference])
+    assert np.array_equal(fit, system.reference)
+
+
 def test_topology_of_another_complex(tmp_path):
     system, _ = setup("cisplatin")
     n, cl = ([i for i in system.metals[0] if system.elements[i] == e] for e in ("N", "Cl"))
@@ -853,6 +898,82 @@ def test_topology_of_another_complex(tmp_path):
         atom_order(system, REFERENCE / "LIG_solv.prmtop")
     with pytest.raises(ValueError, match="not a complete AMBER topology"):
         atom_order(system, REFERENCE / "input.xyz")
+
+
+@pytest.mark.parametrize("name", ["AQAHUY", "YESTOJ"])
+def test_topology_that_lacks_a_bond_to_the_metal(name, tmp_path):
+    """Nothing would hold this ligand in the simulation."""
+    system, _ = setup(name)
+    write_topology(system, tmp_path / "all.prmtop")
+    assert sorted(atom_order(system, tmp_path / "all.prmtop")) == list(range(len(system.reference)))
+    for metal, donors in system.metals.items():
+        for donor in donors:
+            write_topology(system, tmp_path / "less.prmtop", without=(metal, donor))
+            with pytest.raises(ValueError, match="are not those of the complex"):
+                atom_order(system, tmp_path / "less.prmtop")
+
+
+def wilkinson():
+    """RhCl(PPh3)3 with 663,552 equivalent numberings. The ligands overlap, which does not matter here."""
+    ligand = Chem.AddHs(Chem.MolFromSmiles("P(c1ccccc1)(c1ccccc1)c1ccccc1"))
+    AllChem.EmbedMolecule(ligand, randomSeed=1)
+    y = ligand.GetConformer().GetPositions()
+    y -= y[0]
+    lone = -sum(y[n.GetIdx()] / np.linalg.norm(y[n.GetIdx()]) for n in ligand.GetAtomWithIdx(0).GetNeighbors())
+    elements, x = ["Rh", "Cl"], [np.zeros((1, 3)), np.array([[2.4, 0, 0]])]
+    for place in np.array([[0, 1.0, 0], [-1.0, 0, 0], [0, -1.0, 0]]):
+        turn, _ = Rotation.align_vectors([-place], [lone / np.linalg.norm(lone)])
+        elements += [a.GetSymbol() for a in ligand.GetAtoms()]
+        x.append(turn.apply(y) + 2.3 * place)
+    own = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in ligand.GetBonds()]
+    first = [2 + k * ligand.GetNumAtoms() for k in range(3)]
+    bonds = [(0, 1), *((0, f) for f in first), *((f + i, f + j) for f in first for i, j in own)]
+    return Complex(perceive(elements, np.concatenate(x), 0, bonds))
+
+
+def test_topology_with_many_equivalent_numberings(tmp_path):
+    """All of them are too many to try, but only the places of the donors matter."""
+    system = wilkinson()
+    write_topology(system, tmp_path / "own.prmtop")
+    rng = np.random.default_rng(1)
+    for _ in range(4):
+        order = rng.permutation(len(system.reference))
+        other = Complex(Chem.RenumberAtoms(system.at(system.reference), order.tolist()))
+        found = atom_order(other, tmp_path / "own.prmtop")
+        # The rings of a phosphine can change places. Their angles at the phosphorus differ by up to 12 degrees.
+        assert misfit(other, tmp_path / "own.prmtop", found, other.reference) < 15
+        # The phosphine opposite of the chloride has its own place.
+        chloride, _, opposite, _ = system.metals[0]
+        assert order[found[[chloride, opposite]]].tolist() == [chloride, opposite]
+
+
+def test_starting_structures_keep_the_orientation_of_the_ligands(tmp_path):
+    """The mirror image of a conformer can fit the topology better, and yet be another isomer."""
+    system, _ = setup("HUJMUU")
+    ((quartet, angle, _),) = system.orientations()
+    ((metal, donors),) = system.metals.items()
+    first = turned(system, system.reference, *quartet[1:3], 45 - np.degrees(angle))
+    oxygens = [d for d in donors if system.elements[d] == "O"]
+
+    def bent(x, oxygen, degrees):
+        carbon = next(n for n in system._near(oxygen) if n != metal)
+        axis, y = np.cross(x[metal] - x[oxygen], x[carbon] - x[oxygen]), x.copy()
+        turn = Rotation.from_rotvec(np.radians(degrees) * axis / np.linalg.norm(axis))
+        behind = side(system.mol, metal, oxygen)
+        y[behind] = turn.apply(x[behind] - x[oxygen]) + x[oxygen]
+        return y
+
+    system = Complex(perceive(system.elements, bent(first, oxygens[0], -20)))
+    identity, x = ComplexIdentity(system), system.reference
+    write_topology(system, tmp_path / "bent.prmtop")
+    other = bent(first, oxygens[1], -20)
+    order = atom_order(system, tmp_path / "bent.prmtop")
+    mirrored = [other[o] * [1, 1, sign] for o, sign in identity.orders(donors) if sign < 0]
+    worst = misfit(system, tmp_path / "bent.prmtop", order, [other, *mirrored])
+    assert worst[1:].min() < worst[0] < 35
+    fits = fitting(system, identity, tmp_path / "bent.prmtop", [x, other])
+    assert not any(map(system.validated, fits))
+    assert np.array_equal(fits[1], other)
 
 
 def test_conformers_that_do_not_fit_the_topology():
@@ -932,11 +1053,12 @@ def test_equivalent_atoms_get_the_same_charge(tmp_path):
     assert len(read(tmp_path / "even.prmtop")[0]) == len(charges)
 
 
-def write_topology(system, path, charges=None):
+def write_topology(system, path, charges=None, without=()):
     """The parts of an AMBER topology that the program reads, for a complex in its input geometry."""
     x, atoms = system.reference, system.mol.GetAtoms()
     bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in system.mol.GetBonds()]
-    near = {a.GetIdx(): [n.GetIdx() for n in a.GetNeighbors()] for a in atoms}
+    bonds = [pair for pair in bonds if {*pair} != {*without}]
+    near = {i: [sum(pair) - i for pair in bonds if i in pair] for i in range(len(x))}
     angles = [(i, j, k) for j, ends in near.items() for i, k in combinations(ends, 2)]
     sections = dict(
         ATOMIC_NUMBER=[a.GetAtomicNum() for a in atoms],
@@ -955,8 +1077,8 @@ def write_topology(system, path, charges=None):
     path.write_text("".join(f"%FLAG {k}\n%FORMAT(any)\n{' '.join(map(str, v))}\n" for k, v in sections.items()))
 
 
-def test_random_starts_have_the_arrangement_of_the_topology(tmp_path):
-    """Around a metal with five donors, ligands can change places. The topology does not let them."""
+def five():
+    """Zn(NH3)3Cl2, where ligands can change places."""
     third = np.radians(120)
     places = [[0, 0, 1], [0, 0, -1], *([np.cos(k * third), np.sin(k * third), 0] for k in range(3))]
     elements, x = ["Zn"], [np.zeros(3)]
@@ -968,7 +1090,12 @@ def test_random_starts_have_the_arrangement_of_the_topology(tmp_path):
             side = np.cos(k * third) * across + np.sin(k * third) * np.cross(place, across)
             elements.append("H")
             x.append(x[-1 - k] + 0.34 * place + 0.96 * side)
-    system = Complex(perceive(elements, np.array(x)))
+    return Complex(perceive(elements, np.array(x)))
+
+
+def test_random_starts_have_the_arrangement_of_the_topology(tmp_path):
+    """Around a metal with five donors, ligands can change places. The topology does not let them."""
+    system = five()
     write_topology(system, tmp_path / "five.prmtop")
     (tmp_path / "run").mkdir()
     settings = dict(seed=1, groups=3, solvent="water", temperature=298.15, hottest=600.0)
@@ -979,6 +1106,61 @@ def test_random_starts_have_the_arrangement_of_the_topology(tmp_path):
     assert misfit(system, tmp_path / "five.prmtop", order, starts).max() < 35
     other = [y for y in map(system.embed, range(1, 40, 2)) if y is not None]
     assert misfit(system, tmp_path / "five.prmtop", order, other).max() > 50
+
+
+def test_conformers_that_do_not_fit_get_no_population(monkeypatch, tmp_path):
+    """They have the same torsions as others, and differ in the angles at the metal."""
+    system, topology = five(), tmp_path / "five.prmtop"
+    write_topology(system, topology)
+    order, x, identity = atom_order(system, topology), system.reference, ComplexIdentity(system)
+    trans = next(y for y in map(system.embed, range(1, 40, 2)) if fitting(system, identity, topology, [x, y])[1] is None)
+    frames = x + np.random.default_rng(2).normal(0, 0.03, (3, 50, 3, *x.shape))
+    mixing = dict(round_trips=5, closest_copies=9.0, nanoseconds=1.0, acceptance=[])
+    monkeypatch.setattr(explicit, "simulate", lambda *a, **k: None)
+    monkeypatch.setattr(explicit, "load", lambda folder: (frames, mixing))
+    (tmp_path / "explicit").mkdir()
+    (tmp_path / "explicit" / "job.json").write_text(json.dumps(dict(order=order.tolist())))
+    known = [dict(id="lowest", energy=0.0, x=trans), dict(id="own", energy=2.0, x=x)]
+    args = tmp_path, system, identity, known
+    text = explicit.weigh(*args, solvent="water", nanoseconds=1.0, optimizer=None, topology=topology)["text"]
+    result = json.loads((tmp_path / "explicit.json").read_text())
+    assert result["misfits"] == ["lowest"] and "does not fit 1 of 2 conformers" in text
+    assert [(s["conformers"], s["population"]) for s in result["states"]] == [(["own"], 1.0)]
+    assert result["states"][0]["implicit_weight"] == 1 and result["covered"] == 1
+    assert (tmp_path / "explicit.xyz").read_text().splitlines()[1] == "100.00% own"
+
+
+def test_frames_in_mirror_images_count(monkeypatch):
+    """They look like another isomer than the input. Other names for equivalent atoms solve it."""
+    first, _ = setup("HUJMUU")
+    ((quartet, angle, _),) = first.orientations()
+    x = first.tidy(turned(first, first.reference, *quartet[1:3], 40 - np.degrees(angle)))
+    system = Complex(perceive(first.elements, x))
+    identity, ((_, angle, _),) = ComplexIdentity(system), system.orientations()
+    order, sign = next((o, s) for o, s in identity.orders(identity._bound) if s < 0)
+    mirrored = x[order] * [1, 1, sign]
+    assert np.degrees(angle) > 31 and system.validated(mirrored) == "orientation"
+    assert np.allclose(identity.oriented(mirrored), x) and identity.oriented(x) is x
+    assert np.abs(np.degrees(system._dihedrals(system.tidy(mirrored), [quartet]) + angle)) > 5  # pulled away
+
+    def end(job):
+        """Stands in for an optimization, which can also end in the mirror image."""
+        y = np.asarray(job[0])
+        y = y[order] * [1, 1, sign] if turns else y
+        issue = explore._worker["system"].validated(y)
+        return dict(energy=1.0, x=y.tolist(), evaluations=1, **(dict(issue=issue) if issue else {}))
+
+    monkeypatch.setattr(explore, "_energy", lambda x: dict(energy=0.0, gradient=[], gain=0.0))
+    monkeypatch.setattr(explore, "_relax", end)
+    frames = np.broadcast_to(x, (2, 100, 3, *x.shape)).copy()
+    frames[:, ::2] = mirrored
+    method, known = dict(info=dict(method="gfn2"), workers=2, timeout=60), [dict(id="a", energy=1.0, x=x)]
+    for turns in (False, True):
+        result = quench.quench(system, identity, frames, known, method)
+        assert result["failed"] == 0 and result["covered"] == 1 and len(result["conformers"]) == 1
+        assert identity.equivalent(np.array(result["conformers"][0]["x"]), x)
+    monkeypatch.setattr(identity.__class__, "relabelled", lambda self, x: None)
+    assert quench._accepted(dict(energy=1.0, x=mirrored, issue="orientation", evaluations=3), identity) == dict(evaluations=3)
 
 
 def test_strained_bonds_to_the_metal_are_named(monkeypatch, tmp_path):
@@ -1106,6 +1288,19 @@ def test_alkylidene_swings_as_far_as_in_the_conformers(tmp_path, monkeypatch):
     assert centre == pytest.approx(angle) and room == 0
     changed = turned(system, system.reference, *quartet[1:3], 180)[None]
     assert explicit._turned_over(system, changed, [system.reference]) == 1
+
+
+def test_settings_that_cannot_work_are_refused_at_once(tmp_path):
+    topology = REFERENCE / "LIG_dry.prmtop"
+    run = partial(explicit.populations, tmp_path / "out", solvent="water")
+    with pytest.raises(ValueError, match="neutral"):
+        run(xyz=REFERENCE / "input.xyz", topology=topology, charge=2)
+    with pytest.raises(ValueError, match="needs an AMBER topology"):
+        run(xyz=REFERENCE / "input.xyz")
+    (tmp_path / "in.sdf").write_text(Chem.MolToMolBlock(Chem.MolFromSmiles("CO")) + "$$$$\n")
+    with pytest.raises(ValueError, match="only for metal complexes"):
+        run(tmp_path / "in.sdf", topology=topology)
+    assert not (tmp_path / "out").exists()
 
 
 def test_file_with_a_long_bond_to_the_metal(tmp_path):

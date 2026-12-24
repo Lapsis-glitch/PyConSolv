@@ -316,6 +316,18 @@ def _turning_donor(atom):
     return atom.GetSymbol() in ("O", "S", "Se") and atom.GetDegree() == 2 and len(metals) == 1
 
 
+def _swinging_donor(atom):
+    """Is this the N of an imido or nitrosyl ligand with a multiple bond to one metal?
+
+    It has no syn and anti form like an alkylidene. If it is bent, the bend can turn to any side,
+    which only needs a straight geometry on the way.
+    """
+    metals = [n for n in atom.GetNeighbors() if n.GetSymbol() not in RULES]
+    if atom.GetSymbol() != "N" or atom.GetDegree() != 2 or len(metals) != 1:
+        return False
+    return atom.GetOwningMol().GetBondBetweenAtoms(atom.GetIdx(), metals[0].GetIdx()).GetBondType() != SINGLE
+
+
 def described(mol):
     """What the program has read, for the user to check. Atom numbers count from one."""
     text = []
@@ -608,7 +620,9 @@ class Complex(Organic):
                 self.lengths[metal, d] = float(np.linalg.norm(x[metal] - x[d]))
                 others = [n for n in self._near(d) if n != metal]
                 self.angles_held += [(metal, d, k, _angle(x, metal, d, k)) for k in others]
-                if d in multiple and others and mol.GetAtomWithIdx(d).GetHybridization() != LINEAR:
+                atom = mol.GetAtomWithIdx(d)
+                turning = atom.GetHybridization() == LINEAR or _swinging_donor(atom)
+                if d in multiple and others and not turning:
                     # Syn and anti refer to another ligand with a multiple bond, if there is one.
                     square = [m for m in multiple if m != d and 60 < _angle(x, m, metal, d) < 130]
                     first = square[0] if square else self._beside(metal, d)
@@ -755,6 +769,7 @@ class Complex(Organic):
             ends = bond.GetBeginAtom(), bond.GetEndAtom()
             linear = LINEAR in (a.GetHybridization() for a in ends)
             turns = bond.GetBondType() == SINGLE or any(map(_turning_donor, ends))
+            turns |= bool({i, j} & set(self.metals)) and any(map(_swinging_donor, ends))
             if not turns or bond.IsInRing() or linear or {i, j} in fixed:
                 continue
             first, last = self._beside(i, j), self._beside(j, i)
@@ -1072,6 +1087,7 @@ class ComplexIdentity(Identity):
         self.system = system
         super().__init__(system.mol, rmsd, merge_mirrors, max_maps)
         self.shift = SHIFT
+        self._images = None  # see oriented()
 
     @staticmethod
     def _validate(mol):
@@ -1230,3 +1246,13 @@ class ComplexIdentity(Identity):
             if not self.system.validated(y):
                 return y
         return None
+
+    def oriented(self, x):
+        def off(y):
+            return np.abs(self.system._turned(self.system._dihedrals(y, self.system.torsions_held))).max()
+
+        if not self.system.torsions_held or off(x) <= np.radians(TWIST / 2):  # as in Complex.field
+            return x
+        if self._images is None:
+            self._images = self.orders(self._bound)
+        return min((np.asarray(x)[order] * [1.0, 1.0, sign] for order, sign in self._images), key=off)

@@ -72,8 +72,11 @@ def check_region_frcmod(directory):
 
 
 def missing_constants(directory):
-    """Metal terms to which MCPB.py gave no force constant, so that nothing holds them."""
-    return ['-'.join(types) for types, values in _site_terms(directory) if float(values.split()[0]) <= 0]
+    """Metal terms to which MCPB.py gave no force constant, so that nothing holds them.
+
+    It writes zero for a negative constant and nan for an angle that is exactly straight.
+    """
+    return ['-'.join(types) for types, values in _site_terms(directory) if not float(values.split()[0]) > 0]
 
 
 def _elements(directory, size):

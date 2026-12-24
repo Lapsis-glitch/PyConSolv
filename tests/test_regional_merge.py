@@ -162,9 +162,10 @@ class TestRegionalAmber(unittest.TestCase):
         (site / 'LIG_mcpbpy.frcmod').write_text(
             'MASS\nM1 63.55 Cu ion\n\nBOND\nM1-Y1   28.7    2.0732    Created by Seminario method\n'
             'ca-Y2  488.0    1.3390\n\nANGL\nY2-M1-Y1   6.80    81.44\nY3-M1-Y1   0.00    139.26\n'
-            'Y3-M1-Y2   0.00    139.24\nY1-M1-Y1   0.00    0.00\nca-Y1-ca    0.0      117.22\n\n'
-            'DIHE\nM1-Y1-ca-c3    3       0.00       0.00   3.0\n')
-        self.assertEqual(missing_constants(site), ['Y3-M1-Y1', 'Y3-M1-Y2'])
+            'Y3-M1-Y2   0.00    139.24\nY1-M1-Y1   0.00    0.00\nM1-Y3-ca    nan    180.00\n'
+            'ca-Y1-ca    0.0      117.22\n\nDIHE\nM1-Y1-ca-c3    3       0.00       0.00   3.0\n')
+        # MCPB.py writes nan for an angle that is exactly straight.
+        self.assertEqual(missing_constants(site), ['Y3-M1-Y1', 'Y3-M1-Y2', 'M1-Y3-ca'])
         with self.assertRaisesRegex(ValueError, 'Y3-M1-Y1: 0.00 .*negative constant'):
             check_region_frcmod(site)
 

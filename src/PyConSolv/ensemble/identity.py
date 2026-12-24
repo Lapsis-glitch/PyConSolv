@@ -286,6 +286,13 @@ class Identity:
         """
         return None
 
+    def oriented(self, x):
+        """x in the equivalent numbering, or as the mirror image, that resembles the input most.
+
+        In complexes, this concerns ligands that a double bond to the metal keeps in one orientation.
+        """
+        return x
+
     def _matches(self, x, ys):
         u, _, vt = np.linalg.svd(np.einsum("ni,mnj->mij", x, ys))
         u[:, :, 2] *= np.where(np.linalg.det(u @ vt) < 0, -1.0, 1.0)[

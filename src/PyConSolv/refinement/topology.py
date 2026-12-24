@@ -90,6 +90,26 @@ def _pruned(numbers, near, metals):
     return sorted(left), label, branches
 
 
+def _tell_sides_apart(atoms, near, label):
+    """Mark the atoms on one side of every ring that looks the same after half a turn, such as phenyl.
+
+    Three triphenylphosphines can be numbered in 663,552 equivalent ways, but only in 1,296 if no ring
+    has its two sides exchanged. Both numberings of such a ring fit a topology equally well.
+    """
+    rest, marks = {i: near[i] & {*atoms} for i in atoms}, {}
+    for start in (i for i in atoms if len(rest[i]) > 2):
+        for first in rest[start]:
+            path = [start, first]
+            while len(rest[path[-1]]) == 2:
+                path += rest[path[-1]] - {path[-2]}
+            ring = path[1:-1]
+            # Back at its start, the path has gone around a ring that no other bond leaves.
+            if path[-1] == start and [label[i] for i in ring] == [label[i] for i in ring[::-1]]:
+                marks.setdefault(frozenset(ring), ring[: len(ring) // 2])
+    for i in (i for half in marks.values() for i in half):
+        label[i] += "'"
+
+
 def _graph(atoms, near, label, kinds):
     mol, place = Chem.RWMol(), {a: k for k, a in enumerate(atoms)}
     for a in atoms:
@@ -144,10 +164,15 @@ def atom_order(system, path):
     (near, atoms, label, branches), (own_near, own_atoms, own_label, own_branches) = sides
     kinds, matches = {}, ()
     if sorted(label.values()) == sorted(own_label.values()):
+        _tell_sides_apart(atoms, near, label)
+        _tell_sides_apart(own_atoms, own_near, own_label)
         query, graph = _graph(atoms, near, label, kinds), _graph(own_atoms, own_near, own_label, kinds)
-        matches = graph.GetSubstructMatches(query, uniquify=False, maxMatches=MOST)
+        if query.GetNumBonds() == graph.GetNumBonds():  # or else one could be a part of the other
+            matches = graph.GetSubstructMatches(query, uniquify=False, maxMatches=MOST)
     if not matches:
         raise ValueError(f"The bonds in {path} are not those of the complex. Compare those to the metal")
+    if len(matches) == MOST:
+        raise ValueError(f"The atoms of {path} can be assigned to those of the complex in too many ways")
 
     maps = np.zeros((len(matches), len(numbers)), dtype=int)  # without the branches
     maps[:, atoms] = np.array(own_atoms)[np.array(matches)]
@@ -218,6 +243,18 @@ def strained(system, path, order, x):
     return rows
 
 
+def renumberings(system, identity, atoms, geometries):
+    """Equivalent numberings of these atoms, and a sign for each that is negative for reflections.
+
+    Those that would turn all geometries into another isomer are left out.
+    """
+    return [
+        (order, sign)
+        for order, sign in identity.orders(atoms)
+        if any(not system.validated(np.asarray(x)[order] * [1.0, 1.0, sign]) for x in geometries)
+    ]
+
+
 def fitting(system, identity, path, geometries):
     """These geometries with their atoms numbered as the topology needs them, or None.
 
@@ -227,6 +264,7 @@ def fitting(system, identity, path, geometries):
     returned as it is.
     """
     fits, order = [], None
+    allowed = renumberings(system, identity, identity._bound, geometries)
     for x in map(np.asarray, geometries):
         if order is None:
             try:
@@ -237,7 +275,7 @@ def fitting(system, identity, path, geometries):
                 pass
             fits.append(None if order is None else x)
             continue
-        alike = [x[o] * [1.0, 1.0, sign] for o, sign in identity.orders(identity._bound)]
+        alike = [x[o] * [1.0, 1.0, sign] for o, sign in allowed]
         worst = misfit(system, path, order, alike)
         best = int(worst.argmin())
         fits.append(alike[best] if worst[best] <= WRONG else None)
