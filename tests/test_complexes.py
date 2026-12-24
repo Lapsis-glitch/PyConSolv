@@ -14,7 +14,7 @@ from rdkit import Chem
 from rdkit.Chem import AllChem
 from scipy.spatial.transform import Rotation
 
-from PyConSolv.ensemble import Options, backends, explore
+from PyConSolv.ensemble import Options, backends, explore, workflow
 from PyConSolv.ensemble.__main__ import main
 from PyConSolv.ensemble.complexes import (
     Complex,
@@ -872,6 +872,59 @@ def test_an_unfavourable_input_is_reported(surface, tmp_path, capsys):
     assert above >= 20
     text = f"The input relaxes to a structure {above:.1f} kcal/mol above the lowest conformer. Either"
     assert text in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "energy, merged, conformer, above, expected",
+    [
+        (-9, False, "orca-000002", 0, "The input (orca-000002) is lower than all structures from the search"),
+        (5, False, "orca-000002", 5, "The input (orca-000002) is 5.0 kcal/mol above the lowest conformer"),
+        (5, True, "orca-000001", 1, "as another structure. It (orca-000001) is 1.0 kcal/mol above the lowest"),
+    ],
+)
+def test_the_input_is_a_candidate_for_dft(
+    surface, tmp_path, capsys, energy, merged, conformer, above, expected
+):
+    """Otherwise nobody would notice that DFT prefers it to all conformers of the search."""
+    describe = lambda m, o, e: dict(method=m, solvent=o.solvent, executable="")
+    surface.setattr(backends, "describe", describe)
+    same, given, second = ComplexIdentity.equivalent, read_xyz(path("HEKHUA"))[1], []
+
+    def optimize(folder, info, elements, x, timeout):
+        number = int(folder.parent.name[-1])
+        if number == 1:
+            second.append(x)
+        if not np.allclose(x, given, atol=1e-6):
+            return dict(x=np.asarray(x).tolist(), energy=number, lowest_cm=9)
+        return dict(x=np.asarray(second[0] if merged else x).tolist(), energy=energy, lowest_cm=9)
+
+    surface.setattr(backends, "optimize", optimize)
+    surface.setattr(ComplexIdentity, "equivalent", lambda self, x, y: same(self, x, y) and np.allclose(x, y, atol=0.01))
+    command = ["--xyz", str(path("HEKHUA")), "--refine", "gfn2", "--explore", "300", "--dft", "3"]
+    assert main([*command, "--workers", "1", "--output", str(tmp_path / "run")]) == 0
+    text, summary = capsys.readouterr().out, json.loads((tmp_path / "run" / "summary.json").read_text())
+    stage = summary["stages"][1]
+    parents = [json.loads((tmp_path / "run/records" / f"orca-{k:06}.json").read_text())["parent"] for k in range(3)]
+    assert stage["attempts"] == 3 and parents[2] == "input" != parents[0]
+    assert stage["input_conformer"] == conformer and stage["input_relative_kcal_mol"] == above
+    assert expected in text
+
+
+def test_when_the_input_needs_no_place_of_its_own(tmp_path):
+    system = Complex(load_complex(path("HEKHUA")))
+    x, identity = system.reference, ComplexIdentity(system)
+    rows = [dict(id=f"search-{k}", x=(x + k).tolist()) for k in range(3)]
+    (tmp_path / "records").mkdir()
+
+    def names(limit, **record):
+        (tmp_path / "records" / "explore-input.json").write_text(json.dumps(record))
+        return [r["id"] for r in workflow._with_input(tmp_path, system, identity, rows[:limit], limit)]
+
+    assert names(2, x=x.tolist()) == ["search-0", "search-1"]  # already there
+    assert names(1, evaluations=1) == ["search-0"]
+    # The method of the search has no minimum or no energy for the input
+    assert names(3, x=x.tolist(), issue="collapse") == names(3, evaluations=1) == ["search-0", "search-1", "input"]
+    assert names(4, evaluations=1) == ["search-0", "search-1", "search-2", "input"]
 
 
 def test_charge_and_options():

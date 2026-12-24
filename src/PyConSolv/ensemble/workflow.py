@@ -403,6 +403,19 @@ def _explore(root, system, identity, info, options):
     return groups, stage
 
 
+def _with_input(root, system, identity, selected, limit):
+    """Candidates for DFT, the last of which is the input of a complex if it is not among them.
+
+    The input often comes from DFT or a crystal. The method of the search can rank a complex so wrongly
+    that this structure is not even in the energy window.
+    """
+    row = json.loads((root / "records" / "explore-input.json").read_text())
+    minimum = None if "issue" in row else row.get("x")
+    if limit < 2 or minimum and any(identity.equivalent(minimum, r["x"]) for r in selected):
+        return selected
+    return [*selected[: limit - 1], dict(id="input", x=system.input_xyz.tolist())]
+
+
 def _all(pool, function, items):
     """Results in order. An error or interrupt stops the running optimizers at once."""
     futures = [pool.submit(function, item) for item in items]
@@ -578,6 +591,8 @@ def run(output: str | Path, options: Options) -> dict:
             # A search on the same surface leaves no reason to keep slots for diversity.
             diversity = 0 if options.explore and method != "orca" else options.diversity
             selected = [] if adaptive else promote(groups, limit, diversity, system)
+            if options.xyz and method == "orca":
+                selected = _with_input(root, system, identity, selected, limit)
             tasks = [(r, False) for r in selected]
             if reserve:
                 # A pre-relaxation candidate can survive even if MMFF failed.
@@ -632,7 +647,13 @@ def run(output: str | Path, options: Options) -> dict:
                 else:
                     results = _all(pool, work, enumerate(tasks))
             groups = grouped(results, identity)
-            summary["stages"].append(_export(root, system, identity, method, groups, results))
+            stage = _export(root, system, identity, method, groups, results)
+            own = {r["id"] for r in results if r.get("parent") == "input"}
+            for g in groups:
+                if own & set(g["members"]):
+                    stage["input_conformer"], stage["input_only"] = g["id"], own == set(g["members"])
+                    stage["input_relative_kcal_mol"] = round(g["energy"] - groups[0]["energy"], 2)
+            summary["stages"].append(stage)
             _atomic(root / "summary.json", summary)
             if not groups:
                 raise RuntimeError(f"No valid {method} conformer. See summary.json")

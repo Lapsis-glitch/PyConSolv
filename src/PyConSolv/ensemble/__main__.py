@@ -206,11 +206,20 @@ def main(argv=None):
         print(text)
         if stage.get("input_problem"):
             print(f"Warning: the input itself has no minimum with this method ({stage['input_problem']})")
-        above = stage.get("input_relative_kcal_mol", 0)
-        if above > 3:
+        above, name = stage.get("input_relative_kcal_mol", 0), stage.get("input_conformer")
+        if name and stage["input_only"] and name == stage["representatives"][0]:
+            print(
+                f"The input ({name}) is lower than all structures from the search with this method. The search "
+                "therefore ranks this complex wrongly and can have missed better conformers, too"
+            )
+        elif name:
+            same = "The input" if stage["input_only"] else "The input becomes the same conformer as another structure. It"
+            print(f"{same} ({name}) is {above:.1f} kcal/mol above the lowest conformer")
+        elif above > 3:
+            check = "" if any(s["method"] == "orca" for s in summary["stages"]) else ". Compare both with DFT"
             print(
                 f"The input relaxes to a structure {above:.1f} kcal/mol above the lowest conformer. Either it is "
-                "not the best conformer, or this method ranks the conformers wrongly. Compare both with DFT"
+                f"not the best conformer, or this method ranks the conformers wrongly{check}"
             )
         if stage.get("changed"):
             print(_other_compounds(stage))
