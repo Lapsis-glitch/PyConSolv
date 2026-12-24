@@ -10,6 +10,32 @@ from scipy.sparse.csgraph import connected_components
 from ..utils.charge import ChargeChanger
 
 
+DONORS = 'N', 'O', 'S', 'F', 'Cl', 'Br', 'I'  # MCPB.py binds these to every metal closer than
+REACH = 2.8  # angstrom, the cut_off in its input
+MOST_BONDS = 8  # of one atom in LEaP. It drops all further ones and still reports success
+
+
+def neighbours(elements, x):
+    """The atoms bound to each atom, without metals."""
+    from ..ensemble.complexes import RULES, connect
+
+    elements, near = [e.capitalize() for e in elements], [set() for _ in elements]
+    for i, j in connect(elements, np.asarray(x, dtype=float)):
+        if elements[i] in RULES and elements[j] in RULES:
+            near[i].add(j)
+            near[j].add(i)
+    return near
+
+
+def between_donors(atom, elements, near, bound, distance):
+    """Is this only the atom between two donors of a metal, such as the carbon of a chelating carboxylate?
+
+    near has the neighbours of each atom, bound the atoms bound to the metal, distance those to the metal.
+    """
+    donors = [i for i in near[atom] if i in bound and elements[i] in ('N', 'O', 'S')]
+    return sum(distance[i] < distance[atom] for i in donors) > 1
+
+
 def missing_bonds(elements, x, bonds):
     """What looks like a bond to a metal, but is not among these bonds: {(metal, atom): (length, usual)}.
 
@@ -19,14 +45,43 @@ def missing_bonds(elements, x, bonds):
     from ..ensemble.complexes import BOUND, RULES, TABLE, connect
 
     elements, x = [e.capitalize() for e in elements], np.asarray(x, dtype=float)
-    bonds, found = {frozenset(pair) for pair in bonds}, {}
-    for pair in connect(elements, x):
+    bonds, seen, near, found = {frozenset(pair) for pair in bonds}, connect(elements, x), neighbours(elements, x), {}
+    for pair in seen:
         m, i = sorted(pair, key=lambda k: elements[k] in RULES)
-        if elements[m] not in RULES and elements[i] in RULES and frozenset(pair) not in bonds:
-            length = float(np.linalg.norm(x[m] - x[i]))
+        if elements[m] in RULES or elements[i] not in RULES or frozenset(pair) in bonds:
+            continue
+        bound = {k for other in (*bonds, *seen) if m in other for k in other}
+        distance = np.linalg.norm(x - x[m], axis=1)
+        if not between_donors(i, elements, near, bound, distance):
             covalent = TABLE.GetRcovalent(elements[m]) + TABLE.GetRcovalent(elements[i])
-            found[m, i] = length, length < covalent + BOUND[0]
+            found[m, i] = float(distance[i]), distance[i] < covalent + BOUND[0]
     return found
+
+
+def surplus(lengths, near):
+    """Atoms to leave without their bond to a metal, so that LEaP has room for the other bonds.
+
+    lengths has the length of each bond to this metal, near the neighbours of each atom in its ligand.
+    Only an atom whose neighbours stay bound can go, for example in a ring, so that every ligand keeps
+    its place. Returns None if there are still too many bonds.
+    """
+    kept, out = set(lengths), []
+
+    def together(atom):
+        group = new = {atom}
+        while new:
+            new = set().union(*(near[i] for i in new)) & kept - group
+            group = group | new
+        return len(group)
+
+    for held in (2, 1):  # neighbours that stay bound
+        while len(kept) > MOST_BONDS:
+            free = [atom for atom in kept if all(len(near[i] & kept - {atom}) >= held for i in (atom, *out))]
+            if not free:
+                break
+            out.append(max(free, key=lambda i: (together(i), lengths[i])))
+            kept.remove(out[-1])
+    return out if len(kept) <= MOST_BONDS else None
 
 
 class XYZ:
@@ -179,21 +234,36 @@ class XYZ:
                 element = self.atoms[partner]
                 radius = (self.metalRadius[element.upper()] if self.isMetal(element)
                           else self.db[element])
-                if self.Dmat[i, j] <= self.metalRadius[self.atoms[metal].upper()] + radius:
+                limit = self.metalRadius[self.atoms[metal].upper()] + radius
+                if self.atoms[metal].upper() == 'CD' and element.capitalize() in DONORS:
+                    limit = max(limit, REACH)  # many of its weaker bonds are longer than its radius allows
+                if self.Dmat[i, j] <= limit:
                     self.metalBonds.append(f'{metal} @{element}{partner} {partner}')
+        elements, near = [atom.capitalize() for atom in self.atoms], [{*np.flatnonzero(row)} for row in self.Adjmat]
+        ends = [(int(first), int(last)) for first, _, last in map(str.split, self.metalBonds)]
+        self.metalBonds = [bond for bond, (metal, i) in zip(self.metalBonds, ends) if not between_donors(
+            i, elements, near, {k for pair in ends if metal in pair for k in pair}, self.Dmat[metal])]
 
         # The table of radii is too short for some bonds, for example W-P and Re-C. MCPB.py stops if a
         # ligand has no bond at all, so such a ligand gets those that the conformer search would see.
+        # isMetal is also true for Br, Si, As and Se, whose bonds within a ligand do not bind it.
+        from ..ensemble.complexes import RULES
         _, ligand = connected_components(self.Adjmat)
+        real = [self.isMetal(atom) and atom.capitalize() not in RULES for atom in self.atoms]
         ends = [(int(first), int(last)) for first, _, last in map(str.split, self.metalBonds)]
-        bound = {ligand[i] for pair in ends for i in pair}
-        metals = {ligand[i] for i, atom in enumerate(self.atoms) if self.isMetal(atom)}
+        settled = {ligand[i] for pair in ends if real[pair[0]] or real[pair[1]] for i in pair}
+        settled |= {ligand[i] for i in np.flatnonzero(real)}
         self.addedBonds = {}
-        if metals and not bound | metals >= {*ligand}:
-            self.addedBonds = {pair: length for pair, (length, usual)
-                               in missing_bonds(self.atoms, self.coords, ends).items()
-                               if usual and ligand[pair[1]] not in bound}
-        self.metalBonds += [f'{metal} @{self.atoms[i]}{i} {i}' for metal, i in self.addedBonds]
+        if any(real) and not settled >= {*ligand}:
+            self.addMissingBonds(lambda i: ligand[i] not in settled)
+
+    def addMissingBonds(self, chosen=lambda atom: True):
+        """Bind the chosen atoms that the conformer search would bind, but the table of radii does not."""
+        ends = [(int(first), int(last)) for first, _, last in map(str.split, self.metalBonds)]
+        for (metal, i), (length, usual) in missing_bonds(self.atoms, self.coords, ends).items():
+            if usual and chosen(i):
+                self.addedBonds[metal, i] = length
+                self.metalBonds.append(f'{metal} @{self.atoms[i]}{i} {i}')
 
     def generateLinkList(self):
         """

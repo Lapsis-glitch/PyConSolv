@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from .parmed import Parmed
-from ..misc.inputparser import missing_bonds
+from ..misc.inputparser import DONORS, MOST_BONDS, REACH, missing_bonds, neighbours, surplus
 from ..misc.tleapAdderInterface import TleapAdder
 from ..utils.colorgen import Color
 
@@ -17,8 +17,8 @@ def warn_unknown(frcmod):
     lines = [line for line in frcmod.read_text().splitlines() if 'ATTN' in line] if frcmod.is_file() else []
     if lines:
         terms = ', '.join(re.match(r'\s*\S+(\s*-\s*\S+)*', line)[0].strip() for line in lines)
-        print(Color.RED + f'parmchk2 has no parameters for {terms} and wrote zeros to {frcmod.name}, so nothing holds '
-              'these terms. Add values to this file, or check the terms in every simulation.' + Color.END)
+        print(Color.RED + f'parmchk2 has no parameters for {terms} and wrote zeros to {frcmod.resolve()}, so nothing '
+              'holds these terms. Add values to this file, or check the terms in every simulation.' + Color.END)
 
 
 def _linked(directory):
@@ -27,23 +27,106 @@ def _linked(directory):
     return {tuple(sorted(int(field.split('-')[0]) for field in row[1:3])) for row in rows if row[:1] == ['LINK']}
 
 
+def _solute(directory):
+    """Name, residue number, element and coordinates of each atom, in the order of MCPB.py and LEaP."""
+    rows = [line for line in (Path(directory) / 'Full_PDB.pdb').read_text().splitlines()
+            if line.startswith('HETATM')]
+    x = np.array([[float(row[k:k + 8]) for k in (30, 38, 46)] for row in rows])
+    return [row[12:16].strip() for row in rows], [int(row[22:26]) for row in rows], [
+        row[76:78].strip().capitalize() for row in rows], x
+
+
+def _named(names, x, pairs):
+    return ', '.join(f'{names[i]}-{names[j]} ({np.linalg.norm(x[i] - x[j]):.2f} A)' for i, j in pairs)
+
+
 def warn_unbound(directory):
     """Name the atoms next to a metal to which MCPB.py has made no bond.
 
     It only adds bonds to N, O, S and halogens to those that PyConSolv recognizes.
     """
     directory = Path(directory)
-    rows = [line.split() for line in (directory / 'input.xyz').read_text().splitlines()[2:] if line.strip()]
-    rows = [rows[int(i)] for i in (directory / 'Connections_old').read_text().split()]
-    elements, names = [row[0] for row in rows], [f'{row[0]}{i}' for i, row in enumerate(rows)]
+    names, _, elements, x = _solute(directory)
     bonds = [(a - 1, b - 1) for a, b in _linked(directory)]
-    found = missing_bonds(elements, [row[1:4] for row in rows], bonds)
-    if found:
-        contacts = ', '.join(f'{names[m]}-{names[i]} ({length:.2f} A)' for (m, i), (length, _) in found.items())
+    found, near = [*missing_bonds(elements, x, bonds)], neighbours(elements, x)
+    for metal in {m for m, _ in found}:
+        bound = {i for pair in [*bonds, *found] if metal in pair for i in pair} - {metal}
+        out = surplus({i: np.linalg.norm(x[metal] - x[i]) for i in bound}, near)
+        # LEaP has no room for the bonds in out, and make_room would remove them again.
+        found = [(m, i) for m, i in found if m != metal or out is not None and i not in out]
+    if not found:
+        return
+    job = directory.resolve().parent
+    if job.name == 'regional' or (job / 'regions').is_dir():
+        advice = 'PyConSolv cannot add bonds in a job with --independent.'
+    else:
         lines = '\n'.join(f'{m} @{names[i]} {i}' for m, i in found)
-        print(Color.RED + f'MCPB.py has made no bond for {contacts}, so nothing will hold these atoms in a '
-              f'simulation. If they are bound, append the following lines to {directory.name}/metalConnections, '
-              f'write multiwfn into pyconsolv.restart and repeat the command:\n{lines}' + Color.END)
+        both = job.name == 'substructure' or (job / 'substructure').is_dir()
+        advice = (f'If they are bound, append the lines below to {job / directory.name}/metalConnections, write '
+                  f'multiwfn into {job}/pyconsolv.restart and repeat the command.'
+                  + ' With --fragment, do this for the capped model and for the full structure.' * both + f'\n{lines}')
+    print(Color.RED + f'MCPB.py has made no bond for {_named(names, x, found)}, so nothing will hold these atoms in '
+          f'a simulation. {advice}' + Color.END)
+
+
+def _crowded(name, number):
+    return (f'{name} has {number} bonds, but LEaP makes at most {MOST_BONDS} per atom and would drop the others '
+            'without an error. PyConSolv cannot build an AMBER topology for it.')
+
+
+def warn_early(xyz, name):
+    """Name what would stop an AMBER job only after the QM calculations. name is that of the XYZ file."""
+    if 'B' in xyz.atoms:
+        print(Color.RED + 'GAFF has no parameters for boron. Antechamber will stop at this ligand after the QM '
+              'calculations.' + Color.END)
+    near = neighbours(xyz.atoms, xyz.coords)
+    bonds = [(int(first), int(last)) for first, _, last in map(str.split, xyz.metalBonds)]
+    for metal in {m for m, _ in bonds}:
+        donors = [i for i, atom in enumerate(xyz.atoms) if atom in DONORS and xyz.Dmat[metal, i] <= REACH]
+        bound = {i for pair in bonds if metal in pair for i in pair} | {*donors}
+        lengths = {i: xyz.Dmat[metal, i] for i in bound - {metal} if xyz.atoms[i] != 'H' or not near[i]}
+        if surplus(lengths, near) is None:
+            print(Color.RED + _crowded(f'{xyz.atoms[metal]}{metal + 1} of {name}', len(lengths)) + Color.END)
+
+
+def make_room(directory):
+    """Leave out bonds in the input of LEaP where it has no room for all of them.
+
+    It would drop the last ones, for example those to a whole ligand, and still report success. Returns
+    False if not every ligand can keep its place.
+    """
+    leap = Path(directory) / 'LIG_tleap.in'
+    names, residues, elements, x = _solute(directory)
+    place = {f'mol.{residue}.{name}': i for i, (residue, name) in enumerate(zip(residues, names))}
+    lines, near = leap.read_text().splitlines(keepends=True), neighbours(elements, x)
+    bonds = {n: tuple(place[atom] for atom in line.split()[1:3])
+             for n, line in enumerate(lines) if line.split()[:1] == ['bond']}
+    length = {n: np.linalg.norm(x[i] - x[j]) for n, (i, j) in bonds.items()}
+
+    single, held = [], {i for i, element in enumerate(elements) if element == 'H' and near[i]}
+    for n in sorted(bonds, key=length.get):
+        hydrogen = {i for i in bonds[n] if elements[i] == 'H'}
+        if hydrogen & held:
+            single.append(n)
+        held |= hydrogen
+    ring = []
+    for metal in sorted({i for pair in bonds.values() for i in pair}):
+        mine = {sum(pair) - metal: n for n, pair in bonds.items() if metal in pair and n not in single}
+        out = surplus({i: length[n] for i, n in mine.items()}, near)
+        if out is None:
+            print(Color.RED + _crowded(names[metal], len(mine)) + Color.END)
+            return False
+        ring += [mine[i] for i in out]
+    if single:
+        print(Color.YELLOW + 'LEaP makes only one bond per hydrogen atom, so the topology has none for '
+              + _named(names, x, [bonds[n] for n in single]) + '.' + Color.END)
+    if ring:
+        print(Color.YELLOW + f'LEaP makes at most {MOST_BONDS} bonds per atom, so the topology has none for '
+              + _named(names, x, [bonds[n] for n in ring]) + '. The neighbours of these atoms are bound and hold them.'
+              + Color.END)
+    if single or ring:
+        leap.write_text(''.join(line for n, line in enumerate(lines) if n not in {*single, *ring}))
+    return True
 
 
 class amberInterface:
@@ -264,7 +347,12 @@ ion_mol2files {ion_mol2files}
 
         tleapCommand = 'tleap -f LIG_tleap.in > tleap.log'
         calc = subprocess.run([tleapCommand], shell=True)
-        if calc.returncode == 0:
+        full = re.findall(r'maximum coordination exceeded on \.R<(\S+) \d+>\.A<(\S+)', Path('tleap.log').read_text())
+        if full:
+            print(Color.RED + 'LEaP has left out bonds, because these atoms had no room for them: '
+                  + ', '.join(f'{atom} of {residue}' for residue, atom in dict.fromkeys(full)) + Color.END)
+            self.status = 0
+        elif calc.returncode == 0:
             parmed = Parmed(self.path)
             parmed.checkTop('LIG_solv')
             parmed.checkTop('LIG_dry')

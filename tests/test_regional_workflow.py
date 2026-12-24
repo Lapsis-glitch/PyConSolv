@@ -15,6 +15,7 @@ import numpy as np
 from PyConSolv.ConfGen import PyConSolv
 from PyConSolv.interfaces.charmm import CharmmInterface
 from PyConSolv.interfaces.fftk import metalTypes
+from PyConSolv.misc.inputparser import XYZ
 from PyConSolv.misc.regional_workflow import _check_relaxation
 from PyConSolv.misc.regions import RegionPlanner
 from PyConSolv.pyconsolv import main
@@ -159,11 +160,13 @@ class TestIndependent(unittest.TestCase):
               patch.object(CharmmInterface, 'checkDependencies', return_value=True),
               patch.object(CharmmInterface, 'assembleSolute', side_effect=_ligand),
               patch.object(CharmmInterface, 'applyRESPCharges') as apply,
+              patch.object(XYZ, 'addMissingBonds', autospec=True) as add,
               patch.object(CharmmInterface, 'mergeParameters'),
               patch.object(CharmmInterface, 'buildPSF'),
               patch.object(CharmmInterface, 'solvate', return_value=('psf', 'pdb'))):
             main(args)
             self.assertTrue((self.root / 'charmm_setup/fftk_metal.prm').is_file())
+            add.assert_called_once()  # by the assembly, not by the structures of the workers
             full = self.root / 'orca_calculations'
             self.assertFalse((full / 'opt/orca_opt.gbw').exists())
             self.assertFalse((full / 'freq/orca_freq.hess').exists())
@@ -282,6 +285,14 @@ else:
             self.fail_with(self.run_args + ['--engine', 'openmm'], 'site-001: Invalid fragment parameters for M1-Y1')
         self.assertTrue((self.regions / 'site-002/regional/order.json').is_file())
         self.assertFalse(list(self.root.glob('orca_calculations/*/*.gbw')))
+
+    def test_limits_of_amber_are_named_before_the_jobs(self):
+        self.amber_tools()
+        with (patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH']),
+              patch.object(PyConSolv, 'warnEarly') as warn,
+              patch('PyConSolv.misc.regional_workflow.run_jobs', side_effect=RuntimeError('jobs started'))):
+            self.fail_with(self.run_args, 'jobs started')
+        warn.assert_called_once_with(self.source)
 
     def test_amber_workers_to_final_mol2(self):
         self.amber_tools()

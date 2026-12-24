@@ -23,7 +23,7 @@ from .utils.charge import ChargeChanger
 from .misc.solvenGen import solventParametrizer
 from .misc.solvent import Solvent
 from .utils.colorgen import Color
-from .interfaces.amber import amberInterface, warn_unbound, warn_unknown
+from .interfaces.amber import amberInterface, make_room, warn_early, warn_unbound, warn_unknown
 from .interfaces.charmm import CharmmInterface
 from .misc.charmm_formats import xyzToCharmmPDB
 from .interfaces.calculate import Calculation
@@ -767,7 +767,7 @@ class PyConSolv:
         if not box_line:
             raise ValueError('Missing solvatebox in LIG_tleap.in')
         self.amber.changeBoxSize(leap, self.boxsize - float(box_line.split()[3]))
-        self.status = self.amber.runTleap()
+        self.status = self.amber.runTleap() if not self.hasMetal or make_room(self.MCPB) else 0
 
         if self.status == 0:
             error('Tleap')
@@ -1111,6 +1111,7 @@ class PyConSolv:
         self.xyz.readXYZ(opt_xyz)
         self.xyz.calculateDistanceMatrix()
         self.xyz.generateAdjacencyMatrix()
+        self.xyz.addMissingBonds()  # the user cannot add them later, as with MCPB.py
         self.xyz.generateLinkList()
         self._nameAddedBonds()
         ligand_pdb = os.path.join(charmm.path, 'LIG.pdb')
@@ -1213,8 +1214,16 @@ class PyConSolv:
         """Tell the user about bonds to a metal that are longer than usual for the table of radii."""
         for (metal, atom), length in self.xyz.addedBonds.items():
             print(Color.YELLOW + f'{self.xyz.atoms[metal]}{metal + 1} and {self.xyz.atoms[atom]}{atom + 1} of input.xyz '
-                  f'are {length:.2f} A apart and treated as bonded, because this ligand has no shorter bond to a metal.'
+                  f'are {length:.2f} A apart and treated as bonded. The radii of PyConSolv alone would not reach this far.'
                   + Color.END)
+
+    def warnEarly(self, path):
+        """Name what would stop an AMBER job with this structure only after the QM calculations."""
+        xyz = XYZ(self.db_file, self.db_metal_file)
+        xyz.readXYZ(path)
+        xyz.calculateDistanceMatrix()
+        xyz.generateAdjacencyMatrix()
+        warn_early(xyz, Path(path).name)
 
     def _charmmMetalBondsAsIndices(self):
         """Return metal-ligand bonds as [(i, j), ...] 0-based index tuples."""
@@ -1265,10 +1274,8 @@ class PyConSolv:
             return 0
         if rst:
             self.checkRT()
-        atoms = Path(self.inputpath, 'input.xyz').read_text().splitlines()[2:]
-        if self.restart < 3 and any(line.split()[:1] == ['B'] for line in atoms):
-            print(Color.RED + 'GAFF has no parameters for boron. Antechamber will stop at this ligand after the QM '
-                  'calculations.' + Color.END)
+        if self.restart < 3 and not self.regional_models:
+            self.warnEarly(Path(self.inputpath, 'input.xyz'))
 
         if not self.run_qm(opt=opt, freq=False if self.fragment_full else None):
             return 0

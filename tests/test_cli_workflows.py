@@ -130,7 +130,8 @@ main()
         job = PyConSolv(source, headless={'counterion': 'Cl-', 'counterion_count': 2})
         self.assertTrue(job.setup(charge=2))
         leap = Path(job.MCPB, 'LIG_tleap.in')
-        shutil.copyfile(Path(REFERENCE, 'MCPB_setup/LIG_tleap.in'), leap)
+        for name in (leap.name, 'Full_PDB.pdb'):
+            shutil.copyfile(Path(REFERENCE, 'MCPB_setup', name), Path(job.MCPB, name))
         job.restarter.write('mcpb')
         for _ in range(2):
             resumed = PyConSolv(source, headless={})

@@ -93,6 +93,8 @@ class Task:
         if self.headless is None and not self._review(target, radius):
             print('Fragment review cancelled.')
             return 0
+        if forcefield == 'amber':
+            self.conf.warnEarly(source)
 
         options = self.headless
         if options is not None:

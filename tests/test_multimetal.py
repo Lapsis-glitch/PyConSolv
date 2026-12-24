@@ -6,8 +6,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from PyConSolv.ConfGen import PyConSolv
-from PyConSolv.interfaces.amber import amberInterface, warn_unbound
-from PyConSolv.misc.inputparser import XYZ, missing_bonds
+from PyConSolv.interfaces.amber import amberInterface, make_room, warn_early, warn_unbound
+from PyConSolv.misc.inputparser import XYZ, missing_bonds, surplus
 from tests.helpers import TempDir, radii_files
 
 
@@ -146,14 +146,34 @@ O 0 -3.19 0
 """
 
 
+def written(rows):
+    return f'{len(rows)}\n\n' + ''.join('%s %.6f %.6f %.6f\n' % tuple(row) for row in rows)
+
+
 def perceived(*rows):
     """The bonds that the pipeline sees between these atoms, each given as element, x, y and z."""
     with TempDir() as tmp:
         path = Path(tmp, 'input.xyz')
-        path.write_text(f'{len(rows)}\n\n' + ''.join('%s %.6f %.6f %.6f\n' % tuple(row) for row in rows))
+        path.write_text(written(rows))
         xyz = XYZ(*radii_files())
         xyz.prepareInput(str(path))
         return xyz
+
+
+def ring(height, tilt=0.0, atoms=5):
+    """Carbon and hydrogen atoms of a cyclopentadienyl ligand below or above a metal in the origin."""
+    angle, tilt = 2 * np.pi * np.arange(atoms) / atoms, np.radians(tilt)
+    unit = np.c_[np.cos(angle), np.sin(angle), 0 * angle]
+    turn = np.array([[np.cos(tilt), 0, np.sin(tilt)], [0, 1, 0], [-np.sin(tilt), 0, np.cos(tilt)]])
+    return [(element, *x) for element, radius in (('C', 1.21), ('H', 2.29))
+            for x in radius * unit @ turn.T + [0, 0, height]]
+
+
+def printed(function, *arguments):
+    """What a function prints, and what it returns."""
+    with patch('builtins.print') as show:
+        result = function(*arguments)
+    return ' '.join(str(call.args[0]) for call in show.call_args_list), result
 
 
 class TestLongBonds(unittest.TestCase):
@@ -192,20 +212,21 @@ class TestLongBonds(unittest.TestCase):
 
     def test_other_missing_bonds_are_named_with_their_remedy(self):
         """Some carbon atoms of a slightly tilted cyclopentadienyl ligand are closer than others."""
-        angle, tilt = 2 * np.pi * np.arange(5) / 5, np.radians(5)
-        ring = np.c_[np.cos(angle), np.sin(angle), 0 * angle]
-        turn = np.array([[np.cos(tilt), 0, np.sin(tilt)], [0, 1, 0], [-np.sin(tilt), 0, np.cos(tilt)]])
         table = XYZ(*radii_files())
-        height = [0, 0, np.sqrt((table.metalRadius['ZR'] + table.db['C'])**2 - 1.21**2)]  # at the limit
-        carbon, hydrogen = 1.21 * ring @ turn.T + height, 2.29 * ring @ turn.T + height
-        rows = [('Zr', 0, 0, 0), *(('C', *x) for x in carbon), *(('H', *x) for x in hydrogen)]
+        height = np.sqrt((table.metalRadius['ZR'] + table.db['C'])**2 - 1.21**2)  # at the limit
+        rows = [('Zr', 0, 0, 0), *ring(height, tilt=5)]
         rows += [('Cl', 2 * np.cos(a), 2 * np.sin(a), -1.4) for a in (0, 2.1, 4.2)]
         with TempDir() as tmp:
-            work = Path(tmp)
-            (work / 'input.xyz').write_text(f'{len(rows)}\n\n' + ''.join('%s %f %f %f\n' % row for row in rows))
+            work = Path(tmp, 'MCPB_setup')
+            work.mkdir()
+            (work / 'input.xyz').write_text(written(rows))
             xyz, amber = XYZ(*radii_files()), amberInterface(str(work))
             xyz.prepareMCPB(str(work / 'input.xyz'))
             self.assertEqual(xyz.addedBonds, {})
+            complete = perceived(*rows)
+            complete.addMissingBonds()  # as in a CHARMM job, where the user cannot add them
+            self.assertEqual(len(complete.metalBonds), 8)
+            self.assertEqual(len(complete.addedBonds), 8 - len(xyz.metalBonds))
             xyz.writeConnections(str(work))
             xyz.writeMetalConnections(str(work))
             connections, fingerprint = work / 'metalConnections', work / 'LIG_standard.fingerprint'
@@ -216,11 +237,19 @@ class TestLongBonds(unittest.TestCase):
             (work / 'input.in').write_text('')
             self.assertTrue(amber.checkMCPBBonds(work))
 
-            with patch('builtins.print') as show:
-                warn_unbound(work)
-            (message,), _ = show.call_args
-            lines = message.split('command:\n')[1].split('\x1b')[0].splitlines()
+            message, _ = printed(warn_unbound, work)
+            self.assertIn(f'to {work}/metalConnections', message)
+            self.assertIn(f'into {tmp}/pyconsolv.restart', message)
+            lines = message.split('command.\n')[1].split('\x1b')[0].splitlines()
             self.assertEqual(len(lines), 5 - len(found))
+            labels = [line[12:16].strip() for line in (work / 'Full_PDB.pdb').read_text().splitlines()]
+            for line in lines:  # the names are those of the PDB file
+                _, name, index = line.split()
+                self.assertEqual(name, '@' + labels[int(index)])
+            for folder, advice in (('substructure', 'for the capped model and for the full structure'),
+                                   ('regions', 'cannot add bonds in a job with --independent')):
+                Path(tmp, folder).mkdir()
+                self.assertIn(advice, printed(warn_unbound, work)[0])
 
             # The named lines make the next run of MCPB.py add the bonds.
             connections.write_text(connections.read_text() + '\n'.join(lines) + '\n')
@@ -229,9 +258,111 @@ class TestLongBonds(unittest.TestCase):
             self.assertEqual(added, [f'1-{int(line.split()[2]) + 1}' for line in lines])
             fingerprint.write_text(fingerprint.read_text() + ''.join(
                 'LINK {}-ZR {}-C\n'.format(*pair.split('-')) for pair in added))
-            with patch('builtins.print') as show:
-                warn_unbound(work)
-            show.assert_not_called()
+            self.assertEqual(printed(warn_unbound, work)[0], '')
+
+    def test_metals_within_a_ligand_do_not_count(self):
+        """Bromine is in the list of metals. Its bond to carbon does not bind the phosphine to tungsten."""
+        xyz = perceived(('W', 0, 0, 0), ('P', 0, 0, -2.52), ('H', 1.17, 0, -3.31), ('H', -0.585, 1.013, -3.31),
+                        ('C', -0.89, -1.55, -3.12), ('Br', 0.1, -3.2, -3.0), ('H', -1.6, -1.55, -2.3),
+                        ('H', -1.4, -1.6, -4.1), ('C', 0, 0, 2.02), ('O', 0, 0, 3.17))
+        self.assertEqual({pair: round(length, 2) for pair, length in xyz.addedBonds.items()}, {(0, 1): 2.52})
+
+    def test_atom_between_two_donors_is_not_bound(self):
+        """MCPB.py would give the carbon atom of a chelating carboxylate a bond to the metal."""
+        for metal, length in (('Re', 2.25), ('Cd', 2.30), ('Cd', 2.65)):  # missed, seen and weak bonds
+            with self.subTest(metal, length=length):
+                middle = np.sqrt(length**2 - 1.09**2)
+                xyz = perceived((metal, 0, 0, 0), ('O', middle, 1.09, 0), ('O', middle, -1.09, 0),
+                                ('C', middle + 0.654, 0, 0), ('H', middle + 1.754, 0, 0), ('Cl', -2.3, 0, 0))
+                self.assertEqual(sorted(bond.split()[1] for bond in xyz.metalBonds), ['@Cl5', '@O1', '@O2'])
+                bonds = missing_bonds(xyz.atoms, xyz.coords, [(0, 1), (0, 2), (0, 5)])
+                self.assertEqual(bonds, {})
+
+    def leap_input(self, tmp, rows):
+        """A folder as after the last step of MCPB.py with one bond per contact of the first atom."""
+        work = Path(tmp, 'MCPB_setup')
+        work.mkdir()
+        (work / 'input.xyz').write_text(written(rows))
+        xyz = XYZ(*radii_files())
+        xyz.prepareMCPB(str(work / 'input.xyz'))
+        labels = [f'mol.{int(line[22:26])}.{line[12:16].strip()}'
+                  for line in (work / 'Full_PDB.pdb').read_text().splitlines() if line.startswith('HETATM')]
+        order = [atom for group in xyz.connected for atom in group]
+        bound = [labels[order.index(i)] for i in sorted(range(1, len(rows)), key=order.index)
+                 if xyz.Dmat[0, i] < 2.7]
+        (work / 'LIG_tleap.in').write_text('mol = loadpdb LIG_mcpbpy.pdb\n' + ''.join(
+            f'bond {labels[order.index(0)]} {atom}\n' for atom in bound) + 'quit\n')
+        return work, bound
+
+    def test_leap_keeps_every_ligand(self):
+        """LEaP makes eight bonds per atom. It would drop the last ones, here the chlorides, without an error."""
+        chlorides = [('Cl', 2.4 * np.cos(a), 2.4 * np.sin(a), 0) for a in (0, 2.1)]
+        with TempDir() as tmp:
+            work, bound = self.leap_input(tmp, [('Zr', 0, 0, 0), *ring(2.2), *ring(-2.3), *chlorides])
+            self.assertEqual(len(bound), 12)
+            message, result = printed(make_room, work)
+            self.assertTrue(result)
+            lines = (work / 'LIG_tleap.in').read_text().splitlines()
+            self.assertEqual((lines[0], lines[-1]), ('mol = loadpdb LIG_mcpbpy.pdb', 'quit'))
+            kept = [line.split()[2] for line in lines if line.startswith('bond')]
+            left = {residue: sorted(int(atom.split('.C')[1]) for atom in {*bound} - {*kept}
+                                    if atom.startswith(f'mol.{residue}.')) for residue in (2, 3)}
+            self.assertEqual([len(kept), len(left[2]), len(left[3])], [8, 2, 2])
+            for first, last in left.values():  # every atom without a bond is between two that have one
+                self.assertIn(last - first, (2, 3))
+            self.assertEqual(sum('Cl' in atom or 'CL' in atom for atom in kept), 2)
+            self.assertEqual(message.count('-C'), 4)
+            self.assertEqual(printed(make_room, work), ('', True))  # nothing left to do on a restart
+
+    def test_leap_without_room_for_every_ligand(self):
+        corners = np.array([(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]) * 1.35
+        fluorides = [('F', *x) for x in (*corners, (0, 0, 2.4))]
+        with TempDir() as tmp:
+            work, bound = self.leap_input(tmp, [('La', 0, 0, 0), *fluorides])
+            before = (work / 'LIG_tleap.in').read_text()
+            message, result = printed(make_room, work)
+            self.assertFalse(result)
+            self.assertIn('LA has 9 bonds, but LEaP makes at most 8', message)
+            self.assertEqual((work / 'LIG_tleap.in').read_text(), before)
+        for ligands, warned in ((fluorides, True), (fluorides[1:], False)):
+            message, _ = printed(warn_early, perceived(('La', 0, 0, 0), *ligands), 'a.xyz')
+            self.assertEqual('La1 of a.xyz has 9 bonds' in message, warned)
+
+    def test_leap_makes_one_bond_per_hydrogen(self):
+        """The hydrogen atom of a methyl group near the metal keeps its bond to carbon."""
+        with TempDir() as tmp:
+            work, bound = self.leap_input(tmp, [
+                ('W', 0, 0, 0), ('C', 2.1, 0, 0), ('H', 1.4, 1.0, 0), ('H', 2.8, 0.1, 0.8), ('H', 2.8, 0.1, -0.8),
+                ('H', -1.7, 0, 0)])
+            before = (work / 'LIG_tleap.in').read_text().splitlines()
+            message, result = printed(make_room, work)
+            self.assertTrue(result)
+            after = (work / 'LIG_tleap.in').read_text().splitlines()
+            self.assertEqual([line.split()[2] for line in before if line not in after],
+                             [atom for atom in bound if atom.startswith('mol.2.H')])
+            self.assertIn('only one bond per hydrogen atom', message)
+
+    def test_rings_give_way_before_single_atoms(self):
+        """Six atoms of an arene, a hydride and three phosphines, as in many ruthenium catalysts."""
+        near = [{(i + 1) % 6, (i - 1) % 6} for i in range(6)] + [set() for _ in range(4)]
+        self.assertEqual(surplus({i: 2.2 for i in range(8)}, near), [])
+        first, second = surplus({i: 2.2 + 0.01 * (i == 4) for i in range(10)}, near)
+        self.assertEqual(first, 4)
+        self.assertIn(second, (0, 2))
+        self.assertIsNone(surplus({i: 2.2 for i in range(9)}, [set() for _ in range(9)]))
+
+    def test_dropped_bonds_stop_the_job(self):
+        with TempDir() as tmp:
+            Path(tmp, 'tleap.log').write_text('')
+            amber = amberInterface(tmp)
+            log = 'Bond: maximum coordination exceeded on .R<D1 4>.A<O2 7>\n'
+            for text, status in (('', 1), (2 * log, 0)):
+                with patch('subprocess.run', side_effect=lambda *a, **k: Path(tmp, 'tleap.log').write_text(text)
+                           and None or Mock(returncode=0)), patch('PyConSolv.interfaces.amber.Parmed'):
+                    message, result = printed(amber.runTleap)
+                self.assertEqual(result, status)
+                self.assertEqual('LEaP has left out bonds' in message, not status)
+            self.assertIn('O2 of D1', message)
 
     def test_neighbours_of_a_donor_are_not_bound(self):
         """The largest radii of these metals in the table would reach the second carbon atom of an alkyl ligand."""
@@ -254,9 +385,10 @@ class TestLongBonds(unittest.TestCase):
             with self.subTest(element), TempDir() as tmp:
                 Path(tmp, 'input.xyz').write_text(f'2\n\n{element} 0 0 0\nH 0 0 1.2\n')
                 conf = PyConSolv.__new__(PyConSolv)
-                conf.inputpath, conf.restart, conf.fragment_full = tmp, 0, False
+                conf.inputpath, conf.restart, conf.fragment_full, conf.regional_models = tmp, 0, False, []
+                conf.db_file, conf.db_metal_file = radii_files()
                 with patch.multiple(conf, startInfo=Mock(), checkRestart=Mock(), setup=Mock(return_value=1),
-                                    run_qm=Mock(return_value=0)), patch('builtins.print') as show:
-                    self.assertEqual(conf.run(), 0)
-                text = ' '.join(str(call.args[0]) for call in show.call_args_list)
+                                    run_qm=Mock(return_value=0)):
+                    text, result = printed(conf.run)
+                self.assertEqual(result, 0)
                 self.assertEqual('GAFF has no parameters for boron' in text, shown)

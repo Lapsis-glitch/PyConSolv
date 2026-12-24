@@ -137,7 +137,7 @@ class TestAmberInterface(unittest.TestCase):
             stream = StringIO()
             with TempDir() as d, mock.patch('subprocess.run', parmchk2), redirect_stdout(stream):
                 self.assertEqual(amberInterface(d).runParmchk2(['F.pdb', 'F']), 1)
-            message = 'no parameters for c3-c1-ha, X -c -n1-X and wrote zeros to F.frcmod'
+            message = f'no parameters for c3-c1-ha, X -c -n1-X and wrote zeros to {d}/F.frcmod'
             self.assertEqual(message in stream.getvalue(), flagged)
             self.assertEqual('no parameters' in stream.getvalue(), flagged)
 

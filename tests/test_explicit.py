@@ -419,16 +419,16 @@ def test_finished_simulations_can_be_analysed_with_new_code(monkeypatch, tmp_pat
     with pytest.raises(ValueError, match="Another version"):
         run()
 
-    # Earlier versions did not correct bond lengths at the metal and had no such setting.
+    # Earlier versions had no setting for the bond lengths at the metal and did not correct them.
     (topology := tmp_path / "solute.prmtop").touch()
     run = lambda **options: explicit.simulate(tmp_path / "b", system, [x], topology=topology, nanoseconds=1.0, **options)
     assert run(correct_lengths=False)["blocks"] == 1
+    with pytest.raises(ValueError, match="Changed settings"):
+        run()
     settings = json.loads((tmp_path / "b" / "settings.json").read_text())
     assert settings.pop("correct_lengths") is False
     (tmp_path / "b" / "settings.json").write_text(json.dumps(settings))
-    assert run(correct_lengths=False)["blocks"] == 1 and len(started) == 2
-    with pytest.raises(ValueError, match="Changed settings"):
-        run()
+    assert run()["blocks"] == run(correct_lengths=False)["blocks"] == 1 and len(started) == 2
 
 
 def test_symmetric_ligands_do_not_need_much_memory():

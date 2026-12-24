@@ -152,12 +152,13 @@ class TestSubstructure(unittest.TestCase):
                 patch.object(amberInterface, 'runMCPB', mcpb), \
                 patch.object(amberInterface, 'checkMCPBBonds', return_value=True), \
                 patch.object(PyConSolv, '_runRESP', resp), \
+                patch.object(PyConSolv, 'warnEarly', lambda job, path: calls.append(('warned', Path(path)))), \
                 patch.object(PyConSolv, 'tleap', return_value=1), \
                 patch.object(PyConSolv, 'equilibration', return_value=1), \
                 patch.object(PyConSolv, 'prepareSimulation', return_value=1):
             task = Task(str(self.source), headless=settings)
             self.assertEqual(task.fragment(fragment_charge=1), 1)
-        self.assertEqual(calls, [('orca', True), ('mcpb', '1'), ('mcpb', '2'), ('orca', False),
+        self.assertEqual(calls, [('warned', self.source), ('orca', True), ('mcpb', '1'), ('mcpb', '2'), ('orca', False),
                                  ('resp', 'orca_opt'), ('mcpb', '1'), ('mcpb', '2b'), ('mcpb', '4')])
         self.assertIn('107.7', (self.root / 'MCPB_setup/LIG_mcpbpy.frcmod').read_text())
         self.assertIn('B 1', (self.root / 'substructure/MCPB_setup/chargeMap.dat').read_text())

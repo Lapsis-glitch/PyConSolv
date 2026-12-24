@@ -215,6 +215,7 @@ def _assemble(path, root, job, args, options, md):
         _check_residues(plan['residues'], job.get('fragment_charges', {}), options['charge'], 'Full structure')
         for n, (site, spec) in enumerate(zip(plan['regions'], settings), 1):
             _check_residues(site['residues'], spec['fragment_charges'], spec['qm']['charge'], f'Site {n}')
+        conf.warnEarly(source)
 
     # Freeze chemistry on full-system restart. Concurrency and scheduler settings may change.
     key = dict(version=__version__, executables=executable_key(tools), amberhome=os.getenv('AMBERHOME'))

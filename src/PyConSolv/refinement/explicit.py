@@ -342,8 +342,8 @@ def simulate(
     done = folder / "settings.json"
     if done.exists():
         old, new = json.loads(done.read_text()), json.loads(json.dumps(settings))
-        if topology:  # earlier versions never corrected the lengths
-            old.setdefault("correct_lengths", False)
+        if topology and "correct_lengths" not in old:  # an earlier version, which never corrected them
+            old["correct_lengths"] = new["correct_lengths"] = False
         code = old.pop("code"), new.pop("code")
         if old != new:
             raise ValueError("Changed settings. Use a new directory.")
