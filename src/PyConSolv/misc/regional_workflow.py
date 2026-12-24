@@ -93,6 +93,28 @@ def _check_residues(names, charges, total, label):
             raise ValueError(f'{label}: {exc}') from exc
 
 
+def _check_relaxation(start, end, embedded=False):
+    """Refuse an optimized model in which more than the hydrogens moved.
+
+    ORCA can shift and turn the whole model by some thousandths of an angstrom, so distances are
+    compared instead of coordinates. Only point charges around the model fix its place.
+    """
+    framework = []
+    for first, last in zip(start, end, strict=True):
+        before, after = first.split(), last.split()
+        if len(after) != 4 or after[0].upper() != before[0].upper():
+            raise ValueError('Regional QM optimization changed the atom order')
+        old, new = list(map(float, before[1:])), list(map(float, after[1:]))
+        if not all(map(isfinite, new)):
+            raise ValueError('Invalid regional geometry')
+        if before[0].upper() != 'H':
+            if embedded and dist(old, new) > 0.05:
+                raise ValueError('The regional model moved relative to its point charges')
+            if any(abs(dist(old, a) - dist(new, b)) > 1e-3 for a, b in framework):
+                raise ValueError('Invalid regional geometry. Only hydrogens may relax.')
+            framework.append((old, new))
+
+
 def _worker(cache=None):
     """One local or scheduler process. Legacy AmberTools helpers change cwd."""
     base = Path.cwd()
@@ -127,14 +149,7 @@ def _worker(cache=None):
     freq = qm / 'freq'
     start = (folder / 'input.xyz').read_text().splitlines()[2:]
     end = (freq / 'input.xyz').read_text().splitlines()[2:]
-    for first, last in zip(start, end, strict=True):
-        before, after = first.split(), last.split()
-        if len(after) != 4 or after[0].upper() != before[0].upper():
-            raise ValueError('Regional QM optimization changed the atom order')
-        coords = list(map(float, after[1:]))
-        if not all(map(isfinite, coords)) or (before[0].upper() != 'H'
-                                              and dist(coords, map(float, before[1:])) > 1e-3):
-            raise ValueError('Invalid regional geometry. Only hydrogens may relax.')
+    _check_relaxation(start, end, embedded=bool(data['directive']))
     if parseOrcaHessian(freq / 'orca_freq.hess').shape != (3 * count, 3 * count):
         raise ValueError('Regional Hessian size does not match the model')
     if data['regional_resp']:

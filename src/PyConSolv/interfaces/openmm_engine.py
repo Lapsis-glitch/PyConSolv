@@ -356,6 +356,8 @@ def _reference_spectrum(masses, source, expected, order, reference):
                         or [row[0].capitalize() for row in rows] != expected):
                     raise ValueError('ORCA Hessian atom order disagrees with topology')
                 coords = np.array([row[2:] for row in rows], dtype=float)[order] * BOHR_TO_ANG
+                # ORCA 6 puts the origin at the center of mass. A shift does not change the frequencies.
+                coords += (reference - coords).mean(axis=0)
                 if not np.allclose(coords, reference, atol=0.002, rtol=0):
                     raise ValueError('ORCA Hessian geometry disagrees with reference XYZ')
     hessian = parseOrcaHessian(str(source)) * HA_BOHR2_TO_KCAL_ANG2 * 4.184 * 100

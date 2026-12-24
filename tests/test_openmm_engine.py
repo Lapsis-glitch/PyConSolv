@@ -14,7 +14,7 @@ from PyConSolv.pyconsolv import main
 from PyConSolv.interfaces.cpptraj import CPPtraj
 from PyConSolv.interfaces.charmm_builder import CharmmBuilder
 from PyConSolv.interfaces.openmm_engine import (
-    _frequencies, _geometry, load_structure, run_openmm, validate_parameters,
+    _frequencies, _geometry, _reference_spectrum, load_structure, run_openmm, validate_parameters,
 )
 from tests.helpers import REFERENCE, TESTFILES, db_dir
 from tests.test_charmm_assembly import BASE_PRM, BASE_RTF
@@ -50,6 +50,26 @@ class TestProjections(unittest.TestCase):
         for sign in (-1, 1):
             values = _frequencies(sign*hessian, xyz, np.ones(2))
             np.testing.assert_allclose(values, [sign*530.8837], atol=0.001)
+
+    def test_reference_with_another_origin(self):
+        # ORCA 6 writes the atoms of a Hessian relative to the center of mass.
+        xyz = np.array([[0.4, 0.2, -0.3], [2.4, 0.2, -0.3]])
+        stretch = np.array([1., 0, 0, -1., 0, 0])
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder, 'orca_freq.hess')
+
+            def spectrum(atoms):
+                lines = ['$hessian', '6', ' '.join(map(str, range(6)))]
+                lines += [' '.join(map(str, [i, *row])) for i, row in enumerate(0.01*np.outer(stretch, stretch))]
+                lines += ['$atoms', '2'] + [' '.join(map(str, ['H', 1.0, *row])) for row in atoms / 0.529177]
+                source.write_text('\n'.join(lines) + '\n')
+                return _reference_spectrum(np.ones(2), source, ['H', 'H'], [0, 1], xyz)
+
+            centered = spectrum(xyz - xyz.mean(axis=0))
+            self.assertEqual(len(centered), 1)
+            np.testing.assert_allclose(centered, spectrum(xyz))
+            with self.assertRaisesRegex(ValueError, 'disagrees with reference'):
+                spectrum(xyz * 1.01)
 
 
 @unittest.skipUnless(find_spec('openmm'), 'Optional OpenMM integration tests')

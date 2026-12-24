@@ -15,6 +15,7 @@ import numpy as np
 from PyConSolv.ConfGen import PyConSolv
 from PyConSolv.interfaces.charmm import CharmmInterface
 from PyConSolv.interfaces.fftk import metalTypes
+from PyConSolv.misc.regional_workflow import _check_relaxation
 from PyConSolv.misc.regions import RegionPlanner
 from PyConSolv.pyconsolv import main
 from tests.helpers import TESTFILES, src_root
@@ -57,6 +58,40 @@ def _ligand(xyz, pdb, bonds, charge):
     types = [typed.get(i, atom.upper()) for i, atom in enumerate(xyz.atoms)]
     bonds = [(i, j) for i, row in enumerate(graph.links) for j in row if i < j]
     return 'LIG.rtf', types, bonds, graph.metals
+
+
+class TestRelaxation(unittest.TestCase):
+    """ORCA can move a model as a whole, but its heavy atoms must keep their places in it."""
+
+    def setUp(self):
+        rows = [row.split() for row in Path(TESTFILES, 'diplatinum.xyz').read_text().splitlines()[2:]]
+        self.names = [row[0] for row in rows]
+        self.coords = np.array([row[1:4] for row in rows], dtype=float)
+
+    def check(self, moved, **options):
+        start, end = ([f'{name} {x:.8f} {y:.8f} {z:.8f}' for name, (x, y, z) in zip(self.names, coords)]
+                      for coords in (self.coords, moved))
+        _check_relaxation(start, end, **options)
+
+    def test_rigid_motion_and_relaxed_hydrogens(self):
+        c, s = np.cos(0.001), np.sin(0.001)
+        moved = self.coords @ [[c, s, 0], [-s, c, 0], [0, 0, 1]] + [0.005, -0.003, 0.004]
+        self.assertGreater(np.linalg.norm(moved - self.coords, axis=1).max(), 0.005)
+        moved[[name == 'H' for name in self.names]] += 0.05
+        self.check(moved)
+        self.check(moved, embedded=True)
+        self.check(moved + 0.1)
+        with self.assertRaisesRegex(ValueError, 'relative to its point charges'):
+            self.check(moved + 0.1, embedded=True)
+
+    def test_changed_framework(self):
+        moved = self.coords.copy()
+        moved[self.names.index('C')] += [0.003, 0, 0]
+        with self.assertRaisesRegex(ValueError, 'Only hydrogens may relax'):
+            self.check(moved)
+        moved[0, 0] = np.nan
+        with self.assertRaisesRegex(ValueError, 'Invalid regional geometry'):
+            self.check(moved)
 
 
 class TestIndependent(unittest.TestCase):
