@@ -601,6 +601,7 @@ class Explorer:
         self.lost = dict(invalid=0, repeated=0, failed=0, known=0)
         self.changed = {}  # minima with other bonds, stereochemistry or coordination, by kind
         self.input_problem = ""  # why the input itself has no minimum of this kind
+        self.input_energy = None  # of its minimum
         self.history, self.seeded = [], {}
         flexible = system.ring_freedom + system.sphere_freedom
         flexible += len(system.invertible) + len(system.flips)
@@ -1166,6 +1167,7 @@ class Explorer:
             self.lost["failed"] += 1
             self.input_problem = row.get("stopped", row.get("issue", "no minimum"))
             return
+        self.input_energy = row["energy"]
         x = self.numberings.canonical(row["x"])
         self.learn(x, row["energy"])
         self.keep(row["energy"], x, "start")

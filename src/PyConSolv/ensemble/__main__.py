@@ -206,6 +206,12 @@ def main(argv=None):
         print(text)
         if stage.get("input_problem"):
             print(f"Warning: the input itself has no minimum with this method ({stage['input_problem']})")
+        above = stage.get("input_relative_kcal_mol", 0)
+        if above > 3:
+            print(
+                f"The input relaxes to a structure {above:.1f} kcal/mol above the lowest conformer. Either it is "
+                "not the best conformer, or this method ranks the conformers wrongly. Compare both with DFT"
+            )
         if stage.get("changed"):
             print(_other_compounds(stage))
         if stage.get("lost", {}).get("new_bond"):

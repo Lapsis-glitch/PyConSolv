@@ -842,6 +842,7 @@ def test_other_compounds_are_reported(surface, tmp_path, capsys):
     assert "is bound to" in (text := capsys.readouterr().out)
     assert f"{count} of {stage['optimizations']} optimizations ended in another compound" in text
     assert "below the best conformer" in text
+    assert ("The input relaxes" in text) == (stage["input_relative_kcal_mol"] > 3)
     elements, structures, comments = read_xyz(tmp_path / "run" / "changed.xyz", every=True)
     assert len(structures) == 1 and comments[0].endswith("kcal/mol coordination")
     # A conformer with an additional bond to the metal
@@ -855,6 +856,22 @@ def test_other_compounds_are_reported(surface, tmp_path, capsys):
     assert [c["id"] for c in conformers] == [f"{i}-{row['id']}" for i, row in enumerate(rows, 1)]
     energies = [row["energy"] - rows[0]["energy"] for row in rows]
     assert np.allclose([c["energy"] for c in conformers], energies, atol=1e-4) and energies[-1] > 0
+
+
+def test_an_unfavourable_input_is_reported(surface, tmp_path, capsys):
+    """A DFT structure high above the lowest conformer can mean that the method ranks them wrongly."""
+    describe = lambda m, o, e: dict(method=m, solvent=o.solvent, executable="")
+    surface.setattr(backends, "describe", describe)
+    first = explore._input_minimum
+    raised = lambda *args: (row := first(*args)) | dict(energy=row["energy"] + 20)
+    surface.setattr(explore, "_input_minimum", raised)
+    command = ["--xyz", str(path("HEKHUA")), "--refine", "gfn2", "--explore", "300", "--workers", "2"]
+    assert main([*command, "--output", str(tmp_path / "run")]) == 0
+    stage = json.loads((tmp_path / "run" / "summary.json").read_text())["stages"][0]
+    above = stage["input_relative_kcal_mol"]
+    assert above >= 20
+    text = f"The input relaxes to a structure {above:.1f} kcal/mol above the lowest conformer. Either"
+    assert text in capsys.readouterr().out
 
 
 def test_charge_and_options():

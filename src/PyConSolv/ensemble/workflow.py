@@ -384,6 +384,8 @@ def _explore(root, system, identity, info, options):
             [f"{row['relative_kcal_mol']:.2f} kcal/mol {kind}" for kind, row in changed.items()],
         )
     del stage["summed_seconds"]  # known only for separate jobs
+    if state.input_energy is not None:
+        stage["input_relative_kcal_mol"] = round(state.input_energy - groups[0]["energy"], 2)
     stage.update(
         surface=info["method"],
         engine=info.get("engine"),
