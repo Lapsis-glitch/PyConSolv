@@ -981,6 +981,32 @@ def test_random_starts_have_the_arrangement_of_the_topology(tmp_path):
     assert misfit(system, tmp_path / "five.prmtop", order, other).max() > 50
 
 
+def test_strained_bonds_to_the_metal_are_named(monkeypatch, tmp_path):
+    """Forces between the ligands can pull a donor closer than the topology wants."""
+    system = Complex(load_complex(shuffled(tmp_path)))
+    x, topology = system.reference, REFERENCE / "LIG_dry.prmtop"
+    ((metal, donors),) = system.metals.items()
+    chlorine = next(d for d in donors if system.elements[d] == "Cl")
+    noise = np.random.default_rng(2).normal(0, 0.03, (3, 50, 3, *x.shape))
+    frames, away = x + noise, x[chlorine] - x[metal]
+    frames[:, 10:, :, chlorine] -= 0.15 * away / np.linalg.norm(away)
+    (tmp_path / "explicit").mkdir()
+    job = dict(order=atom_order(system, topology).tolist())
+    (tmp_path / "explicit" / "job.json").write_text(json.dumps(job))
+    mixing = dict(round_trips=5, closest_copies=9.0, nanoseconds=1.0, acceptance=[])
+    monkeypatch.setattr(explicit, "simulate", lambda *a, **k: None)
+    args = tmp_path, system, ComplexIdentity(system), [dict(id="a", energy=0.0, x=x)]
+    for data, count in ((frames, 1), (x + noise, 0)):
+        monkeypatch.setattr(explicit, "load", lambda folder: (data, mixing))
+        run = partial(explicit.weigh, solvent="water", nanoseconds=1.0, optimizer=None, topology=topology)
+        text = run(*args)["text"]
+        rows = json.loads((tmp_path / "explicit.json").read_text())["strained"]
+        assert len(rows) == count == text.count("instead of")
+        if count:
+            assert rows[0]["bond"] == f"Pt{metal + 1}-Cl{chlorine + 1}"
+            assert rows[0]["simulation"] - rows[0]["topology"] == pytest.approx(-0.15, abs=0.04)
+
+
 def test_simulation_uses_the_order_of_the_topology(tmp_path):
     system = Complex(load_complex(shuffled(tmp_path)))
     folder = tmp_path / "run"

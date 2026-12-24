@@ -41,7 +41,7 @@ from PyConSolv.ensemble.workflow import Options, _atomic, _lock
 from PyConSolv.sampling.molecule import wrap
 from .gaff import _bonds, parametrize
 from .quench import MOST, averages, minima, quench
-from .topology import WRONG, atom_order, balanced, fitting, misfit
+from .topology import WRONG, atom_order, balanced, fitting, misfit, strained
 
 # SMILES for GAFF2 and density in g/mL at 298 K. Water is TIP3P.
 SOLVENTS = {
@@ -649,6 +649,9 @@ def weigh(
     temperature = settings.get("temperature", 298.15)
     result = analyse(system, identity, x, conformers, temperature=temperature)
     result.update(solvent=solvent, misfits=misfits, **mixing)
+    if settings.get("topology"):
+        order = np.array(json.loads((root / "explicit" / "job.json").read_text())["order"])
+        result["strained"] = strained(system, settings["topology"], order, x[:, x.shape[1] // 5 :])
     if optimizer and frames:
         optimizer = dict(optimizer, most=frames)
         result.update(quench(system, identity, x, conformers, optimizer, temperature=temperature))
@@ -675,6 +678,10 @@ def weigh(
         text += (
             f". The topology does not fit {len(misfits)} of {len(conformers)} conformers at the metal, "
             "so their populations are not known"
+        )
+    if result.get("strained"):
+        text += ". Bonds to the metal are not as long as in the topology (angstrom): " + ", ".join(
+            f"{r['bond']} {r['simulation']:.2f} instead of {r['topology']:.2f}" for r in result["strained"]
         )
     if result["closest_copies"] < 4:
         text += ". Copies touched each other, so treat the result with care"

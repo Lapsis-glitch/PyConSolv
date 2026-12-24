@@ -15,6 +15,7 @@ from PyConSolv.ensemble.complexes import ComplexIdentity
 CHARGE = 18.2223  # unit of the charges in the file
 MOST = 100000  # assignments of equivalent atoms to compare
 WRONG = 35.0  # degrees by which an angle at a metal or its donors may differ in topology and complex
+STRAINED = 0.1  # angstrom by which the mean length of a bond to a metal may differ from the topology
 
 
 class Rearranged(ValueError):
@@ -197,6 +198,24 @@ def misfit(system, path, order, x):
     chosen = _at_metals(numbers, angles, np.flatnonzero(np.isin(order, list(system.metals))))
     off = _angles(np.moveaxis(np.asarray(x), -2, 0), *order[angles[chosen]].T).T - turn[chosen]
     return np.degrees(np.abs(off)).max(axis=-1, initial=0.0).T
+
+
+def strained(system, path, order, x):
+    """Bonds to the metals whose mean length in the structures x is far from that in the topology.
+
+    MCPB.py takes the lengths from a QM geometry. In a simulation, the non-bonded forces between the
+    ligands act on these bonds in addition.
+    """
+    _, _, terms = read(path)
+    rows = []
+    for pair, length in zip(order[terms["BOND"][0]].tolist(), terms["BOND"][2].tolist()):
+        if set(pair) & set(system.metals):
+            i, j = sorted(pair, key=lambda a: a not in system.metals)
+            mean = float(np.linalg.norm(x[..., i, :] - x[..., j, :], axis=-1).mean())
+            if abs(mean - length) > STRAINED:
+                name = f"{system.elements[i]}{i + 1}-{system.elements[j]}{j + 1}"
+                rows.append(dict(bond=name, topology=round(length, 3), simulation=round(mean, 3)))
+    return rows
 
 
 def fitting(system, identity, path, geometries):
