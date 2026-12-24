@@ -763,9 +763,10 @@ def test_charge_and_options():
     assert "charge" not in backends.describe("gfn2", Options(smiles="CO"), ["C"])
     good = dict(xyz="a.xyz", explore=100, refine="gfn2")
     Options(**good, charge=1).validate()
+    Options(**dict(good, refine="gxtb")).validate()
     for bad in (
         dict(xyz="a.xyz", refine="gfn2"),
-        dict(good, refine="gxtb"),
+        dict(good, refine="mace"),
         dict(smiles="CO", explore=100, refine="gfn2", charge=1),
         dict(good, solvent="water", explicit=1.0),
         dict(good, solvent="water", explicit=1.0, topology="a.prmtop", charge=1),

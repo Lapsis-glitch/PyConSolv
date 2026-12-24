@@ -79,6 +79,6 @@ d424a2b73a0936df  tools/m8_crest.py
 04b785f8d56a087b  tools/m8_search.py
 ```
 
-The code with these sums is commit 5d308c4. All searches and all CREST runs of this comparison use it. Two options that came later, `--dft-cores` and `--no-dft-frequencies`, changed `__main__.py`, `backends.py` and `workflow.py` in `src/PyConSolv/ensemble`. They only concern the ORCA stage, which this comparison does not use.
+The code with these sums is commit 5d308c4. All searches and all CREST runs of this comparison use it. Two options that came later, `--dft-cores` and `--no-dft-frequencies`, changed `__main__.py`, `backends.py` and `workflow.py` in `src/PyConSolv/ensemble`. They only concern the ORCA stage, which this comparison does not use. Later, `workflow.py` was also changed to accept g-xTB for complexes. All searches of this comparison use GFN2.
 
 Python 3.10.13, NumPy 1.26.0, SciPy 1.15.1, RDKit 2024.9.1, tblite 0.8.0, xTB 6.7.1 (SHA-256 of the executable `debf27a9e0fa4bfb5ca75aafe4b90d8211f08ec2f4a482f375a4987212eaa12a`), each process with one numerical thread.

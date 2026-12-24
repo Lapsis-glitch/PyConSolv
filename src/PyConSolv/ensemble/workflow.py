@@ -170,8 +170,8 @@ class Options:
             raise ValueError("Direct DFT rescue must leave at least one regular DFT slot")
         if type(self.charge) is not int or (self.charge and not self.xyz):
             raise ValueError("The charge is an integer and only applies to complexes from --xyz")
-        if self.xyz and not (self.explore and self.refine == "gfn2"):
-            raise ValueError("Metal complexes need --explore and --refine gfn2")
+        if self.xyz and not (self.explore and self.refine in ("gfn2", "gxtb")):
+            raise ValueError("Metal complexes need --explore and --refine gfn2 or gxtb")
 
 
 def _atomic(path, data):
