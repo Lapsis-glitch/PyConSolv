@@ -80,6 +80,10 @@ def describe(method, options, elements):
     else:
         binary = options.gxtb if method == "gxtb" else options.xtb
         info["frequencies"] = options.frequencies
+    if options.charge:
+        if method == "mace":
+            raise ValueError("MACE-OFF23 only supports neutral molecules")
+        info["charge"] = options.charge
     info["executable"] = executable(binary)
     info["sha256"] = digest(info["executable"])
     if method in {"gxtb", "gfn2"}:
@@ -116,6 +120,8 @@ def xtb_command(info):
     cmd += ["--gxtb"] if info["method"] == "gxtb" else ["--gfn", "2"]
     if info["solvent"] != "gas":
         cmd += ["--alpb", SOLVENTS[info["solvent"]]]
+    if info.get("charge"):
+        cmd += ["--chrg", str(info["charge"])]
     return cmd
 
 
@@ -215,7 +221,7 @@ def optimize(folder, info, elements, x, timeout):
         medium = "" if solvent == "gas" else f" CPCM({solvent})"
         coord = "".join((folder / "input.xyz").read_text().splitlines(keepends=True)[2:])
         (folder / "job.inp").write_text(
-            f"! {info['theory']}{medium}\n%maxcore 900\n* xyz 0 1\n{coord}*\n"
+            f"! {info['theory']}{medium}\n%maxcore 900\n* xyz {info.get('charge', 0)} 1\n{coord}*\n"
         )
         cmd += ["job.inp"]
     elif method == "mace":

@@ -17,7 +17,7 @@ from PyConSolv.ensemble import Options, backends, explore, run
 from PyConSolv.ensemble.identity import Identity
 from PyConSolv.ensemble.pairs import PairModel
 from PyConSolv.ensemble.search import Numberings, Organic, load_molecule
-from PyConSolv.sampling.molecule import TARGETS, wrap
+from PyConSolv.sampling.molecule import TARGETS, embed, wrap
 
 
 def force_field_energy(x):
@@ -158,7 +158,7 @@ def test_ring_freedom(smiles, freedom):
 
 def embedded(smiles, seed=3):
     mol = load_molecule(Options(smiles=smiles))
-    x = explore.embed(mol, seed, tries=10)
+    x = embed(mol, seed, tries=10)
     mol.GetConformer(mol.AddConformer(Chem.Conformer(len(x)))).SetPositions(x)
     return mol, Organic(mol), x
 
@@ -249,15 +249,15 @@ def test_pair_model_respects_mirror_symmetry():
 
 def test_contacts_are_imposed():
     mol = load_molecule(Options(smiles="OCCOCCOCCO"))
-    contacts = explore.Contacts(mol)
+    contacts = explore.Contacts(Organic(mol))
     rng = np.random.default_rng(1)
     made = [x for x in (contacts.propose(rng) for _ in range(40)) if x is not None]
     assert len(made) >= 20
     shortest = [min(np.linalg.norm(x[h] - x[y]) for h, y, _, _ in contacts.pairs) for x in made]
     assert np.mean(np.array(shortest) < 2.6) > 0.8
     # Without a donor, heavy atoms are brought together instead. Small rigid molecules have none.
-    assert explore.Contacts(load_molecule(Options(smiles="CCCCCCC"))).pairs
-    assert not explore.Contacts(load_molecule(Options(smiles="CCC"))).pairs
+    assert explore.Contacts(Organic(load_molecule(Options(smiles="CCCCCCC")))).pairs
+    assert not explore.Contacts(Organic(load_molecule(Options(smiles="CCC")))).pairs
 
 
 def test_pair_model_with_much_data():
@@ -347,7 +347,7 @@ def test_learned_energies_follow_the_forecast():
     mol = load_molecule(Options(smiles="OCCOCCO"))
     system = Organic(mol)
     state = explore.Explorer(system, Identity(mol, merge_mirrors=True), 1, 3.0, None, None)
-    x = system.relax(explore.embed(system.mol, 3, tries=9), 2000).x
+    x = system.relax(embed(system.mol, 3, tries=9), 2000).x
     forecast, copies = state.forecast[explore.HELD], len(state.numberings.orders)
     state.learn(x, -100.0)
     state.learn(x, -90.0, -4.0, forecast)
@@ -375,7 +375,7 @@ def test_a_clash_loosens_the_hold_on_the_torsions(monkeypatch):
 def test_strain_ignores_electrostatics():
     """Hydrogen bonds lower the energy of a glycol, but structures without them are not strained."""
     mol, system, _ = embedded("OCCO")
-    free = [system.relax(explore.embed(system.mol, s, tries=9), 2000).x for s in range(1, 13)]
+    free = [system.relax(embed(system.mol, s, tries=9), 2000).x for s in range(1, 13)]
     energy, strain = np.array([(system.evaluate(x), system.strain(x)) for x in free]).T
     assert np.ptp(energy) > 4 and np.ptp(strain) < 2
 
@@ -441,7 +441,7 @@ def test_starts_that_leave_their_wells_count_as_strained():
     mol = load_molecule(Options(smiles="CCCC(=O)OCC"))
     system = Organic(mol)
     state = explore.Explorer(system, Identity(mol, merge_mirrors=True), 1, 3.0, None, None)
-    x = system.relax(explore.embed(system.mol, 3, tries=9), 2000).x
+    x = system.relax(embed(system.mol, 3, tries=9), 2000).x
     forecast, turn = state.forecast[explore.FREE], np.zeros(len(system.q))
     for change in (0.3, 2.0):
         start = dict(energy=-88.0, angles=system.fingerprint(x))
@@ -461,7 +461,7 @@ def test_pair_model_proposes_each_conformer_once():
     state = explore.Explorer(system, Identity(mol, merge_mirrors=True), 1, 3.0, None, None)
     assert len(state.numberings.orders) == 6
     for seed in range(1, 12):
-        x = system.relax(explore.embed(system.mol, seed, tries=9), 2000).x
+        x = system.relax(embed(system.mol, seed, tries=9), 2000).x
         x, energy = state.numberings.canonical(x), -100.0 + 0.2 * seed
         state.learn(x, energy)
         state.keep(energy, x, "kick")
@@ -486,7 +486,7 @@ def test_starts_wait_until_they_are_worth_it():
     mol = load_molecule(Options(smiles="OCCO"))
     system, rule = Organic(mol), Identity(mol, merge_mirrors=True)
     state = explore.Explorer(system, rule, 1, 3.0, None, None)
-    x = system.relax(explore.embed(system.mol, 3, tries=9), 2000).x
+    x = system.relax(embed(system.mol, 3, tries=9), 2000).x
     state.minima.add(-100.0, x)
     far = np.full(len(system.q), 1.0)
     starts = [
@@ -542,7 +542,7 @@ def test_starts_of_an_unreliable_operator_count_less():
     mol = load_molecule(Options(smiles="OCCO"))
     system = Organic(mol)
     state = explore.Explorer(system, Identity(mol, merge_mirrors=True), 1, 3.0, None, None)
-    state.minima.add(-100.0, system.relax(explore.embed(system.mol, 3, tries=9), 2000).x)
+    state.minima.add(-100.0, system.relax(embed(system.mol, 3, tries=9), 2000).x)
     for k in range(40):
         state.forecast[explore.FREE].add(-95.0, -3.0, -4.0 + k % 2, 1.0, True)
         state.forecast[explore.FREE].costs.append((-95.0, 10))
@@ -565,7 +565,7 @@ def test_starts_of_an_unreliable_operator_count_less():
 def test_symmetric_copies_are_the_same_structure(smiles):
     mol = load_molecule(Options(smiles=smiles))
     system, identity = Organic(mol), Identity(mol, merge_mirrors=True)
-    x = system.relax(explore.embed(system.mol, 7, tries=20), 5000).x
+    x = system.relax(embed(system.mol, 7, tries=20), 5000).x
     atoms = sorted({i for quartet in system.q + system.marks for i in quartet})
     orders = identity.orders(atoms)
     assert (len(orders) > 1) == (smiles != "C[C@H](O)CO")
@@ -653,7 +653,7 @@ def test_no_minimum_hides_another_one(smiles):
     system, identity = Organic(mol), Identity(mol, merge_mirrors=True)
     numberings, archive = Numberings(system, identity), explore.Archive(identity)
     for seed in range(1, 31):
-        x = explore.embed(mol, seed, tries=10)
+        x = embed(mol, seed, tries=10)
         starts = [x, *(system.flip(x, q) for q in system.flips)]
         for x in starts + [system.invert(x, q) for x in starts for q in system.invertible]:
             result = system.relax(x, 2000)

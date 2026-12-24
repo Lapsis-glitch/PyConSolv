@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -25,13 +26,22 @@ from rdkit.Chem import AllChem
 
 from PyConSolv.ensemble import backends
 from PyConSolv.ensemble.backends import digest
+from PyConSolv.ensemble.complexes import (
+    Complex,
+    ComplexIdentity,
+    lasting,
+    perceive,
+    read_xyz,
+    write_structures,
+)
 from PyConSolv.ensemble.identity import Identity
 from PyConSolv.ensemble.search import Organic
 from PyConSolv.ensemble.surface import engine
 from PyConSolv.ensemble.workflow import Options, _atomic, _lock
-from PyConSolv.sampling.molecule import embed, wrap
+from PyConSolv.sampling.molecule import wrap
 from .gaff import _bonds, parametrize
-from .quench import averages, minima, quench
+from .quench import MOST, averages, minima, quench
+from .topology import WRONG, atom_order, balanced, fitting, misfit
 
 # SMILES for GAFF2 and density in g/mL at 298 K. Water is TIP3P.
 SOLVENTS = {
@@ -51,7 +61,9 @@ LEVELS, UNSCALED = 9, 3  # copies per group and how many of them are not tempere
 GAP = 1.0  # nm between the closest approach of neighbouring copies, more than the cutoff
 STRIDE, FRAMES = 250, 1000  # steps of 4 fs between frames, frames per file
 LEAST = 0.005  # share of a torsion that a well needs
+ROOM = 40.0  # degrees by which the axis of a crowded biaryl can turn freely
 WORKER = Path(__file__).with_name("explicit_worker.py")
+CODE = ("explicit", "explicit_worker", "gaff", "topology")  # what a simulation depends on
 
 
 # Conformational states -----------------------------------------------------------------------
@@ -70,6 +82,7 @@ def coordinates(system):
     for a in mol.GetAtoms():
         near = [b.GetIdx() for b in a.GetNeighbors() if b.GetAtomicNum() > 1]
         tetrahedral = a.GetHybridization() == Chem.HybridizationType.SP3 and a.GetAtomicNum() != 7
+        tetrahedral &= a.GetIdx() not in system.caps
         if tetrahedral and len(near) >= 3 and a.GetIdx() not in system.stereo:
             quartets.append((near[0], a.GetIdx(), near[1], near[2]))
     rings = mol.GetRingInfo()
@@ -151,13 +164,11 @@ class States:
 
     def __init__(self, system, identity):
         self.quartets = coordinates(system)
-        place = {a: i for i, a in enumerate(identity._keep)}
-        self.maps = []  # quartets after a symmetry operation, and the sign for reflections
-        for maps, sign in ((identity._proper, 1), (identity._improper, -1)):
-            for m in maps:
-                image = [tuple(identity._keep[m[place[a]]] for a in q) for q in self.quartets]
-                if (image, sign) not in self.maps:
-                    self.maps.append((image, sign))
+        used = sorted({a for q in self.quartets for a in q})
+        self.maps = [  # quartets after a symmetry operation, and the sign for reflections
+            ([tuple(order[list(q)].tolist()) for q in self.quartets], sign)
+            for order, sign in identity.orders(used)
+        ]
         self.cuts = None
 
     def angles(self, x):
@@ -234,12 +245,17 @@ def simulate(
     seed=701,
     platform="auto",
     python=None,
+    topology=None,
 ):
     """Run or continue a simulation in folder. starts are geometries in angstrom, best ones first.
 
-    The first group of copies starts from them, the others from random embedded structures, so that
-    agreement between the groups shows convergence.
+    The first group of copies starts from the best ones, the others from random embedded structures,
+    so that agreement between the groups shows convergence. topology is an AMBER topology of the
+    solute alone, which takes the place of GAFF2. Metal complexes need one. There, starts should hold
+    all conformers, because they show how far a ligand with a double bond to the metal can turn.
     """
+    if topology is None and isinstance(system, Complex):
+        raise ValueError("A metal complex needs an AMBER topology, for example LIG_dry.prmtop")
     if solvent not in SOLVENTS:
         raise ValueError(f"Unknown solvent {solvent}. Choose from {', '.join(SOLVENTS)}")
     if not 0 < nanoseconds <= 10000 or type(groups) is not int or not 1 <= groups <= 8:
@@ -258,8 +274,10 @@ def simulate(
         temperature=temperature,
         hottest=hottest,
         seed=seed,
-        code=[digest(WORKER), digest(__file__), digest(Path(__file__).with_name("gaff.py"))],
+        code=[digest(Path(__file__).with_name(f"{name}.py")) for name in CODE],
     )
+    if topology:
+        settings["topology"] = digest(topology)
     done = folder / "settings.json"
     if done.exists():
         if json.loads(done.read_text()) != json.loads(json.dumps(settings)):
@@ -268,7 +286,7 @@ def simulate(
         if folder.exists():
             shutil.rmtree(folder)  # an earlier preparation was interrupted
         folder.mkdir(parents=True)
-        job = _prepare(folder, system, starts, settings)
+        job = _prepare(folder, system, starts[:LEVELS], settings, topology, _held(system, starts))
         _atomic(folder / "job.json", job)
         _atomic(done, settings)
     job = json.loads((folder / "job.json").read_text())
@@ -287,24 +305,72 @@ def simulate(
     return job
 
 
-def _prepare(folder, system, starts, settings):
+def _equivalents(system, atoms, conformers):
+    """The conformers with their mirror images and other numberings, unless these are other isomers.
+
+    Structures that differ only for other than the given atoms are listed once.
+    """
+    alike = list(conformers)
+    for order, sign in ComplexIdentity(system).orders(atoms):
+        images = [np.asarray(x)[order] * [1.0, 1.0, sign] for x in conformers]
+        if any(not system.validated(y) for y in images):
+            alike += images
+    return np.array(alike)
+
+
+def _held(system, conformers):
+    """Torsions that the simulation holds: their atoms, angle, free width (radians) and symmetry.
+
+    A topology has no torsion terms at the metal, so nothing else keeps a ligand with a double bond to
+    it in its syn or anti form. Such a ligand may turn as far as it does in the conformers and in their
+    equivalents.
+    """
+    held = []
+    for quartet, angle, room in system.orientations(ROOM):
+        fold = int(system.fold[system.torsions_held.index(quartet)])
+        if set(quartet[1:3]) & set(system.metals):
+            alike = _equivalents(system, quartet, conformers)
+            turned = wrap((dihedrals(alike, [quartet])[:, 0] - angle) * fold) / fold
+            angle += (turned.max() + turned.min()) / 2
+            room = (turned.max() - turned.min()) / 2
+        held.append((quartet, float(wrap(angle)), float(room), fold))
+    return held
+
+
+def _prepare(folder, system, starts, settings, topology=None, held=()):
     """Parametrize the solute and the solvent and lay out the box."""
-    mol, copies = system.mol, settings["groups"] * LEVELS
+    mol, copies, moved = system.mol, settings["groups"] * LEVELS, 0.0
+    order = np.arange(mol.GetNumAtoms())  # atom of the molecule behind each atom of the topology
+    if topology:
+        order = atom_order(system, topology)
     rng = np.random.default_rng([settings["seed"], 4])
-    random = []
-    while len(random) < max(copies, 40):
-        x = embed(mol, int(rng.integers(1, 2**31 - 1)), tries=20)
-        if x is None:
-            raise RuntimeError("Could not embed the molecule")
-        x = system.tidy(x)
-        if x is not None and not system.validated(x):
+    random, wanted = [], max(copies, 40)
+    for _ in range(50 * wanted):
+        seed = int(rng.integers(1, 2**31 - 1))
+        # The angles of the topology would trap donors that start in another arrangement. With an even
+        # seed they have that of the lowest conformer, see Complex.embed.
+        x = system.embed(seed - seed % 2 if topology else seed, tries=20)
+        x = None if x is None else system.tidy(x)
+        if x is None or system.validated(x):
+            continue
+        if not topology or misfit(system, topology, order, x) <= WRONG:
             random.append(x)
+        if len(random) == wanted:
+            break
+    else:
+        raise RuntimeError("Could not embed enough random structures of the molecule")
     starts = [np.asarray(x) for x in starts]
     first = [starts[i % len(starts)] for i in range(LEVELS)]
     chosen = first + random[: copies - LEVELS]
-    # Extended structures have the charges least disturbed by internal hydrogen bonds.
-    spread = np.argsort([-np.linalg.norm(x - x.mean(0)) for x in random])
-    parametrize(mol, [random[i] for i in spread[:3]] + first[:2], folder / "solute")
+    if topology:
+        (folder / "solute").mkdir()
+        text, moved = balanced(system, topology, order)
+        (folder / "solute" / "solute.prmtop").write_text(text)
+    else:
+        # Extended structures have the charges least disturbed by internal hydrogen bonds.
+        spread = np.argsort([-np.linalg.norm(x - x.mean(0)) for x in random])
+        parametrize(mol, [random[i] for i in spread[:3]] + first[:2], folder / "solute")
+    place = np.argsort(order)
     smiles, density = SOLVENTS[settings["solvent"]]
     if smiles:
         small = Chem.AddHs(Chem.MolFromSmiles(smiles))
@@ -315,20 +381,23 @@ def _prepare(folder, system, starts, settings):
     anchor, reach = _extent(mol, random + starts)
     ratio = settings["temperature"] / settings["hottest"]
     hot = LEVELS - UNSCALED
-    np.save(folder / "starts.npy", np.array(chosen))
+    np.save(folder / "starts.npy", np.array(chosen)[:, order])
     return dict(
+        order=order.tolist(),
+        charge_change=moved,
         solute="solute/solute.prmtop",
         solvent="solvent/solute.prmtop" if smiles else "",
         density=density,
         spacing=max(2.4, 2 * 1.05 * reach + GAP),
         lattice=_lattice(copies),
         ladder=[1.0] * UNSCALED + [ratio ** (i / hot) for i in range(1, hot + 1)],
-        anchor=anchor,
+        anchor=int(place[anchor]),
         rigid=[
-            [b.GetBeginAtomIdx(), b.GetEndAtomIdx()]
+            place[[b.GetBeginAtomIdx(), b.GetEndAtomIdx()]].tolist()
             for b in mol.GetBonds()
             if b.GetBondType() == Chem.BondType.DOUBLE
         ],
+        held=[[*place[list(quartet)].tolist(), *rest] for quartet, *rest in held],
         temperature=settings["temperature"],
         stride=STRIDE,
         frames=FRAMES,
@@ -353,9 +422,11 @@ def _lattice(copies):
 def load(folder):
     """Unscaled copies as (groups, frames, copies, atoms, 3) in angstrom, and how they mixed."""
     folder = Path(folder)
-    blocks = json.loads((folder / "job.json").read_text())["blocks"]
-    data = [np.load(folder / f"block-{i:04}.npz") for i in range(blocks)]
+    job = json.loads((folder / "job.json").read_text())
+    data = [np.load(folder / f"block-{i:04}.npz") for i in range(job["blocks"])]
     x = np.concatenate([d["x"] for d in data]).astype(float) * 10
+    if "order" in job:
+        x = x[..., np.argsort(job["order"]), :]
     frames, _, atoms, _ = x.shape
     x = x.reshape(frames, -1, UNSCALED, atoms, 3).transpose(1, 0, 2, 3, 4)
     tried, accepted = sum(d["tally"] for d in data)
@@ -390,6 +461,18 @@ def _changed_stereo(system, x, reference):
     return float(changed.mean())
 
 
+def _turned_over(system, x, conformers):
+    """Share of structures in which a held ligand is closer to its other orientation.
+
+    The simulation always pulls it back, so a few of them do not matter.
+    """
+    turned = np.zeros(len(x), dtype=bool)
+    for quartet, angle, _, fold in _held(system, conformers):
+        if fold == 1:
+            turned |= np.abs(wrap(dihedrals(x, [quartet])[:, 0] - angle)) > np.pi / 2
+    return float(turned.mean())
+
+
 def analyse(system, identity, x, conformers=(), *, discard=0.2, blocks=5, temperature=298.15):
     """Populations of all states seen in x, with errors and the static conformers in each state.
 
@@ -401,8 +484,12 @@ def analyse(system, identity, x, conformers=(), *, discard=0.2, blocks=5, temper
     frames = x.shape[1] - x.shape[1] % blocks
     x = x[:, :frames]
     flat = x.reshape(-1, atoms, 3)
-    if len(conformers) and _changed_stereo(system, flat, np.asarray(conformers[0]["x"])):
-        raise RuntimeError("The configuration of a double bond or stereocentre changed")
+    if len(conformers):
+        known = np.array([c["x"] for c in conformers])
+        if _changed_stereo(system, flat, known[0]):
+            raise RuntimeError("The configuration of a double bond or stereocentre changed")
+        if _turned_over(system, flat, known) > 0.01:
+            raise RuntimeError("The force field turns a ligand over that has a fixed orientation")
     states = States(system, identity).fit(flat)
     wells, angles = states.assign(flat)
     keys, label = np.unique(wells, axis=0, return_inverse=True)
@@ -506,6 +593,9 @@ def write(path, system, rows, solvent):
                 mol.SetProp(k, str(v))
             writer.write(mol)
     temp.replace(path)
+    if isinstance(system, Complex):
+        text = [f"{100 * row['population']:.2f}% {row['id']}" for row in rows]
+        write_structures(path.with_suffix(".xyz"), system.elements, [row["x"] for row in rows], text)
 
 
 def _method_of_search(root):
@@ -522,25 +612,45 @@ def _method_of_search(root):
 
 
 def weigh(
-    root, system, identity, conformers, *, solvent, nanoseconds, optimizer="search", **settings
+    root,
+    system,
+    identity,
+    conformers,
+    *,
+    solvent,
+    nanoseconds,
+    optimizer="search",
+    frames=MOST,
+    **settings,
 ):
     """Simulate, analyse and write explicit.json and explicit.sdf to root. Returns a summary.
 
     optimizer holds the settings of quench() that describe the method of the conformers. "search"
-    takes them from the search in root. With None, no frames are optimized.
+    takes them from the search in root. At most this number of frames is optimized, and none if one
+    of the two is zero or None.
     """
     root = Path(root)
     if optimizer == "search":
         optimizer = _method_of_search(root)
-    starts = [c["x"] for c in sorted(conformers, key=lambda c: c["energy"])[:LEVELS]]
+    ranked = sorted(conformers, key=lambda c: c["energy"])
+    starts, misfits = [c["x"] for c in ranked], []
+    if settings.get("topology"):
+        fits = fitting(system, identity, settings["topology"], starts)
+        misfits = [c["id"] for c, x in zip(ranked, fits) if x is None]
+        starts = [x for x in fits if x is not None]
+        if not starts:
+            raise ValueError("The ligands have another arrangement in the topology than in all conformers")
+    if system.adapts:  # random starts and relaxed frames get the bond lengths of the lowest conformer
+        system = system.adapted(starts[0])
     simulate(
         root / "explicit", system, starts, solvent=solvent, nanoseconds=nanoseconds, **settings
     )
     x, mixing = load(root / "explicit")
     temperature = settings.get("temperature", 298.15)
     result = analyse(system, identity, x, conformers, temperature=temperature)
-    result.update(solvent=solvent, **mixing)
-    if optimizer:
+    result.update(solvent=solvent, misfits=misfits, **mixing)
+    if optimizer and frames:
+        optimizer = dict(optimizer, most=frames)
         result.update(quench(system, identity, x, conformers, optimizer, temperature=temperature))
         rows = result["conformers"]
     else:
@@ -561,6 +671,11 @@ def weigh(
         )
     if result.get("failed", 0) > 0.01 * result.get("frames", 0):
         text += f". {result['failed']} of {result['frames']} frames could not be optimized"
+    if misfits:
+        text += (
+            f". The topology does not fit {len(misfits)} of {len(conformers)} conformers at the metal, "
+            "so their populations are not known"
+        )
     if result["closest_copies"] < 4:
         text += ". Copies touched each other, so treat the result with care"
     keys = "solvent nanoseconds covered round_trips closest_copies".split()
@@ -568,10 +683,63 @@ def weigh(
     return dict(method="explicit", text=text, distinct=len(major), **{k: result[k] for k in keys})
 
 
+def _middle(system, geometries):
+    """Index of the structure whose held ligands are turned least from those of all others.
+
+    A ligand with a double bond to the metal can swing to both sides. Compared with a structure at one
+    end of this range, one at the other end would seem to be another isomer.
+    """
+    if not len(system.torsions_held):
+        return 0
+    turned = np.array([system._turned(system._dihedrals(x, system.torsions_held)) for x in geometries])
+    apart = np.abs(wrap((turned[:, None] - turned) * system.fold) / system.fold)
+    return int(apart.max(axis=(1, 2)).argmin())
+
+
+def _read(sdf, xyz, charge):
+    """Molecule, identity rule and conformers of an SDF or, for a metal complex, an XYZ file."""
+    if xyz:
+        elements, geometries, comments = read_xyz(xyz, every=True)
+        bonds = lasting(elements, geometries)
+        system, conformers = Complex(perceive(elements, geometries[0], charge, bonds)), []
+        middle = _middle(system, geometries)
+        if middle:
+            system = Complex(perceive(elements, geometries[middle], charge, bonds))
+        for i, (x, text) in enumerate(zip(geometries, comments), 1):
+            own = re.fullmatch(r"(-?[\d.]+) kcal/mol (\S+)", text)  # written by the search
+            name, energy = (f"{i}-{own[2]}", float(own[1])) if own else (str(i), 0.0)
+            conformers.append(dict(id=name, energy=energy, x=x))
+        for c in conformers:
+            issue = system.validated(c["x"])
+            if issue:
+                other = conformers[middle]["id"]
+                raise ValueError(f"Structure {c['id']} is no conformer of structure {other}: {issue}")
+        return system, ComplexIdentity(system), conformers
+    mols = list(Chem.SDMolSupplier(str(sdf), removeHs=False))
+    if not mols or any(m is None or not m.GetConformer().Is3D() for m in mols):
+        raise ValueError("Expected 3D structures with explicit hydrogens")
+    mol = Chem.Mol(mols[0])
+    order = [[a.GetAtomicNum() for a in m.GetAtoms()] for m in mols]
+    if any(o != order[0] or _bonds(m) != _bonds(mol) for o, m in zip(order, mols)):
+        raise ValueError("All structures must be conformers with the same atom order")
+    Chem.AssignStereochemistryFrom3D(mol)
+    conformers = [
+        dict(
+            id=f"{i} {m.GetProp('_Name') if m.HasProp('_Name') else ''}".strip().replace(" ", "-"),
+            energy=float(m.GetProp("energy_kcal_mol")) if m.HasProp("energy_kcal_mol") else 0.0,
+            x=m.GetConformer().GetPositions(),
+        )
+        for i, m in enumerate(mols, 1)
+    ]
+    return Organic(mol), Identity(mol, merge_mirrors=True), conformers
+
+
 def populations(
     output,
-    sdf,
+    sdf=None,
     *,
+    xyz=None,
+    charge=0,
     solvent="water",
     nanoseconds=10.0,
     method="gfn2",
@@ -582,32 +750,20 @@ def populations(
 ):
     """Weigh the conformers of one neutral molecule in an SDF, such as the result of a search.
 
-    They are first optimized with GFN2, to compare them with the minima of the simulation. If method
-    is None, nothing is optimized. Then their energies are read from energy_kcal_mol if present. The
-    energies only choose the starting structures and give implicit_weight.
+    A metal complex comes from an XYZ file with one or more structures instead, and needs the setting
+    topology. The conformers are first optimized with GFN2, to compare them with the minima of the
+    simulation. If method is None, nothing is optimized. Then their energies are those of the search
+    if it wrote the file. The energies only choose the starting structures and give implicit_weight.
     """
     if method not in ("gfn2", None):
         raise ValueError("method must be gfn2 or null")
-    mols = list(Chem.SDMolSupplier(str(sdf), removeHs=False))
-    if not mols or any(m is None or not m.GetConformer().Is3D() for m in mols):
-        raise ValueError("Expected 3D structures with explicit hydrogens")
-    mol = Chem.Mol(mols[0])
-    order = [[a.GetAtomicNum() for a in m.GetAtoms()] for m in mols]
-    if any(o != order[0] or _bonds(m) != _bonds(mol) for o, m in zip(order, mols)):
-        raise ValueError("All structures must be conformers with the same atom order")
-    Chem.AssignStereochemistryFrom3D(mol)
-    system, identity = Organic(mol), Identity(mol, merge_mirrors=True)
-    conformers = [
-        dict(
-            id=f"{i} {m.GetProp('_Name') if m.HasProp('_Name') else ''}".strip().replace(" ", "-"),
-            energy=float(m.GetProp("energy_kcal_mol")) if m.HasProp("energy_kcal_mol") else 0.0,
-            x=m.GetConformer().GetPositions(),
-        )
-        for i, m in enumerate(mols, 1)
-    ]
+    if (sdf is None) == (xyz is None):
+        raise ValueError("Give either sdf or, for a metal complex, xyz")
+    system, identity, conformers = _read(sdf, xyz, charge)
     optimizer = None
     if method:
-        options = Options(smiles=Chem.MolToSmiles(mol), refine=method, solvent=solvent, xtb=xtb)
+        source = dict(xyz=xyz, charge=charge) if xyz else dict(smiles=Chem.MolToSmiles(system.mol))
+        options = Options(**source, refine=method, solvent=solvent, xtb=xtb)
         info = dict(backends.describe(method, options, system.elements), engine=engine(method))
         optimizer = dict(info=info, workers=workers, timeout=timeout)
         ends = minima(system, [c["x"] for c in conformers], **optimizer, frames=False)

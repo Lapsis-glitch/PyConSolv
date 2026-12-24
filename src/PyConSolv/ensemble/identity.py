@@ -11,6 +11,10 @@ CIS = {Chem.BondStereo.STEREOZ, Chem.BondStereo.STEREOCIS}
 TRANS = {Chem.BondStereo.STEREOE, Chem.BondStereo.STEREOTRANS}
 
 
+class TooManyMaps(RuntimeError):
+    """A molecule with too many equivalent numberings to list them."""
+
+
 def _odd(source, target):
     """True if reordering source into target is an odd permutation."""
     order = [target.index(a) for a in source]
@@ -29,6 +33,9 @@ class Identity:
     molecules.
     """
 
+    exchanges = ()  # equivalent sides of rings that are not part of the maps, only in complexes
+    second = frozenset()  # all atoms on the second one of these sides
+
     def __init__(self, mol, rmsd=0.25, merge_mirrors=False, max_maps=2048):
         if not (np.isfinite(rmsd) and rmsd > 0):
             raise ValueError("rmsd must be positive and finite")
@@ -45,12 +52,15 @@ class Identity:
         self._read_stereo(work)
 
         self._keep, self._dropped = [], {}  # _dropped: heavy atom -> its non-polar H
+        self.shift = None  # largest distance that one atom may have moved, if there is a limit
         for atom in work.GetAtoms():
-            parent = atom.GetNeighbors()[0] if atom.GetAtomicNum() == 1 else None
-            if parent is None or parent.GetAtomicNum() in POLAR:
+            owner = self._dropped_with(atom)
+            if owner is None:
                 self._keep.append(atom.GetIdx())
             else:
-                self._dropped.setdefault(parent.GetIdx(), []).append(atom.GetIdx())
+                self._dropped.setdefault(owner, []).append(atom.GetIdx())
+        # An atom that is left out can have hydrogens itself. They follow it.
+        self._dropped = dict(sorted(self._dropped.items(), key=lambda d: d[0] not in self._keep))
         # Improper maps invert every stereocentre, so they relate a geometry to a reflected one.
         self._proper, self._improper = self._automorphisms(self._delocalized(work), max_maps)
         if not merge_mirrors:
@@ -110,6 +120,11 @@ class Identity:
                 self._double[a, b] = (stereo in CIS, refs[0], refs[1])
                 self._double[b, a] = (stereo in CIS, refs[1], refs[0])
 
+    def _dropped_with(self, atom):
+        """Index of the atom that a non-polar H belongs to, or None for atoms that are compared."""
+        parent = atom.GetNeighbors()[0] if atom.GetAtomicNum() == 1 else None
+        return None if parent is None or parent.GetAtomicNum() in POLAR else parent.GetIdx()
+
     @staticmethod
     def _delocalized(mol):
         """Give atoms that differ only by resonance, such as both nitro oxygens, the same type."""
@@ -136,13 +151,20 @@ class Identity:
     def _automorphisms(self, mol, max_maps):
         """Symmetry maps that keep, and maps that invert, the assigned stereochemistry."""
         graph, pos, labels = Chem.RWMol(), {a: i for i, a in enumerate(self._keep)}, {}
+
+        def left_out(a):
+            """Kinds of the atoms that are left out with atom a, such as those of CH3 or CF3."""
+            atoms = self._dropped.get(a, ())
+            return tuple(sorted((mol.GetAtomWithIdx(d).GetAtomicNum(), left_out(d)) for d in atoms))
+
         for a in self._keep:
             atom = mol.GetAtomWithIdx(a)
             key = (
                 atom.GetAtomicNum(),
                 atom.GetDegree(),
                 atom.GetFormalCharge(),
-                len(self._dropped.get(a, ())),
+                left_out(a),
+                a in self.second,
             )
             node = Chem.Atom(6)
             node.SetIsotope(labels.setdefault(key, len(labels) + 1))  # isotope used as atom class
@@ -155,7 +177,7 @@ class Identity:
         Chem.FastFindRings(graph)
         maps = graph.GetSubstructMatches(graph, uniquify=False, maxMatches=max_maps + 1)
         if len(maps) > max_maps:
-            raise RuntimeError(f"more than max_maps={max_maps} symmetry maps")
+            raise TooManyMaps(f"more than max_maps={max_maps} symmetry maps")
         proper = [m for m in maps if self._keeps_stereo(m)]
         improper = [m for m in maps if self._keeps_stereo(m, inverted=True)]
         if not proper:
@@ -164,6 +186,8 @@ class Identity:
 
     def _keeps_stereo(self, match, inverted=False):
         """Does the map keep every tetrahedral centre, or invert every one? E/Z is always kept."""
+        if not self._centres and not self._double:
+            return True
         full = {a: self._keep[j] for a, j in zip(self._keep, match)}
         for a, hydrogens in self._dropped.items():
             full.update(zip(hydrogens, self._dropped[full[a]]))
@@ -204,9 +228,23 @@ class Identity:
     def equivalent(self, x, y):
         """True if one symmetry map satisfies the RMSD, X-H direction and pyramid checks together."""
         x, y = self._coords(x), self._coords(y)
-        if self._matches(x, y[self._proper]).any():
+        if self._matches(x, y[self._possible(x, y, self._proper)]).any():
             return True
-        return self.merges_mirrors and bool(self._matches(-x, y[self._improper]).any())
+        if not self.merges_mirrors:
+            return False
+        return bool(self._matches(-x, y[self._possible(x, y, self._improper)]).any())
+
+    def _possible(self, x, y, maps):
+        """The maps under which the atoms are about equally far from the centre of the molecule.
+
+        A superposition moves no atom by less than this distance changes, so no other map can fulfil
+        the RMSD limit. This saves most of the time if a molecule has thousands of maps.
+        """
+        if len(maps) < 100:
+            return maps
+        apart = (np.linalg.norm(x, axis=1)[:, None] - np.linalg.norm(y, axis=1)) ** 2
+        least = apart[np.arange(len(x)), maps].sum(axis=1)
+        return maps[least <= len(x) * self.rmsd**2 * (1 + 1e-9)]
 
     def degeneracy(self, x):
         """Number of distinguishable geometries, with atoms labelled, that this class stands for.
@@ -226,17 +264,27 @@ class Identity:
         The sign is -1 if the geometry must also be reflected. Orders that differ only for other
         than the given atoms are listed once.
         """
-        keep, out = np.array(self._keep), {}
+        keep, out = np.array(self._keep), []
         if not set(atoms) <= set(self._keep):  # maps say nothing about hydrogens on carbon
             return [(np.arange(self.natoms), 1)]
+        hydrogens = np.zeros((self.natoms, max(map(len, self._dropped.values()), default=0)), int)
+        for a, attached in self._dropped.items():
+            hydrogens[a, : len(attached)] = attached
         for maps, sign in ((self._proper, 1), (self._improper, -1)):
-            for m in maps:
-                order = np.arange(self.natoms)
-                order[keep] = keep[m]
-                for a, hydrogens in self._dropped.items():
-                    order[hydrogens] = self._dropped[order[a]]
-                out.setdefault((sign, *order[list(atoms)]), (order, sign))
-        return list(out.values())
+            orders = np.tile(np.arange(self.natoms), (len(maps), 1))
+            orders[:, keep] = keep[maps]
+            for a, attached in self._dropped.items():
+                orders[:, attached] = hydrogens[orders[:, a], : len(attached)]
+            _, first = np.unique(orders[:, list(atoms)], axis=0, return_index=True)
+            out += [(orders[k], sign) for k in np.sort(first)]
+        return out
+
+    def relabelled(self, x):
+        """A valid structure that differs from x only in the names of equivalent atoms, or None.
+
+        In complexes, equivalent ligands can change places during an optimization.
+        """
+        return None
 
     def _matches(self, x, ys):
         u, _, vt = np.linalg.svd(np.einsum("ni,mnj->mij", x, ys))
@@ -244,7 +292,10 @@ class Identity:
             :, None
         ]  # proper rotations only
         xs = x @ (u @ vt)
-        ok = np.sqrt(((xs - ys) ** 2).sum(axis=2).mean(axis=1)) <= self.rmsd
+        moved = ((xs - ys) ** 2).sum(axis=2)
+        ok = np.sqrt(moved.mean(axis=1)) <= self.rmsd
+        if self.shift:
+            ok &= moved.max(axis=1) <= self.shift**2
         # A flipped OH is diluted in the RMSD of a large molecule, so test each X-H direction.
         p, q = (c[:, self._xh[:, 1]] - c[:, self._xh[:, 0]] for c in (xs, ys))
         lengths = np.linalg.norm(p, axis=2) * np.linalg.norm(q, axis=2)
@@ -269,7 +320,7 @@ class DistanceIndex:
         n = len(identity._keep)
         self.threshold = (n * identity.rmsd) ** 2
         self.i, self.j = np.triu_indices(n, 1)
-        self.enabled = len(identity._maps) * len(self.i) <= 16384
+        self.enabled = not identity.exchanges and len(identity._maps) * len(self.i) <= 16384
         self.reference, self.size = np.zeros((64, len(self.i))), 0
 
     def add(self, x, index=None):

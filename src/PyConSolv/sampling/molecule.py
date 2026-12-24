@@ -7,6 +7,7 @@ from rdkit.Chem import AllChem as MM, rdMolTransforms as tr
 from PyConSolv.misc.torsions import rotors
 
 TARGETS = np.array([-1, 1, 3]) * np.pi / 3
+STRETCH = 1.35  # longer bonds, relative to the sum of the covalent radii, are broken
 
 
 def wrap(a):
@@ -28,8 +29,7 @@ class System:
         self.mol = m = Chem.Mol(mol)
         if not m.GetNumAtoms() or any(a.GetTotalNumHs() for a in m.GetAtoms()):
             raise ValueError("explicit hydrogens required")
-        if not MM.MMFFHasAllMoleculeParams(m):
-            raise ValueError("unsupported MMFF94 chemistry")
+        self._supported(m)
         self.mass = np.array([a.GetMass() for a in m.GetAtoms()])
         if not np.all(self.mass > 0):
             raise ValueError("invalid mass")
@@ -37,7 +37,7 @@ class System:
         self.stereo = {
             a.GetIdx(): a.GetChiralTag() for a in m.GetAtoms() if a.GetChiralTag()
         }
-        self.q = [tuple(i - 1 for i in q) for q in rotors(m)]
+        self.q = self._rotors(m)
         self.map = tuple(
             (
                 a.GetIdx(),
@@ -61,8 +61,16 @@ class System:
             ]
         )
         self.length = radii[self.i] + radii[self.j]
+        self.longest = STRETCH * self.length
         m.RemoveAllConformers()
         m.AddConformer(Chem.Conformer(len(self.mass)))
+
+    def _supported(self, mol):
+        if not MM.MMFFHasAllMoleculeParams(mol):
+            raise ValueError("unsupported MMFF94 chemistry")
+
+    def _rotors(self, mol):
+        return [tuple(i - 1 for i in q) for q in rotors(mol)]
 
     def at(self, x):
         if np.shape(x) != (len(self.mass), 3) or not np.isfinite(x).all():
@@ -76,7 +84,7 @@ class System:
         d = np.linalg.norm(x[self.i] - x[self.j], axis=1)
         if np.any((d < 0.65 * self.length) & ~self.bond):
             return "clash"
-        if np.any(((d < 0.65 * self.length) | (d > 1.35 * self.length)) & self.bond):
+        if np.any(((d < 0.65 * self.length) | (d > self.longest)) & self.bond):
             return "bond"
         if self.stereo:
             Chem.AssignStereochemistryFrom3D(m, replaceExistingTags=True)

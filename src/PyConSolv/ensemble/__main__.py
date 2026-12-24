@@ -4,6 +4,7 @@ import argparse
 import signal
 import sys
 from .backends import SOLVENTS
+from .complexes import described, load_complex
 from .workflow import Options, run
 
 
@@ -12,14 +13,28 @@ def _terminate(signum, frame):
     raise SystemExit(128 + signum)
 
 
+def _other_compounds(stage):
+    """Sentence about the optimizations that did not end in a conformer of the input."""
+    kinds = stage["changed"]
+    count, lowest = (f(k[key] for k in kinds.values()) for f, key in ((sum, "count"), (min, "relative_kcal_mol")))
+    names = ", ".join(f"{name} {kind['count']}" for name, kind in kinds.items())
+    side = "above" if lowest >= 0 else "below"
+    return (
+        f"{count} of {stage['optimizations']} optimizations ended in another compound ({names}). The lowest "
+        f"of these is {abs(lowest):.1f} kcal/mol {side} the best conformer, see changed.xyz"
+    )
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(
         prog="pyconsolv-ensemble",
-        description="Search a neutral organic molecule and optionally refine its conformers.",
+        description="Search the conformers of a neutral organic molecule or a metal complex.",
     )
     inp = p.add_mutually_exclusive_group(required=True)
     inp.add_argument("--smiles")
     inp.add_argument("--sdf", help="One 3D molecule")
+    inp.add_argument("--xyz", help="One closed-shell metal complex, for --explore")
+    p.add_argument("--charge", type=int, default=0, help="Total charge of the complex")
     p.add_argument("--output", required=True, help="New directory, or an identical run to resume")
     p.add_argument(
         "--proposals-sdf",
@@ -128,6 +143,17 @@ def main(argv=None):
         help="Weigh the final conformers by a simulation of this length in explicit --solvent",
     )
     p.add_argument(
+        "--topology",
+        metavar="PRMTOP",
+        help="AMBER topology of the complex without solvent, for --explicit with --xyz",
+    )
+    p.add_argument(
+        "--frames",
+        type=int,
+        default=10000,
+        help="Largest number of frames that --explicit optimizes, 0 for none",
+    )
+    p.add_argument(
         "--groups",
         type=int,
         default=3,
@@ -145,6 +171,8 @@ def main(argv=None):
                 f"ORCA job cap: {options.dft}, including frequencies. Retries per job: {options.retries}.",
                 flush=True,
             )
+        if options.xyz:
+            print(described(load_complex(options.xyz, options.charge)), flush=True)
         summary = run(output, options)
     except (ValueError, RuntimeError, OSError) as exc:
         p.exit(1, f"{exc}\n")
@@ -162,6 +190,10 @@ def main(argv=None):
         else:
             text += f"{stage['accepted']}/{stage['attempts']} valid"
         print(text)
+        if stage.get("input_problem"):
+            print(f"Warning: the input itself has no minimum with this method ({stage['input_problem']})")
+        if stage.get("changed"):
+            print(_other_compounds(stage))
     print(f"{output}/{summary['final_sdf']}")
     return 0
 

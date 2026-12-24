@@ -1,0 +1,1076 @@
+"""Metal complexes in the conformer search. UFF stands in for GFN2, as in test_explore.py."""
+
+from functools import lru_cache, partial
+from itertools import combinations
+import json
+import multiprocessing
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+from rdkit import Chem
+from rdkit.Chem import AllChem
+from scipy.spatial.transform import Rotation
+
+from PyConSolv.ensemble import Options, backends, explore
+from PyConSolv.ensemble.__main__ import main
+from PyConSolv.ensemble.complexes import (
+    Complex,
+    ComplexIdentity,
+    connect,
+    described,
+    load_complex,
+    perceive,
+    read_xyz,
+    write_structures,
+)
+from PyConSolv.ensemble.optimizer import Internal
+from PyConSolv.ensemble.search import Numberings, Organic
+from PyConSolv.ensemble.surface import BOHR
+from PyConSolv.refinement import explicit, quench
+from PyConSolv.refinement.topology import atom_order, balanced, fitting, misfit, read
+
+TESTS = Path(__file__).parent
+FILES = TESTS / "Testfiles" / "complexes"
+REFERENCE = TESTS / "TestReference" / "MCPB_setup"
+CHARGES = {"XIYHIX": -1, "HIVCOH": -1}
+NAMES = ["cisplatin", "HUJMUU", "KABKOO", "XIYHIX", "KESTOU", "YESTOJ", "HEKHUA"]
+
+
+def path(name):
+    return REFERENCE / "input.xyz" if name == "cisplatin" else FILES / f"{name}.xyz"
+
+
+@lru_cache
+def setup(name):
+    system = Complex(load_complex(path(name), CHARGES.get(name, 0)))
+    return system, ComplexIdentity(system)
+
+
+def side(mol, i, j):
+    """Atoms on the side of j if the bond between i and j is cut."""
+    found, todo = {j}, [j]
+    while todo:
+        for n in mol.GetAtomWithIdx(todo.pop()).GetNeighbors():
+            if n.GetIdx() not in found | {i}:
+                found.add(n.GetIdx())
+                todo.append(n.GetIdx())
+    return sorted(found)
+
+
+def turned(system, x, i, j, degrees):
+    """Turn everything on the side of j about the bond from i to j."""
+    atoms, axis = side(system.mol, i, j), x[j] - x[i]
+    a, b, c = axis / np.linalg.norm(axis)
+    k, t = np.array([[0, -c, b], [c, 0, -a], [-b, a, 0]]), np.radians(degrees)
+    rotation = np.eye(3) + np.sin(t) * k + (1 - np.cos(t)) * k @ k
+    y = x.copy()
+    y[atoms] = (x[atoms] - x[i]) @ rotation.T + x[i]
+    return y
+
+
+def turned_away(x, centre, a, b, degrees):
+    """Position of a after opening the angle between a, the centre and b."""
+    u, v = x[a] - x[centre], x[b] - x[centre]
+    k = np.cross(v, u) / np.linalg.norm(np.cross(v, u))
+    t = np.radians(degrees)
+    return x[centre] + np.cos(t) * u + np.sin(t) * np.cross(k, u) + (1 - np.cos(t)) * (k @ u) * k
+
+
+def swapped(system, x, metal, a, b):
+    """Two ligands with their places at the metal exchanged."""
+    y = x.copy()
+    for old, new in ((a, b), (b, a)):
+        u, v = (w / np.linalg.norm(w) for w in (x[old] - x[metal], x[new] - x[metal]))
+        s, c = np.cross(u, v), u @ v
+        k = np.array([[0, -s[2], s[1]], [s[2], 0, -s[0]], [-s[1], s[0], 0]])
+        atoms = side(system.mol, metal, old)
+        y[atoms] = (x[atoms] - x[metal]) @ (np.eye(3) + k + k @ k / (1 + c)).T + x[metal]
+    return y
+
+
+def mercury(smiles, i, j):
+    """A compound with a mercury atom in the bond between two atoms of an organic molecule."""
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    AllChem.EmbedMolecule(mol, randomSeed=1)
+    AllChem.MMFFOptimizeMolecule(mol)
+    x = mol.GetConformer().GetPositions()
+    bond = x[j] - x[i]
+    axis = bond / np.linalg.norm(bond)
+    x[side(mol, i, j)] += 4.1 * axis - bond
+    system = Complex(perceive([*(a.GetSymbol() for a in mol.GetAtoms()), "Hg"], np.vstack([x, x[i] + 2.05 * axis])))
+    return system, ComplexIdentity(system)
+
+
+# Reading -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name, smiles",
+    [
+        ("cisplatin", "[NH3+][Pt-2]([NH3+])(Cl)Cl"),
+        # Imido and alkylidene ligands have multiple bonds to the metal, alkoxides do not.
+        ("HUJMUU", "Cc1cccc(C)c1N=[Mo](=CC(C)(C)c1ccccc1)(OC(C)(C)C)OC(C)(C)C"),
+        # A carbene next to N and O has a single bond to the metal and can turn.
+        ("KABKOO", "COc1cccc2o[c+]([W-](=C=O)(=C=O)(=C=O)(=C=O)=C=O)n(C)c12"),
+        ("XIYHIX", "Nc1cccc[n+]1[Ni-2](Cl)(Cl)Cl"),
+        ("KESTOU", "CC(C)=[N+]1NC(N)=[S+][Zn-2]1(N=C=S)N=C=S"),
+        ("YESTOJ", "I[Zn-2](I)([n+]1cc[nH]c1)[n+]1cc[nH]c1"),
+    ],
+)
+def test_bonds_and_charges_come_from_the_geometry(name, smiles):
+    mol = setup(name)[0].mol
+    assert Chem.MolToSmiles(Chem.RemoveHs(mol)) == Chem.CanonSmiles(smiles)
+    assert Chem.GetFormalCharge(mol) == CHARGES.get(name, 0)
+
+
+def test_reading_works_in_a_worker_process():
+    """The solver behind the Lewis structures waits forever if it ran before the fork."""
+    load_complex(path("HUJMUU"))  # large enough for the solver to start its threads
+    worker = multiprocessing.get_context("fork").Process(target=load_complex, args=(path("HUJMUU"),))
+    worker.start()
+    worker.join(30)
+    code = worker.exitcode
+    worker.kill()
+    assert code == 0
+
+
+def test_the_program_says_what_it_has_read():
+    text = described(load_complex(path("HUJMUU")))
+    assert text.startswith("Mo1 is bound to ") and text.count("(double bond)") == 2
+    assert text.count("O") == 2
+
+
+def test_input_that_cannot_be_searched(tmp_path):
+    with pytest.raises(ValueError, match="neighbouring atoms"):  # a side-on ligand
+        Complex(load_complex(path("HIVCOH"), -1))
+    with pytest.raises(ValueError, match="Check --charge"):
+        load_complex(path("XIYHIX"), 0)
+    elements, x = read_xyz(path("YESTOJ"))
+    with pytest.raises(ValueError, match="one connected complex"):
+        perceive([*elements, "O", "H", "H"], np.concatenate([x, [[30, 0, 0], [30.8, 0.6, 0], [30.8, -0.6, 0]]]))
+    with pytest.raises(ValueError, match="no metal"):
+        perceive(["O", "H", "H"], np.array([[0, 0, 0], [0.8, 0.6, 0], [0.8, -0.6, 0]]))
+    file = tmp_path / "broken.xyz"
+    file.write_text("3\n\nO 0 0 0\nH 0 0 1\n")
+    with pytest.raises(ValueError, match="incomplete"):
+        read_xyz(file)
+    file.write_text("no number\n")
+    with pytest.raises(ValueError, match="not an XYZ file"):
+        read_xyz(file)
+
+
+def test_files_with_several_structures(tmp_path):
+    system, file = setup("YESTOJ")[0], tmp_path / "all.xyz"
+    x = system.reference
+    write_structures(file, system.elements, [x, x + 1], ["first", "second one"])
+    file.write_text(file.read_text() + "\n\n")
+    elements, structures, comments = read_xyz(file, every=True)
+    assert elements == system.elements and comments == ["first", "second one"]
+    assert np.allclose(structures, [x, x + 1], atol=1e-7)
+    assert np.allclose(read_xyz(file)[1], x, atol=1e-7)
+
+
+@pytest.mark.parametrize("fluorine, bound", [((1.527, 2.042, 0), False), ((1.394, 1.830, 0), True)])
+def test_long_contact_of_a_halogen_on_carbon_is_no_bond(fluorine, bound):
+    x = np.array([(0, 0, 0), (1.9, 0, 0), (2.6, 1.2, 0), fluorine], dtype=float)  # 2.55 or 2.30 A
+    bonds = connect(["W", "O", "C", "F"], x)
+    assert bonds == [(0, 1), *([(0, 3)] if bound else []), (1, 2), (2, 3)]
+
+
+# Structures ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_input_and_random_structures_are_valid(name):
+    system, identity = setup(name)
+    assert system.validated(system.reference) == ""
+    found = [system.embed(seed) for seed in range(1, 5)]
+    found = [system.tidy(x) for x in found if x is not None]
+    assert len(found) >= 3
+    assert [system.validated(x) for x in found] == [""] * len(found)
+    # What the clean-up holds does not drift if it is repeated.
+    again = system.tidy(system.tidy(found[0]))
+    turn = np.degrees(np.abs(system.angles(again) - system.angles(found[0])))
+    assert (np.minimum(turn, 360 - turn) < 20).all() and system.validated(again) == ""
+
+
+def bent(places, degrees):
+    """Directions of four donors after the second half has turned against the first."""
+    turn = np.radians(degrees)
+    x, y, z = places[2:].T
+    second = [x, y * np.cos(turn) - z * np.sin(turn), y * np.sin(turn) + z * np.cos(turn)]
+    return np.vstack([places[:2], np.transpose(second)])
+
+
+def test_a_distorted_sphere_is_not_another_one():
+    """A square can twist until it is a tetrahedron. Beyond, another arrangement fits better."""
+    system, _ = setup("cisplatin")
+    donors, x = system.metals[0], system.reference
+    corner = np.array([[1, 1, 0], [1, -1, 0], [-1, -1, 0], [-1, 1, 0]]) / 2**0.5
+    order = sorted(donors, key=lambda d: system.elements[d])  # chlorine first
+    system = Complex(system.at(x))
+    for degrees, issue in ((0, ""), (50, ""), (85, ""), (95, "coordination"), (180, "coordination")):
+        places = {}
+        for k, angle in (("input", 0), ("now", degrees)):
+            y = x.copy()
+            y[order] = y[0] + 2.2 * bent(corner, angle)
+            places[k] = y
+        system.given = places["input"]
+        system._places_of.clear()
+        assert system._changed(places["now"]) == issue, degrees
+
+
+def test_places_at_the_metal_are_kept():
+    system, _ = setup("cisplatin")
+    n, cl = ([i for i in system.metals[0] if system.elements[i] == e] for e in ("N", "Cl"))
+    trans = swapped(system, system.reference, 0, n[0], cl[0])
+    assert system.check(system.reference) == ""
+    assert system.check(trans) == "coordination"
+
+
+@pytest.mark.parametrize("name", ["HEKHUA", "HUJMUU", "JOMNUW"])
+def test_sides_of_rings_can_be_compared_one_by_one(name):
+    """The short way for complexes with several triphenylphosphines, where a full list is too long."""
+    system, full = setup(name)
+    short = ComplexIdentity(system, max_maps=len(full._proper) - 1)
+    assert len(short._proper) * 2 ** len(short.exchanges) == len(full._proper) and short.exchanges
+    keep, rng = np.array(full._keep), np.random.default_rng(3)
+    shapes = [system.reference, *filter(lambda x: x is not None, map(system.embed, range(1, 4)))]
+    same = []
+    for x in shapes:
+        assert short.degeneracy(x) == full.degeneracy(x)
+        for maps, sign in ((full._proper, 1), (full._improper, -1)):
+            for noise in (0.02, 0.12, 0.3):
+                y = np.array(x)
+                y[keep] = sign * y[keep[maps[rng.integers(len(maps))]]]
+                y = y @ np.linalg.qr(rng.normal(size=(3, 3)))[0] + rng.normal(0, noise, y.shape)
+                same.append(full.equivalent(x, y))
+                assert short.equivalent(x, y) == same[-1]
+        for y in shapes:
+            assert short.equivalent(x, y) == full.equivalent(x, y)
+    assert len(set(same)) == 2
+    with pytest.raises(ValueError, match="equivalent ways"):
+        ComplexIdentity(system, max_maps=len(short._proper) - 1)
+
+
+@pytest.mark.parametrize(
+    "smiles, i, j, number",
+    [
+        ("CCc1cc(C)cc(C)c1", 0, 1, 1),
+        ("CCc1cc(C)cc(C(F)(F)F)c1", 0, 1, 0),  # both are a carbon atom with three ends
+        ("CCc1cc(C)cc(C(C)(C)C)c1", 0, 1, 0),
+        ("c1ccccc1C", 5, 6, 1),  # turns about its bond to the metal
+        ("c1cc(C)cc(C)c1O", 7, 8, 0),
+    ],
+)
+def test_sides_of_rings_are_equal(smiles, i, j, number):
+    system, identity = mercury(smiles, i, j)
+    rings = identity._symmetric_rings(system.mol)
+    assert len(rings) == number
+    donors = {d for own in system.metals.values() for d in own}
+    assert not donors & {atom for pairs in rings for pair in pairs for atom in pair}
+
+
+def test_ends_of_groups_are_told_apart():
+    """The ends of CH3, CF3 and C(CH3)3 are not compared, but these groups differ from each other."""
+    system, identity = mercury("COC(C)(C(F)(F)F)C(F)(F)F", 0, 1)
+    x = system.reference
+    around = [turned(system, x, 1, 2, angle) for angle in (120, 240)]
+    methyl = [c for c, ends in system.caps.items() if system.elements[ends[0]] == "F"]
+    assert len(methyl) == 2 and not any(identity.equivalent(x, y) for y in around)
+    for centre in methyl:
+        assert identity.equivalent(x, turned(system, x, 2, centre, 60))
+    # Methyl and tert-butyl on mercury: both are a carbon atom with three ends.
+    system, identity = mercury("CC(C)(C)C", 0, 1)
+    metal = len(system.elements) - 1
+    assert len(identity._keep) == 3
+    assert all(order[0] == 0 and order[1] == 1 for order, _ in identity.orders([0, 1, metal]))
+
+
+def test_bond_orders_after_another_use_of_the_solver():
+    """It keeps the number of threads of its first use and refuses any other."""
+    code = (
+        "import numpy as np, sys\n"
+        "from scipy.optimize import Bounds, LinearConstraint, milp\n"
+        "from PyConSolv.ensemble.complexes import load_complex\n"
+        "a, c = np.random.default_rng(1).random((20, 40)), -np.random.default_rng(2).random(40)\n"
+        "limits = LinearConstraint(a, -np.inf, 5)\n"
+        "assert milp(c, integrality=np.ones(40), bounds=Bounds(0, 1), constraints=limits).success\n"
+        "print(load_complex(sys.argv[1]).GetNumBonds())\n"
+    )
+    run = subprocess.run([sys.executable, "-c", code, path("HEKHUA")], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert int(run.stdout.split()[-1]) == setup("HEKHUA")[0].mol.GetNumBonds()
+
+
+def test_hydrogen_on_carbon_gives_no_mark():
+    """It is not compared, so with it in the fingerprint no other numbering could be found."""
+    system, identity = mercury("CC(=C)C", 1, 3)
+    ((*_, end),) = [q for q, fold in zip(system.torsions_held, system.fold) if fold == 2]
+    assert system.elements[end] == "H" and end not in system.compared
+    assert len(Numberings(system, identity).orders) == 2  # itself and its mirror image
+
+
+def test_equivalent_ligands_can_change_places():
+    """Two chlorides, or two different ligands opposite to each other, only exchange their names."""
+    system, identity = setup("HEKHUA")
+    ((metal, (one, other, near, far)),) = system.metals.items()
+    assert [system.elements[i] for i in (one, other, near, far)] == ["Cl", "Cl", "N", "N"]
+    x = system.reference
+    opposite, beside = (near, far) if np.linalg.norm(x[one] - x[near]) > 4 else (far, near)
+    names = np.arange(len(x))
+    names[[one, other]] = other, one
+    trans, cis = (swapped(system, x, metal, one, d) for d in (opposite, beside))
+    # The first one is the same compound, with the names of the two chlorides exchanged.
+    assert system.validated(trans[names]) == system.validated(x[names]) == "coordination"
+    assert system.validated(identity.relabelled(trans[names])) == ""
+    assert identity.equivalent(identity.relabelled(x[names]), x)
+    assert system.validated(cis) == "coordination" and identity.relabelled(cis) is None
+
+
+def test_which_equivalent_atom_is_bound_does_not_matter():
+    """Around a metal that can rearrange, the names of equivalent donors say nothing."""
+    for name, element in (("YESTOJ", "I"), ("AQAHUY", None)):
+        system, identity = setup(name)
+        ((metal, donors),) = system.metals.items()
+        for order, sign in identity.orders(donors):
+            assert {int(i) for i in order[donors]} == set(donors)
+        if element:
+            a, b = (d for d in donors if system.elements[d] == element)
+            names = np.arange(len(system.elements))
+            names[[a, b]] = b, a
+            assert identity.equivalent(system.reference, system.reference[names])
+
+
+def test_labile_metals_may_rearrange():
+    """Donors around zinc change places easily, those around platinum do not."""
+    system, _ = setup("YESTOJ")
+    ((metal, donors),) = system.metals.items()
+    n, iodide = ([i for i in donors if system.elements[i] == e] for e in ("N", "I"))
+    assert system.elements[metal] == "Zn" and not system.fixed
+    assert setup("cisplatin")[0].fixed == {0}
+    other = system.tidy(swapped(system, system.reference, metal, n[0], iodide[0]))
+    assert system.validated(other) == ""
+    # The clean-up keeps the new arrangement instead of going back to that of the input.
+    angle = lambda x, a, b: np.degrees(
+        np.arccos((x[a] - x[metal]) @ (x[b] - x[metal]) / np.prod([np.linalg.norm(x[i] - x[metal]) for i in (a, b)]))
+    )
+    wide = system.reference.copy()
+    wide[iodide[0]] = turned_away(wide, metal, iodide[0], iodide[1], 25)
+    assert abs(angle(system.tidy(wide), *iodide) - angle(wide, *iodide)) < 5
+
+
+@pytest.mark.parametrize("name, ligands", [("YESTOJ", 4), ("AQAHUY", 3)])
+def test_ligands_move_around_labile_metals(name, ligands):
+    system, identity = setup(name)
+    assert system.sphere_freedom == len(system.ligands) - 1 == ligands - 1
+    rng, x = np.random.default_rng(6), system.reference
+    bonds = np.array([(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in system.mol.GetBonds()]).T
+    length = lambda x: np.linalg.norm(x[bonds[0]] - x[bonds[1]], axis=1)
+    sphere = lambda x: np.degrees(system._places(x)[: len(system.pairs)])
+    moved = [system.rearranged(x, rng) for _ in range(20)]
+    assert np.allclose([length(y) for y in moved], length(x))  # whole ligands move
+    good = [y for y in map(system.tidy, moved) if y is not None and system.validated(y) == ""]
+    assert len(good) > 15
+    assert np.median([abs(sphere(y) - sphere(x)).max() for y in good]) > 15
+    # An odd seed gives the ligands new places, an even one keeps those of the input.
+    even, odd = ([abs(sphere(system.embed(s)) - sphere(x)).max() for s in range(k, 20, 2)] for k in (2, 3))
+    assert np.median(even) < 10 < 30 < np.median(odd)
+    # The same structure with other names for equivalent atoms, or its mirror image, is recognized.
+    numberings = Numberings(system, identity)
+    assert {sign for _, sign in numberings.orders} == {1, -1}
+    for y in good[:3]:
+        y = numberings.canonical(y)
+        known = numberings.fingerprints(y)
+        for k in range(len(numberings.orders)):
+            other = system.fingerprint(numberings.copy(y, k))
+            gap = np.abs(np.angle(np.exp(1j * (known - other)))).max(axis=1)
+            assert gap.min() < 1e-6 and identity.equivalent(y, numberings.copy(y, k))
+
+
+def tetrahedral(*ligands):
+    """A zinc complex of these ligands, given as SMILES that begin with the donor and its distance."""
+    elements, blocks = ["Zn"], [np.zeros((1, 3))]
+    corners = np.array([[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]) / 3**0.5
+    for corner, (smiles, length) in zip(corners, ligands):
+        mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        AllChem.EmbedMolecule(mol, randomSeed=2)
+        x = mol.GetConformer().GetPositions()
+        x -= x[0]
+        if len(x) > 1:
+            middle = x[[n.GetIdx() for n in mol.GetAtomWithIdx(0).GetNeighbors()]].mean(0)
+            axis = middle / np.linalg.norm(middle) + corner
+            x = x @ (2 * np.outer(axis, axis) / (axis @ axis) - np.eye(3))  # now it points outwards
+        blocks.append(x + corner * length)
+        elements += [a.GetSymbol() for a in mol.GetAtoms()]
+    system = Complex(perceive(elements, np.vstack(blocks)))
+    return system, ComplexIdentity(system)
+
+
+def test_hydrogens_of_water_and_alcohol_donors():
+    system, identity = tetrahedral(("O", 2.0), ("OC", 2.0), ("[Cl-]", 2.25), ("[Cl-]", 2.25))
+    change = lambda x, y: np.abs(np.angle(np.exp(1j * (system.fingerprint(y) - system.fingerprint(x))))).max()
+    ((metal, (water, alcohol, *_)),) = system.metals.items()
+    x = system.reference
+    first, second = (n for n in system._near(water) if n != metal)
+    # Water turns about its bond to the metal.
+    assert {metal, water} in [set(q[1:3]) for q in system.q]
+    y = turned(system, x, metal, water, 90)
+    assert not identity.equivalent(x, y) and change(x, y) > 1
+    # Its two hydrogens are the same.
+    names = np.arange(len(x))
+    names[[first, second]] = second, first
+    assert identity.equivalent(x, x[names])
+    # The hydrogen of the alcohol can be on either side of the plane of zinc, oxygen and carbon. This
+    # plane must not be a mirror plane of the complex.
+    x = turned(system, x, metal, alcohol, 40)
+    hydrogen, carbon = (next(n for n in system._near(alcohol) if system.elements[n] == e) for e in "HC")
+    assert (hydrogen, alcohol) in [mark[:2] for mark in system.bent]
+    normal = np.cross(x[metal] - x[alcohol], x[carbon] - x[alcohol])
+    normal /= np.linalg.norm(normal)
+    sides = [x.copy() for _ in range(2)]
+    for y, height in zip(sides, (0.5, -0.5)):
+        y[hydrogen] += (height - (x[hydrogen] - x[alcohol]) @ normal) * normal
+    assert change(*sides) > 0.5 and not identity.equivalent(*sides)
+
+
+def test_flat_chelate_rings_fold():
+    """A ring of a metal and a conjugated ligand folds along the line between the two donors."""
+    system, identity = setup("JOMNUW")
+    ((metal, donors),) = system.metals.items()
+    for part in system.folds:
+        inside, *_, ends = part
+        first, last = (end[0] for end in ends)
+        assert {first, last} <= set(donors) and not {metal, *donors} & set(inside)
+    lengths = lambda x: [np.linalg.norm(x[b.GetBeginAtomIdx()] - x[b.GetEndAtomIdx()]) for b in system.mol.GetBonds()]
+    x = system.reference
+    for angle in (30, -30):
+        y = system.crank(x, system.folds[0], np.radians(angle))
+        assert np.allclose(lengths(x), lengths(y)) and not identity.equivalent(x, y)
+        assert np.abs(np.angle(np.exp(1j * (system.fingerprint(y) - system.fingerprint(x))))).max() > 0.4
+
+
+def test_free_donor_atoms_may_bind():
+    system, _ = setup("AQAHUY")
+    contacts = explore.Contacts(system)
+    ((metal, donors),) = system.metals.items()
+    free = {i: high for i, m, low, high in system.arms if m == metal}
+    assert {system.elements[i] for i in free} == {"N", "S"} and not set(free) & set(donors)
+    bound = 0
+    for seed in range(20):
+        x = contacts.propose(np.random.default_rng(seed))
+        x = None if x is None else system.tidy(x)
+        if x is None or system.validated(x):
+            continue
+        near = [i for i, high in free.items() if np.linalg.norm(x[i] - x[metal]) < high + 0.1]
+        bound += bool(near)
+        # The optimizer gets their distance as a coordinate.
+        assert set(near) <= {b for a, b in system.internal(x / BOHR).contacts if a == metal}
+    assert bound > 1
+    assert Organic(Chem.AddHs(Chem.MolFromSmiles("OCCO"))).arms == []
+
+
+def test_proposals_take_over_the_shape_of_a_minimum():
+    system, _ = setup("HUJMUU")
+    before, longer = system.reference.copy(), 0.98 * system.reference
+    bonds = np.array([(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in system.mol.GetBonds()]).T
+    length = lambda x: np.linalg.norm(x[bonds[0]] - x[bonds[1]], axis=1)
+    adapted = system.adapted(longer)
+    error, plain = (
+        np.abs(length(s.tidy(s.embed(3), steps=1000)) - length(longer)).mean() for s in (adapted, system)
+    )
+    assert error < 0.4 * plain and error < 0.015
+    # The checks still compare with the input, and the original is unchanged.
+    assert (system.reference == before).all() and system.shape == ([], [])
+    assert (adapted.given == before).all() and adapted.validated(before) == ""
+
+
+def test_alkylidene_keeps_its_orientation():
+    system, _ = setup("HUJMUU")
+    ((metal, donors),) = system.metals.items()
+    (carbon,) = [d for d in donors if system.elements[d] == "C"]
+    assert not any(set(q[1:3]) == {metal, carbon} for q in system.q)
+    (held,) = system.orientations()
+    assert held[0][1:3] == (metal, carbon) and held[2] == 0
+    x = system.reference
+    assert system.check(turned(system, x, metal, carbon, 20)) != "orientation"
+    assert system.check(turned(system, x, metal, carbon, 180)) == "orientation"
+    assert np.allclose(explicit.dihedrals(x, [held[0]]), held[1])
+
+
+def test_alkoxides_turn_and_symmetric_groups_do_not_count():
+    system, identity = setup("HUJMUU")
+    ((metal, donors),) = system.metals.items()
+    oxygen = [d for d in donors if system.elements[d] == "O"]
+    turning = [frozenset(q[1:3]) for q in system.q]
+    assert all(frozenset((metal, o)) in turning for o in oxygen)
+    x, (butyl,) = system.reference, [n for n in system._near(oxygen[0]) if n != metal]
+    assert butyl in system.caps and frozenset((oxygen[0], butyl)) not in turning
+    assert identity.equivalent(x, turned(system, x, oxygen[0], butyl, 50))
+    assert not identity.equivalent(x, turned(system, x, metal, oxygen[0], 90))
+    # Exchanging the alkoxides reflects the sphere of this complex.
+    numberings = Numberings(system, identity)
+    swaps = [sign for order, sign in numberings.orders if order[oxygen[0]] == oxygen[1]]
+    assert swaps and set(swaps) == {-1}
+    y = numberings.copy(x, next(k for k, (o, s) in enumerate(numberings.orders) if s < 0))
+    assert identity.equivalent(x, y) and system.check(y) == ""
+
+
+@pytest.mark.parametrize("name", ["KABKOO", "HUJMUU"])
+def test_shortcuts_for_symmetric_complexes_change_nothing(name):
+    system, identity = setup(name)
+    rng, x = np.random.default_rng(4), system.reference
+    maps = identity._proper if len(identity._proper) >= 100 else np.repeat(identity._proper, 10, 0)
+    results = []
+    for size in (0.02, 0.1, 0.15, 0.2, 0.25, 0.4):
+        a, b = identity._coords(x), identity._coords(x + rng.normal(0, size, x.shape))
+        possible = identity._possible(a, b, maps)
+        results.append(bool(identity._matches(a, b[maps]).any()))
+        assert results[-1] == bool(len(possible) and identity._matches(a, b[possible]).any())
+    assert results[0] and not results[-1]
+    orders = Numberings(system, identity).distinct
+    assert np.allclose(system.renumbered(x, orders), Organic.renumbered(system, x, orders))
+
+
+# Optimizer -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["XIYHIX", "KESTOU"])
+def test_coordinates_at_a_metal(name):
+    system, _ = setup(name)
+    x, h = system.reference * 1.8897, 1e-4
+    internal = system.internal(x)
+    slopes = np.zeros((len(internal.constants), x.size))
+    for k in range(x.size):
+        step = h * np.eye(x.size)[k].reshape(x.shape)
+        ends = internal.values(x + step), internal.values(x - step)
+        slopes[:, k] = internal.difference(*ends) / (2 * h)
+    assert np.allclose(internal.derivatives(x), slopes, atol=1e-6)
+    # They describe every motion of the atoms, also of a ligand opposite to another one.
+    size = np.linalg.svd(internal.derivatives(x), compute_uv=False)
+    assert (size > 0.05).sum() == x.size - 6
+
+
+def test_coordinates_follow_a_ligand_that_becomes_linear():
+    system, _ = setup("KESTOU")
+    x = system.reference * 1.8897
+    metal = next(iter(system.metals))
+    internal = Internal(system.mol, system.metals, x)
+    bent = [d for d in system.metals[metal] if len(system._near(d)) == 2 and d not in internal.straight]
+    donor = next(d for d in bent if system.elements[d] == "N")
+    carbon = next(n for n in system._near(donor) if n != metal)
+    axis = (x[donor] - x[metal]) / np.linalg.norm(x[donor] - x[metal])
+    away = side(system.mol, donor, carbon)
+    straight = x.copy()
+    for i in away:
+        straight[i] = x[donor] + axis * np.linalg.norm(x[i] - x[donor])
+    assert internal.renewed(x) is None or donor in internal.renewed(x).straight
+    new = internal.renewed(straight)
+    assert donor in new.straight and new.renewed(straight) is None
+
+
+# Search --------------------------------------------------------------------------------------
+
+
+def uff_energy(x):
+    return dict(energy=explore._worker["system"].strain(np.asarray(x)), gradient=[], gain=-0.5)
+
+
+def uff_relax(job, watch=None):
+    result = explore._worker["system"].relax(np.asarray(job[0]), 200)
+    good = result.x is not None and np.isfinite(result.energy) and result.reason in ("", "iterations")
+    return dict(evaluations=12, **(dict(energy=result.energy, x=result.x.tolist()) if good else {}))
+
+
+def stopped_when_known(job, watch=None):
+    """The real watch, asked once at the end of an optimization with UFF."""
+    row = uff_relax(job)
+    if "x" in row and watch:
+        x, energy = np.array(row["x"]) / BOHR, (row["energy"] + 0.05) / backends.HARTREE
+        row.update(watch(x, energy, -1e-9) or {})
+    return row
+
+
+def sometimes_changed(job, watch=None):
+    """In every third optimization, two different neighbouring donors change places."""
+    row, system = uff_relax(job), explore._worker["system"]
+    if "energy" in row and row["energy"] * 1e3 % 3 < 1:
+        x, ((metal, donors),) = np.array(row["x"]), system.metals.items()
+        a, *others = donors
+        others = [d for d in others if system.elements[d] != system.elements[a]]
+        b = min(others, key=lambda d: np.linalg.norm(x[d] - x[a]))
+        x = swapped(system, x, metal, a, b)
+        row.update(issue="coordination", energy=row["energy"] - 500, x=x.tolist())
+    return row
+
+
+@pytest.fixture
+def surface(monkeypatch):
+    monkeypatch.setattr(explore, "_energy", uff_energy)
+    monkeypatch.setattr(explore, "_relax", uff_relax)
+    monkeypatch.setattr("PyConSolv.ensemble.backends._version", lambda *a: "xtb version 6.7.1", raising=False)
+    return monkeypatch
+
+
+def test_search_finds_other_conformers(surface):
+    system, identity = setup("HEKHUA")
+    found = [
+        explore.explore(
+            system, identity, dict(method="gfn2"), seed=5, window=6.0, budget=300, workers=w,
+            timeout=60, attempts=10,
+        )
+        for w in (1, 3)
+    ]  # fmt: skip
+    rows, other = ([(r["energy"], np.asarray(r["x"]).tolist()) for r in f.minima.rows] for f in found)
+    assert rows == other and len(rows) > 3
+    assert all(system.validated(np.asarray(x)) == "" for _, x in rows)
+
+
+def test_similar_force_field_minima_get_another_chance():
+    """They are set aside until starts may lie closer to each other."""
+    system, identity = setup("HEKHUA")
+    state = explore.Explorer(system, identity, 1, 3.0, None, None)
+    priced = []
+    state.price = lambda structures, kind, origin: priced.append((structures, kind))
+    x, quartet = system.reference, system.q[0]
+    first, near, far = (turned(system, x, *quartet[1:3], angle) for angle in (0, 22, 80))
+    kept = state.sift([first, near, far], explore.FREE)
+    assert [np.allclose(a, b) for a, b in zip(kept, (first, far), strict=True)] == [True, True]
+    for y in kept:
+        state.visited[explore.FREE].add(state.numberings.fingerprints(y))
+    state.approach(1000)
+    (((again,), kind),) = priced
+    assert again is near and kind is explore.FREE and not state.aside
+    assert state.reach == pytest.approx(explore.CLOSER)
+    state.aside = [turned(system, x, *quartet[1:3], angle) for angle in (140, 180, 220)]
+    state.approach(2)  # no more than the budget allows
+    assert len(priced[1][0]) == 2
+    state.aside, close = [], turned(system, x, *quartet[1:3], 8)
+    assert len(state.sift([first, close], explore.HELD)) == 1 and not state.aside  # moves come back
+
+
+def test_optimizations_that_find_nothing_new_end_early():
+    """They end near a known minimum or far above the window, but not on the way to a new minimum."""
+    system, identity = setup("HEKHUA")
+    x = system.reference
+    other = turned(system, x, *next(q for q in system.q if set(q[1:3]) & set(system.metals))[1:3], 90)
+    assert not identity.equivalent(x, other)
+    noise = np.random.default_rng(1).normal(0, 0.04, x.shape)
+    watch = explore.Watch(identity, 10.0, [dict(energy=0.0, x=x), dict(energy=2.0, x=other)])
+    kcal, bohr = 1 / backends.HARTREE, 1 / BOHR
+    ask = lambda y, energy, change: watch(y * bohr, energy * kcal, change * kcal)
+    assert ask(x + noise, 0.5, -0.1) == dict(stopped="known", energy=0.0, like=0)
+    assert ask(other + noise, 2.5, -0.1)["like"] == 1
+    assert ask(-x + noise, 0.5, -0.1)["like"] == 0  # its mirror image
+    for y, energy, change in (
+        (x + noise, -0.5, -0.1),  # below the known minimum
+        (x + noise, 9.0, -0.01),  # too high above it to end there
+        (x + 6 * noise, 0.5, -0.1),  # not close enough
+        (other, 0.5, -0.1),  # below the minimum it resembles
+        (other, 15.0, -0.1),  # may still fall by several kcal/mol
+    ):
+        assert ask(y, energy, change) is None
+    assert ask(other, 15.0, -0.01)["stopped"] == "high"
+    # A threefold group that has turned by 60 degrees can end in another minimum.
+    ((atom, _),) = system.caps.items()
+    metal = next(m for m, donors in system.metals.items() if atom in donors)
+    for degrees, known in ((10, True), (60, False), (120, True)):
+        y = turned(system, x, metal, atom, degrees)
+        assert identity.equivalent(x, y) and bool(ask(y, 0.5, -0.1)) == known
+    empty = explore.Watch(identity, np.inf, [])
+    assert empty(x * bohr, 0.0, 0.0) is None
+
+
+def test_stopped_optimizations_change_no_result(surface):
+    system, identity = setup("KESTOU")
+    options = dict(seed=5, window=2.0, budget=300, workers=3, timeout=60, attempts=20)
+    found = []
+    for relax in (uff_relax, stopped_when_known):
+        surface.setattr(explore, "_relax", relax)
+        found.append(explore.explore(system, identity, dict(method="gfn2"), **options))
+    full, stopped = found
+    low = [[r["energy"] for r in s.minima.rows if r["energy"] < s.minima.floor + 6] for s in found]
+    assert np.allclose(*low) and len(low[0]) > 3
+    assert full.high.rows == [] and "high" not in full.lost
+    assert stopped.lost["high"] >= len(stopped.high.rows) > 0
+    assert len(stopped.minima.rows) + len(stopped.high.rows) == len(full.minima.rows)
+    # A search that comes back to a known minimum counts the visit.
+    watch = explore.Watch(identity, np.inf, stopped.minima.rows)
+    x, energy = np.array(stopped.minima.rows[2]["x"]), stopped.minima.rows[2]["energy"]
+    before = stopped.minima.rows[2]["seen"]
+    row = dict(watch(x / BOHR, energy / backends.HARTREE, 0.0), x=x)
+    assert row["like"] == 2 and stopped.ended(row, row["energy"], x) is False
+    assert stopped.minima.rows[2]["seen"] == before + 1
+
+
+def test_optimizations_end_when_a_donor_falls_into_the_metal(monkeypatch):
+    system, identity = setup("AQAHUY")
+    ((metal, donors),) = system.metals.items()
+    x = system.reference
+
+    class Hole:
+        """Springs hold all atoms in their places but one donor, which the metal attracts."""
+
+        evaluations = 0
+
+        def __call__(self, y):
+            self.evaluations += 1
+            slope = 0.3 * (y - x / BOHR)
+            slope[donors[-1]] = 0
+            energy, bond = (slope**2).sum() / 0.6, y[donors[-1]] - y[metal]
+            pull = 0.1 * bond / np.linalg.norm(bond)
+            slope[donors[-1]] += pull
+            slope[metal] -= pull
+            return energy + 0.1 * np.linalg.norm(bond), slope
+
+    hole = Hole()
+    monkeypatch.setattr(explore, "_worker", dict(system=system, surface=lambda: hole))
+    assert not system.collapsed(x)
+    row = explore._minimum(x.tolist())
+    assert row["stopped"] == "collapse" and row["issue"] == "bond"
+    assert system.collapsed(np.array(row["x"])) and row["evaluations"] == hole.evaluations + 1 < 60
+    state = explore.Explorer.__new__(explore.Explorer)
+    state.evaluations = state.optimizations = 0
+    state.identity, state.lost, state.changed = identity, dict(failed=0), {}
+    state.begin(row)
+    assert state.input_problem == "collapse" and state.changed == {} and state.lost["failed"] == 1
+
+
+def test_other_compounds_are_reported(surface, tmp_path, capsys):
+    """Minima with another coordination do not count, but the user hears of them."""
+    describe = lambda m, o, e: dict(method=m, solvent=o.solvent, executable="")
+    surface.setattr(backends, "describe", describe)
+
+    surface.setattr(explore, "_relax", sometimes_changed)
+    command = ["--xyz", str(path("HEKHUA")), "--refine", "gfn2", "--explore", "300", "--workers", "2"]
+    assert main([*command, "--output", str(tmp_path / "run")]) == 0
+    stage = json.loads((tmp_path / "run" / "summary.json").read_text())["stages"][0]
+    count = stage["changed"]["coordination"]["count"]
+    assert 0 < count == stage["lost"]["failed"] and stage["distinct"] > 1
+    assert "is bound to" in (text := capsys.readouterr().out)
+    assert f"{count} of {stage['optimizations']} optimizations ended in another compound" in text
+    assert "below the best conformer" in text
+    elements, structures, comments = read_xyz(tmp_path / "run" / "changed.xyz", every=True)
+    assert len(structures) == 1 and comments[0].endswith("kcal/mol coordination")
+
+
+def test_charge_and_options():
+    info = backends.describe("gfn2", Options(xyz=str(path("XIYHIX")), charge=-1), ["Ni"])
+    assert info["charge"] == -1
+    assert "charge" not in backends.describe("gfn2", Options(smiles="CO"), ["C"])
+    good = dict(xyz="a.xyz", explore=100, refine="gfn2")
+    Options(**good, charge=1).validate()
+    for bad in (
+        dict(xyz="a.xyz", refine="gfn2"),
+        dict(good, refine="gxtb"),
+        dict(smiles="CO", explore=100, refine="gfn2", charge=1),
+        dict(good, solvent="water", explicit=1.0),
+        dict(good, solvent="water", explicit=1.0, topology="a.prmtop", charge=1),
+        dict(good, solvent="water", explicit=1.0, topology="a.prmtop", frames=-1),
+    ):
+        with pytest.raises(ValueError):
+            Options(**bad).validate()
+    Options(**good, solvent="water", explicit=1.0, topology="a.prmtop").validate()
+
+
+# Explicit solvent ----------------------------------------------------------------------------
+
+
+def shuffled(tmp_path, seed=3):
+    """Cisplatin with its atoms in another order than those of the topology."""
+    elements, x = read_xyz(REFERENCE / "input.xyz")
+    order = np.random.default_rng(seed).permutation(len(x))
+    file = tmp_path / "shuffled.xyz"
+    write_structures(file, [elements[i] for i in order], [x[order]], [""])
+    return file
+
+
+def test_topology_with_another_order(tmp_path):
+    system = Complex(load_complex(shuffled(tmp_path)))
+    order = atom_order(system, REFERENCE / "LIG_dry.prmtop")
+    numbers, charge, terms = read(REFERENCE / "LIG_dry.prmtop")
+    assert [system.mol.GetAtomWithIdx(int(i)).GetAtomicNum() for i in order] == numbers
+    assert abs(charge) < 1e-3
+    bonds = {frozenset((b.GetBeginAtomIdx(), b.GetEndAtomIdx())) for b in system.mol.GetBonds()}
+    assert {frozenset(order[pair].tolist()) for pair in terms["BOND"][0]} == bonds
+    # Donors that are cis in the topology are cis in the complex.
+    angles, _, wanted = terms["ANGLE"]
+    metal = numbers.index(78)
+    for (i, j, k), angle in zip(angles, wanted):
+        if j == metal:
+            u, v = (system.reference[order[a]] - system.reference[order[j]] for a in (i, k))
+            now = np.arccos(u @ v / np.linalg.norm(u) / np.linalg.norm(v))
+            assert abs(np.degrees(now - angle)) < 10
+
+
+def test_topology_of_another_complex(tmp_path):
+    system, _ = setup("cisplatin")
+    n, cl = ([i for i in system.metals[0] if system.elements[i] == e] for e in ("N", "Cl"))
+    file = tmp_path / "trans.xyz"
+    write_structures(file, system.elements, [swapped(system, system.reference, 0, n[0], cl[0])], [""])
+    with pytest.raises(ValueError, match="another arrangement"):
+        atom_order(Complex(load_complex(file)), REFERENCE / "LIG_dry.prmtop")
+    with pytest.raises(ValueError, match="without solvent"):
+        atom_order(system, REFERENCE / "LIG_solv.prmtop")
+    with pytest.raises(ValueError, match="not a complete AMBER topology"):
+        atom_order(system, REFERENCE / "input.xyz")
+
+
+def test_conformers_that_do_not_fit_the_topology():
+    system, identity = setup("cisplatin")
+    x, topology = system.reference, REFERENCE / "LIG_dry.prmtop"
+    n, cl = ([i for i in system.metals[0] if system.elements[i] == e] for e in ("N", "Cl"))
+    trans = swapped(system, x, 0, n[0], cl[0])
+    turned = next(x[o] for o, sign in identity.orders(n) if sign > 0 and o[n[0]] == n[1])
+    first, second, third, fourth = fitting(system, identity, topology, [trans, x, turned, trans])
+    assert first is None and fourth is None
+    # Equivalent donors get the places that they have in the first geometry that fits.
+    angles, _, wanted = read(topology)[2]["ANGLE"]
+    order = atom_order(system.adapted(second), topology)
+    for y in (second, third):
+        i, j, k = order[angles[order[angles[:, 1]] == 0]].T
+        u, v = y[i] - y[j], y[k] - y[j]
+        now = np.arccos((u * v).sum(1) / np.linalg.norm(u, axis=1) / np.linalg.norm(v, axis=1))
+        assert np.degrees(np.abs(now - wanted[order[angles[:, 1]] == 0])).max() < 10
+    assert fitting(system, identity, topology, [trans]) == [None]
+
+
+def test_angles_at_the_donors_must_fit_the_topology(tmp_path):
+    system, identity = setup("HUJMUU")
+    ((metal, donors),) = system.metals.items()
+    oxygen = next(d for d in donors if system.elements[d] == "O")
+    behind = side(system.mol, metal, oxygen)
+    carbon = next(a.GetIdx() for a in system.mol.GetAtomWithIdx(oxygen).GetNeighbors() if a.GetIdx() != metal)
+    write_topology(system, tmp_path / "bent.prmtop")
+
+    def bent(degrees):
+        x = system.reference.copy()
+        axis = np.cross(x[metal] - x[oxygen], x[carbon] - x[oxygen])
+        turn = Rotation.from_rotvec(np.radians(degrees) * axis / np.linalg.norm(axis))
+        x[behind] = turn.apply(x[behind] - x[oxygen]) + x[oxygen]
+        return x
+
+    fits = fitting(system, identity, tmp_path / "bent.prmtop", [bent(-45), system.reference, bent(-25)])
+    assert [x is None for x in fits] == [True, False, False]
+    order = atom_order(system, tmp_path / "bent.prmtop")
+    assert misfit(system, tmp_path / "bent.prmtop", order, bent(-45)) == pytest.approx(45, abs=0.1)
+
+    # Only this angle tells the two alkoxides apart. The numbering follows it.
+    first = system.adapted(bent(-30))
+    write_topology(first, tmp_path / "bent.prmtop")
+    assert atom_order(first, tmp_path / "bent.prmtop")[oxygen] == oxygen
+    mirrored = [first.reference[o] * [1, 1, sign] for o, sign in identity.orders(donors) if sign < 0]
+    assert mirrored
+    order = atom_order(system.adapted(mirrored[0]), tmp_path / "bent.prmtop")
+    assert order[oxygen] != oxygen and system.elements[order[oxygen]] == "O"
+
+
+def test_equivalent_atoms_get_the_same_charge(tmp_path):
+    system, _ = setup("HUJMUU")
+    ((metal, donors),) = system.metals.items()
+    charges = np.random.default_rng(1).normal(0, 0.2, len(system.reference))
+    charges -= charges.mean()
+    write_topology(system, tmp_path / "raw.prmtop", charges)
+    order = atom_order(system, tmp_path / "raw.prmtop")
+    text, change = balanced(system, tmp_path / "raw.prmtop", order)
+    (tmp_path / "even.prmtop").write_text(text)
+    new = np.empty(len(charges))
+    new[order] = [float(v) / 18.2223 for v in text.split("%FLAG CHARGE")[1].split("%FLAG")[0].split()[1:]]
+    assert new.sum() == pytest.approx(0, abs=1e-6)
+    assert change == pytest.approx(np.abs(new - charges).max(), abs=1e-6)
+    # The alkoxides have different places at the metal, but the methyl groups in each are the same.
+    assert new[[metal, *donors]] == pytest.approx(charges[[metal, *donors]], abs=1e-6)
+    atoms = system.mol.GetAtoms()
+    for oxygen in (d for d in donors if system.elements[d] == "O"):
+        carbon = next(n for n in atoms[oxygen].GetNeighbors() if n.GetIdx() != metal)
+        methyls = [n for n in carbon.GetNeighbors() if n.GetIdx() != oxygen]
+        hydrogens = [h.GetIdx() for m in methyls for h in m.GetNeighbors() if h.GetAtomicNum() == 1]
+        assert len(methyls) == 3 and len(hydrogens) == 9
+        for same in ([m.GetIdx() for m in methyls], hydrogens):
+            assert new[same] == pytest.approx(charges[same].mean(), abs=1e-6)
+    kept = [t.split("%FLAG CHARGE")[0] + t.split("%FLAG BOND_FORCE")[1] for t in (text, (tmp_path / "raw.prmtop").read_text())]
+    assert kept[0] == kept[1]
+    assert len(read(tmp_path / "even.prmtop")[0]) == len(charges)
+
+
+def write_topology(system, path, charges=None):
+    """The parts of an AMBER topology that the program reads, for a complex in its input geometry."""
+    x, atoms = system.reference, system.mol.GetAtoms()
+    bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in system.mol.GetBonds()]
+    near = {a.GetIdx(): [n.GetIdx() for n in a.GetNeighbors()] for a in atoms}
+    angles = [(i, j, k) for j, ends in near.items() for i, k in combinations(ends, 2)]
+    sections = dict(
+        ATOMIC_NUMBER=[a.GetAtomicNum() for a in atoms],
+        CHARGE=np.zeros(len(x)) if charges is None else charges * 18.2223,
+        BOND_FORCE_CONSTANT=np.full(len(bonds), 300.0),
+        BOND_EQUIL_VALUE=[np.linalg.norm(x[i] - x[j]) for i, j in bonds],
+        ANGLE_FORCE_CONSTANT=np.full(len(angles), 50.0),
+        ANGLE_EQUIL_VALUE=[AllChem.GetAngleRad(system.at(x).GetConformer(), *a) for a in angles],
+        BONDS_INC_HYDROGEN=[],
+        BONDS_WITHOUT_HYDROGEN=[n for t, (i, j) in enumerate(bonds, 1) for n in (3 * i, 3 * j, t)],
+        ANGLES_INC_HYDROGEN=[],
+        ANGLES_WITHOUT_HYDROGEN=[
+            n for t, (i, j, k) in enumerate(angles, 1) for n in (3 * i, 3 * j, 3 * k, t)
+        ],
+    )
+    path.write_text("".join(f"%FLAG {k}\n%FORMAT(any)\n{' '.join(map(str, v))}\n" for k, v in sections.items()))
+
+
+def test_random_starts_have_the_arrangement_of_the_topology(tmp_path):
+    """Around a metal with five donors, ligands can change places. The topology does not let them."""
+    third = np.radians(120)
+    places = [[0, 0, 1], [0, 0, -1], *([np.cos(k * third), np.sin(k * third), 0] for k in range(3))]
+    elements, x = ["Zn"], [np.zeros(3)]
+    for place, donor in zip(np.array(places), ("Cl", "N", "Cl", "N", "N")):
+        elements.append(donor)
+        x.append(place * (2.3 if donor == "Cl" else 2.1))
+        across = np.cross(place, [1, 2, 3]) / np.linalg.norm(np.cross(place, [1, 2, 3]))
+        for k in range(3 if donor == "N" else 0):
+            side = np.cos(k * third) * across + np.sin(k * third) * np.cross(place, across)
+            elements.append("H")
+            x.append(x[-1 - k] + 0.34 * place + 0.96 * side)
+    system = Complex(perceive(elements, np.array(x)))
+    write_topology(system, tmp_path / "five.prmtop")
+    (tmp_path / "run").mkdir()
+    settings = dict(seed=1, groups=3, solvent="water", temperature=298.15, hottest=600.0)
+    prepare = partial(explicit._prepare, tmp_path / "run", system, [system.reference], settings)
+    job = prepare(tmp_path / "five.prmtop")
+    starts = np.load(tmp_path / "run" / "starts.npy")[:, np.argsort(job["order"])]
+    order = atom_order(system, tmp_path / "five.prmtop")
+    assert misfit(system, tmp_path / "five.prmtop", order, starts).max() < 35
+    other = [y for y in map(system.embed, range(1, 40, 2)) if y is not None]
+    assert misfit(system, tmp_path / "five.prmtop", order, other).max() > 50
+
+
+def test_simulation_uses_the_order_of_the_topology(tmp_path):
+    system = Complex(load_complex(shuffled(tmp_path)))
+    folder = tmp_path / "run"
+    folder.mkdir()
+    settings = dict(seed=1, groups=1, solvent="water", temperature=298.15, hottest=600.0)
+    job = explicit._prepare(folder, system, [system.reference], settings, REFERENCE / "LIG_dry.prmtop")
+    numbers, _, terms = read(folder / job["solute"])
+    starts = np.load(folder / "starts.npy")
+    assert starts.shape == (explicit.LEVELS, 11, 3)
+    assert np.allclose(starts[0], system.reference[job["order"]])
+    for i, j in terms["BOND"][0]:
+        assert np.linalg.norm(starts[:, i] - starts[:, j], axis=1).max() < 2.6
+    # Frames come back in the order of the search.
+    frames = np.repeat(starts[None, : explicit.UNSCALED], 4, axis=0) / 10
+    slot, tally = np.zeros((4, 9), int), np.ones((2, 9))
+    np.savez(folder / "block-0000.npz", x=frames, slot=slot, tally=tally, gap=np.ones(4))
+    (folder / "job.json").write_text(json.dumps(dict(job, blocks=1)))
+    x, _ = explicit.load(folder)
+    assert np.allclose(x[0, 0, 0], system.reference, atol=1e-5)
+    with pytest.raises(ValueError, match="needs an AMBER topology"):
+        explicit.simulate(folder, system, [system.reference])
+
+
+def test_states_of_a_complex():
+    system, identity = setup("HUJMUU")
+    states = explicit.States(system, identity)
+    assert not any(q[1] in system.caps or q[2] in system.caps for q in states.quartets)
+    x = system.reference
+    ((metal, donors),) = system.metals.items()
+    oxygen = next(d for d in donors if system.elements[d] == "O")
+    frames = np.array([turned(system, x, metal, oxygen, a) for a in [0, 5, -5, 120, 125, 115] * 20])
+    wells, _ = states.fit(frames).assign(frames)
+    _, label = np.unique(wells, axis=0, return_inverse=True)
+    label = label.ravel()[:6].tolist()
+    assert len(set(label[:3])) == len(set(label[3:])) == 1 and label[0] != label[3]
+
+
+def test_a_ligand_that_turns_over_is_an_error():
+    """A few structures beyond the limit do not matter, because the simulation pulls them back."""
+    system, identity = setup("HUJMUU")
+    ((quartet, angle, _),) = system.orientations()
+    frames = np.broadcast_to(system.reference, (1, 200, 3, *system.reference.shape)).copy()
+    known = [dict(id="a", energy=0.0, x=system.reference)]
+    # The limit is 90 degrees from the middle of the allowed range, not from the conformer.
+    inside = turned(system, system.reference, *quartet[1:3], -85 - np.degrees(angle))
+    seen = np.degrees(explicit.dihedrals(inside[None], [quartet]))[0, 0]
+    assert abs(seen) < 90 < abs(seen - np.degrees(angle))
+    frames[0, 100:, 0] = inside
+    explicit.analyse(system, identity, frames, known)
+    over = turned(system, system.reference, *quartet[1:3], 180)
+    frames[0, 100:104, 1] = over
+    explicit.analyse(system, identity, frames, known)
+    frames[0, 100:120, 1] = over
+    with pytest.raises(RuntimeError, match="turns a ligand over"):
+        explicit.analyse(system, identity, frames, known)
+
+
+def test_conformers_of_a_complex_from_a_file(tmp_path):
+    system, _ = setup("HUJMUU")
+    ((metal, donors),) = system.metals.items()
+    oxygen = next(d for d in donors if system.elements[d] == "O")
+    file = tmp_path / "both.xyz"
+    other = turned(system, system.reference, metal, oxygen, 15)
+    write_structures(file, system.elements, [system.reference, other], ["1.2500 kcal/mol a", "by hand"])
+    again, identity, conformers = explicit._read(None, file, 0)
+    assert isinstance(again, Complex)
+    assert [(c["id"], c["energy"]) for c in conformers] == [("1-a", 1.25), ("2", 0.0)]
+    rule = quench.heavy_rule(identity, again.heavy)
+    assert rule.equivalent(conformers[0]["x"], conformers[0]["x"])
+    (quartet, *_), = system.orientations()
+    other = turned(system, system.reference, *quartet[1:3], 180)
+    write_structures(file, system.elements, [system.reference, other], ["", ""])
+    with pytest.raises(ValueError, match="2 is no conformer of structure 1: orientation"):
+        explicit._read(None, file, 0)
+
+
+def test_alkylidene_swings_as_far_as_in_the_conformers(tmp_path, monkeypatch):
+    """The conformers at both ends of its range are the same isomer, whichever comes first."""
+    system, _ = setup("HUJMUU")
+    ((quartet, angle, _),) = system.orientations()
+    swings = [-50, 25, -10]
+    structures = [turned(system, system.reference, *quartet[1:3], a) for a in swings]
+    assert Complex(perceive(system.elements, structures[0], 0)).validated(structures[1]) == "orientation"
+    write_structures(tmp_path / "all.xyz", system.elements, structures, [""] * 3)
+    again, _, conformers = explicit._read(None, tmp_path / "all.xyz", 0)
+    assert len(conformers) == 3 and np.allclose(again.given, structures[2], atol=1e-4)
+    ((atoms, centre, room, fold),) = explicit._held(again, [c["x"] for c in conformers])
+    # Mirror images swing to the other side.
+    seen = np.degrees(explicit.dihedrals(np.array(structures), [atoms])[:, 0])
+    assert abs(np.degrees(centre)) < 0.1 and fold == 1
+    assert np.degrees(room) == pytest.approx(np.abs(seen).max(), abs=0.1)
+    ((_, centre, room, _),) = explicit._held(system, [system.reference])
+    assert abs(centre) < 1e-6 and room == pytest.approx(abs(angle))
+    # The two forms of a complex with a stereocentre are different compounds.
+    monkeypatch.setattr(ComplexIdentity, "orders", lambda self, atoms: [(np.arange(len(system.elements)), 1)])
+    ((_, centre, room, _),) = explicit._held(system, [system.reference])
+    assert centre == pytest.approx(angle) and room == 0
+    changed = turned(system, system.reference, *quartet[1:3], 180)[None]
+    assert explicit._turned_over(system, changed, [system.reference]) == 1
+
+
+def test_file_with_a_long_bond_to_the_metal(tmp_path):
+    system, _ = setup("AQAHUY")
+    ((metal, donors),) = system.metals.items()
+    donor, x = donors[-1], system.reference.copy()
+    x[donor] = x[metal] + (x[donor] - x[metal]) * 2.55 / np.linalg.norm(x[donor] - x[metal])
+    assert len(connect(system.elements, x)) < system.mol.GetNumBonds()
+    write_structures(tmp_path / "long.xyz", system.elements, [system.reference, x], ["", ""])
+    again, _, conformers = explicit._read(None, tmp_path / "long.xyz", 0)
+    assert again.metals == system.metals and len(conformers) == 2
+
+
+def test_file_in_which_a_free_donor_binds_at_times(tmp_path):
+    """A contact in one of the structures is no bond of the complex, whichever comes first."""
+    system, _ = setup("AQAHUY")
+    ((metal, donors),) = system.metals.items()
+    contacts, bound = explore.Contacts(system), None
+    for seed in range(40):
+        x = contacts.propose(np.random.default_rng(seed))
+        x = None if x is None else system.tidy(x)
+        if x is not None and not system.validated(x) and len(connect(system.elements, x)) > system.mol.GetNumBonds():
+            bound = x
+            break
+    assert bound is not None
+    for k, order in enumerate(([bound, system.reference], [system.reference, bound])):
+        file = tmp_path / f"{k}.xyz"
+        write_structures(file, system.elements, order, ["", ""])
+        again, _, conformers = explicit._read(None, file, 0)
+        assert again.metals == system.metals and len(conformers) == 2

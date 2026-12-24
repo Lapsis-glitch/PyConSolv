@@ -7,12 +7,13 @@ PyConSolv prepares metal complexes and organic solutes for molecular dynamics in
 
 ## Experimental conformer search
 
-The [conformer search](docs/ensemble.md) runs independently of the 1.1 workflows. It finds the low-energy conformers of a neutral organic molecule on the GFN2-xTB surface in implicit solvent and optionally refines them with ORCA. Replica-exchange simulations on a GPU then measure how populated each one is in [explicit solvent](docs/refinement.md#populations-in-explicit-solvent).
+The [conformer search](docs/ensemble.md) runs independently of the 1.1 workflows. It finds the low-energy conformers of a neutral organic molecule or of a [metal complex](docs/ensemble.md#metal-complexes) on the GFN2-xTB surface in implicit solvent and optionally refines them with ORCA. Replica-exchange simulations on a GPU then measure how populated each one is in [explicit solvent](docs/refinement.md#populations-in-explicit-solvent).
 
 Both parts were [compared with CREST 3.1.0](docs/m8-results.md) on 23 flexible molecules that were not used in development:
 
 - The search found 1.49 times as many low-energy conformers as one default run of CREST (95% interval 1.33–1.67), with 37% of the energy evaluations and about 58% of the CPU time. The lead is largest for long chains. For small molecules with up to six torsions, both programs find nearly everything.
 - After the simulation in explicit water, the ensembles hold 92.5% of the population that it visits. The complete lists of CREST hold 77%. This comparison was added after the planned one, which showed no certain lead (+6.9 points, 95% interval −1.5 to 14.5).
+- The same comparison for nine metal complexes is under way ([protocol](docs/m9-protocol.md)).
 
 Older experiments with flow matching, adaptive promotion and a force-field route are kept as options. The [generator benchmark](docs/m4-benchmark.md) and the [held-out results](docs/m6-results.md) record their trade-offs.
 

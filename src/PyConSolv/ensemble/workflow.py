@@ -18,6 +18,7 @@ from rdkit import Chem, rdBase
 
 from PyConSolv.sampling import molecule
 from . import backends
+from .complexes import Complex, ComplexIdentity, load_complex, write_structures
 from .identity import Identity
 from .search import Organic, direct_grid, grouped, load_molecule, promote, proposals
 from .surface import engine
@@ -29,6 +30,8 @@ KT = 0.592484  # kcal/mol at 298.15 K
 class Options:
     smiles: str | None = None
     sdf: str | None = None
+    xyz: str | None = None
+    charge: int = 0
     proposals_sdf: str | None = None
     seed: int = 41
     attempts: int = 100
@@ -57,6 +60,8 @@ class Options:
     mace_python: str | None = None
     mace_model: str | None = None
     explicit: float = 0.0
+    topology: str | None = None
+    frames: int = 10000
     groups: int = 3
     platform: str = "auto"
     openmm_python: str | None = None
@@ -150,8 +155,18 @@ class Options:
                 raise ValueError("--explicit needs a solvent and a refinement stage")
             if type(self.groups) is not int or not 1 <= self.groups <= 8:
                 raise ValueError("Choose one to eight groups of copies")
+            if type(self.frames) is not int or self.frames < 0:
+                raise ValueError("The number of frames must be an integer >= 0")
+            if bool(self.topology) != bool(self.xyz):
+                raise ValueError("--explicit needs --topology for a complex, and only then")
+            if self.charge:
+                raise ValueError("--explicit only applies to neutral complexes")
         if self.refine == "none" and self.dft and self.rescue >= self.dft:
             raise ValueError("Direct DFT rescue must leave at least one regular DFT slot")
+        if type(self.charge) is not int or (self.charge and not self.xyz):
+            raise ValueError("The charge is an integer and only applies to complexes from --xyz")
+        if self.xyz and not (self.explore and self.refine == "gfn2"):
+            raise ValueError("Metal complexes need --explore and --refine gfn2")
 
 
 def _atomic(path, data):
@@ -176,6 +191,10 @@ def _fingerprint(options, stages):
     config["explicit"] = bool(options.explicit)  # a longer simulation continues the shorter one
     if options.sdf:
         config["sdf_sha256"] = backends.digest(options.sdf)
+    if options.xyz:
+        config["xyz_sha256"] = backends.digest(options.xyz)
+    if options.topology:
+        config["topology_sha256"] = backends.digest(options.topology)
     if options.proposals_sdf:
         config["proposals_sha256"] = backends.digest(options.proposals_sdf)
     files = list(Path(__file__).parent.glob("*.py")) + [
@@ -345,6 +364,17 @@ def _explore(root, system, identity, info, options):
     ]
     groups = grouped(groups, identity)
     stage = _export(root, system, identity, "search", groups, groups)
+    changed = {
+        kind: dict(count=row["count"], relative_kcal_mol=round(row["energy"] - groups[0]["energy"], 2))
+        for kind, row in sorted(state.changed.items())
+    }
+    if changed:
+        write_structures(
+            root / "changed.xyz",
+            system.elements,
+            [np.array(state.changed[kind]["x"]) for kind in changed],
+            [f"{row['relative_kcal_mol']:.2f} kcal/mol {kind}" for kind, row in changed.items()],
+        )
     del stage["summed_seconds"]  # known only for separate jobs
     stage.update(
         surface=info["method"],
@@ -353,6 +383,9 @@ def _explore(root, system, identity, info, options):
         force_field_relaxations=state.relaxations,
         operators=state.operators,
         lost=state.lost,
+        optimizations=state.optimizations,
+        changed=changed,
+        **(dict(input_problem=state.input_problem) if state.input_problem else {}),
         waiting=sum(map(len, state.queue.values())),
         history=state.history,
         found_in_second_half=state.late(),
@@ -411,6 +444,10 @@ def _export(root, system, identity, method, groups, records):
                         mol.SetProp(k, str(v))
                 writer.write(mol)
         temp.replace(path)
+        if isinstance(system, Complex):  # not every program reads metals from SDF
+            low, structures = groups[0]["energy"], [row["x"] for row in groups]
+            text = [f"{row['energy'] - low:.4f} kcal/mol {row['id']}" for row in groups]
+            write_structures(path.with_suffix(".xyz"), system.elements, structures, text)
     _atomic(root / (method + ".json"), groups)
     failures = [dict(id=r["id"], reason=r["error"]) for r in records if "error" in r]
     rescued = {r["id"] for r in records if r.get("rescue")}
@@ -429,14 +466,27 @@ def _export(root, system, identity, method, groups, records):
     )
 
 
+def setup(options):
+    """The molecule of a run and the rule that decides which of its geometries are equal."""
+    if options.xyz:
+        if options.smiles or options.sdf:
+            raise ValueError("Choose exactly one of smiles, sdf or xyz")
+        system = Complex(load_complex(options.xyz, options.charge))
+        return system, ComplexIdentity(system, options.rmsd, options.merge_mirrors)
+    mol = load_molecule(options)
+    return Organic(mol), Identity(mol, options.rmsd, options.merge_mirrors)
+
+
 def run(output: str | Path, options: Options) -> dict:
     """Return a summary and write stage SDFs, manifest, job files and per-attempt JSON."""
     options.validate()
-    mol = load_molecule(options)
-    system = Organic(mol)
-    identity = Identity(mol, options.rmsd, options.merge_mirrors)
+    system, identity = setup(options)
     if options.direct_grid and not system.q:
         raise ValueError("No torsions available for a direct grid")
+    if options.explicit and options.topology:
+        from PyConSolv.refinement.topology import atom_order
+
+        atom_order(system, options.topology)  # find mistakes before the search
     levels = [] if options.refine == "none" else [options.refine]
     if options.dft:
         levels.append("orca")
@@ -460,7 +510,7 @@ def run(output: str | Path, options: Options) -> dict:
         _atomic(
             root / "molecule.json",
             dict(
-                smiles=Chem.MolToSmiles(Chem.RemoveHs(mol), isomericSmiles=True),
+                smiles=Chem.MolToSmiles(Chem.RemoveHs(system.source), isomericSmiles=True),
                 elements=system.elements,
                 bonds=system.bonds,
                 rotors=system.q,
@@ -578,6 +628,8 @@ def run(output: str | Path, options: Options) -> dict:
                 broad,
                 solvent=options.solvent,
                 nanoseconds=options.explicit,
+                topology=options.topology,
+                frames=options.frames,
                 groups=options.groups,
                 seed=options.seed,
                 platform=options.platform,

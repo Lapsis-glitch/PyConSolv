@@ -48,6 +48,7 @@ class Library:
         table = Chem.GetPeriodicTable()
         self.numbers = np.array([table.GetAtomicNumber(e) for e in elements])
         self.solvent = backends.SOLVENTS.get(info["solvent"])
+        self.charge = dict(charge=float(info["charge"])) if info.get("charge") else {}
         self.calculator = self.result = None
         self.evaluations = 0
 
@@ -55,7 +56,7 @@ class Library:
         from tblite.interface import Calculator
 
         if self.calculator is None:
-            self.calculator = Calculator("GFN2-xTB", self.numbers, x)
+            self.calculator = Calculator("GFN2-xTB", self.numbers, x, **self.charge)
             self.calculator.set("verbosity", 0)
             self.calculator.set("accuracy", ACCURACY)
             if self.solvent:

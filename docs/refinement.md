@@ -22,11 +22,13 @@ You need AmberTools (`antechamber`, `parmchk2`, `tleap`) on `PATH`, OpenMM 8 and
 
 **Method.** The solute gets GAFF2 parameters with AM1-BCC charges averaged over five conformers. Water is TIP3P, the other solvents use GAFF2 as well. One periodic box holds 27 copies of the solute. A weak restraint keeps each copy in its own cell. The cells are large enough to leave 1 nm between fully extended neighbours. The copies form three independent groups. In each group, three copies are normal and six have their torsions, charges and Lennard-Jones terms scaled down in steps, to the equivalent of 900 K. Every picosecond half of the neighbouring steps try to exchange their structures (REST2), so that a normal copy regularly receives a structure that has crossed high barriers. Double bonds are never softened, and the analysis stops if the configuration differs from that of the conformers. The first group starts from the lowest conformers of the search, the other two from random structures.
 
-**Conformers.** The simulation and the search use different energy models. A conformer that is common in solution can lie above the energy window of the search, and the torsion angles of its minimum can differ. Therefore, 2,000 frames of the normal copies are optimized with the method of the search. Each frame counts for the minimum that it reaches. Minima with the same arrangement of the heavy atoms are one conformer, whatever the directions of their O–H, N–H and S–H bonds. Mirror images are one conformer, too. FRAME_COST
+**Conformers.** The simulation and the search use different energy models. A conformer that is common in solution can lie above the energy window of the search, and the torsion angles of its minimum can differ. Therefore, frames of the normal copies are optimized with the method of the search, and each frame counts for the minimum that it reaches. The frames come in batches of 2,000. No more follow once the conformers that are still unknown hold an estimated 5% of the population or less, or after 10,000 frames. Minima with the same arrangement of the heavy atoms are one conformer, whatever the directions of their O–H, N–H and S–H bonds. Mirror images are one conformer, too. A batch takes about 14 CPU minutes for molecules with 7 to 12 torsions if tblite is installed. Without it, xTB has to start for every gradient, which is several times slower.
 
 **Results.** `explicit.sdf` lists the conformers from most to least populated, with `population`, `error`, the energy in the model of the search (`relative_kcal_mol`) and the weight that this model gave them (`implicit_weight`). `geometry` says where a conformer comes from: `search`, or `simulation` if the search did not have it. In `explicit.json`, `covered` is the population that the search already had, and `unseen` lists its conformers that no frame reached.
 
-If the search used ORCA without GFN2, the frames are not optimized. Then every state (see below) with at least 0.1% counts as a conformer. If the search had none in this state, the geometry is a typical frame with bonds and angles relaxed.
+`--frames N` (or `"frames": N`) limits the number of frames that are optimized. This matters for large molecules, whose GFN2 optimizations take minutes. With 0, no frame is optimized.
+
+If the search used ORCA without GFN2, or with `--frames 0`, every state (see below) with at least 0.1% counts as a conformer. If the search had none in this state, the geometry is a typical frame with bonds and angles relaxed.
 
 **Convergence.** Look at these numbers in `explicit.json`. The search repeats them in `summary.json`. They refer to states, which are combinations of torsion wells of the heavy atoms and rings. The wells come from the simulation itself. A well that holds less than 0.5% of a torsion is not resolved and belongs to its neighbour. Symmetry-equivalent and mirror-image combinations count as one.
 
@@ -37,9 +39,32 @@ If the search used ORCA without GFN2, the frames are not optimized. Then every s
 
 To continue a run, repeat the command with a longer time. The first 20% of the simulation are not used.
 
-**Limits.** The populations are those of GAFF2 in this solvent. At 298 K, GAFF2 gives a density within 3% of experiment for seven of the ten organic solvents, but 8 to 9% too low for methanol, dichloromethane and acetonitrile. A flexible molecule can have hundreds of conformers, so that each one has a small population with a large relative error. The optimized frames do not contain all of the rare ones. Neutral molecules with H, C, N, O, F, P, S, Cl, Br and I only.
+**Limits.** The populations are those of GAFF2 in this solvent. At 298 K, GAFF2 gives a density within 3% of experiment for seven of the ten organic solvents, but 8 to 9% too low for methanol, dichloromethane and acetonitrile. A flexible molecule can have hundreds of conformers, so that each one has a small population with a large relative error. The optimized frames do not contain all of the rare ones. `missing` estimates their total population. Neutral molecules with H, C, N, O, F, P, S, Cl, Br and I only, apart from metal complexes with a topology.
 
 **Checks.** Ethylene glycol in water is 65.3 ± 1.1% gauche after 8 ns of this simulation. In 27 ordinary simulations of 6 ns each, it is 65.3 ± 2.6%. For triethylene glycol in water, two independent runs of 8 ns found 461 states, whose populations differ by at most 0.8 percentage points. The correlation is 0.95 for those above 0.5%.
+
+### Metal complexes in explicit solvent
+
+A complex needs an AMBER topology of the solute alone, because GAFF2 has no parameters for metals. The `pyconsolv` command writes one as `MCPB_setup/LIG_dry.prmtop`. Pass it with `--topology`, or as `topology` in the JSON file together with `xyz` in place of `sdf`:
+
+```json
+{
+  "xyz": "runs/complex/search.xyz",
+  "topology": "MCPB_setup/LIG_dry.prmtop",
+  "solvent": "chloroform",
+  "nanoseconds": 10,
+  "workers": 16,
+  "python": "/path/to/python-with-openmm"
+}
+```
+
+The atoms of the two files can be in a different order. They are matched by their bonds, and equivalent donors by the angles at the metal. The run stops if the bonds or the charge differ, or if the topology fits none of the conformers at the metal.
+
+- **The topology knows one arrangement of the donors.** Metals with two, three, five or more than six donors can have conformers with several. The angles at the donor atoms can differ, too, for example Mo–O–S for a triflate. The topology has stiff terms for all of them. The simulation therefore starts only from structures whose angles at the metal and at its donors agree with the topology within 35°. All other conformers are listed under `misfits` in `explicit.json`. Their populations are not known, and a population of zero says nothing about them. To include them, make a topology for each arrangement and simulate each on its own. The populations of the two simulations cannot be compared.
+- The topology keeps the metal bound to its donors. AMBER topologies from MCPB.py have no torsion terms at the metal, so nothing would keep an alkylidene in its syn or anti form. The simulation lets such a ligand turn as far as it does in the conformers of the search and, where these are equivalent, in their mirror images. Beyond that, a harmonic term of 130 kJ/mol/rad² holds it, about as stiff as the double bond. With a single conformer, the ligand stays near its angle there.
+- **The topology favours the conformer that it was made from.** Lengths, angles and force constants at the metal come from one optimized geometry. If ligands bend differently at the metal in another conformer, the simulation makes it too rare. For a rigid site, such as a phenanthroline complex, this hardly matters. For a flexible one, treat the populations as rough.
+- Equivalent atoms get the mean of their charges. The pipeline fits charges to one conformer, where the three methyl groups of a *tert*-butyl group, for example, can differ by 0.17 e. Donors keep their own charges, because each has its own place at the metal. `charge_change` in `explicit/job.json` is the largest change.
+- Only neutral complexes are supported.
 
 ## Short trajectories from packed boxes
 

@@ -2,12 +2,12 @@
 
 import numpy as np
 from rdkit import Chem
-from rdkit.Chem import AllChem, rdMolTransforms
+from rdkit.Chem import AllChem, rdDistGeom, rdMolTransforms
 from rdkit.Chem.EnumerateStereoisomers import EnumerateStereoisomers, StereoEnumerationOptions
 
 from PyConSolv.sampling.molecule import System, TARGETS, wrap, embed
 from .identity import Identity, DistanceIndex, _odd
-from .optimizer import straight_chains
+from .optimizer import Internal, straight_chains
 
 PLANAR, EVERY_60 = np.array([0.0, np.pi]), np.arange(-2, 4) * np.pi / 3
 AMIDE = Chem.MolFromSmarts("[NX3]-!@[CX3]=[O,S]")
@@ -128,7 +128,7 @@ def load_molecule(options):
     if not any(a.GetAtomicNum() == 6 for a in mol.GetAtoms()) or any(
         a.GetAtomicNum() not in allowed for a in mol.GetAtoms()
     ):
-        raise ValueError("This search supports organic molecules only")
+        raise ValueError("This search supports organic molecules only. Metal complexes need --xyz")
     # No reliable axial stereochemistry perception or inversion test in this workflow.
     if crowded_biaryl(mol):
         raise ValueError("Biaryls with three or more ortho substituents require separate stereo handling")
@@ -154,8 +154,22 @@ def load_molecule(options):
 class Organic(System):
     """Add OH, SH and NH2 rotors and those across triple bonds, and verify the stereochemistry."""
 
+    most_orders = 2048  # equivalent numberings that the search keeps for each structure
+    arms = []  # free donor atoms that could bind to a metal, only in complexes
+    patience = 100  # evaluations after which an optimization is given up
+    adapts = False  # does a search start with an optimization of the input, to take over its shape?
+    vague = False  # can the force field leave slightly different geometries of one conformer?
+    watched = False  # do optimizations end early if they will find nothing new?
+    persistence = 2  # a search that finds nothing more ends at this multiple of its last discovery
+    steps = 300  # of the force field to clean up proposals that keep their torsions
+    sphere_freedom = 0  # ligands that can change their place around a metal
+    folds = []  # flat chelate rings as parts for `crank`
+    ligands = []  # those that can move around a metal, see Complex.rearranged
+    caps = {}  # symmetric groups whose orientation does not matter
+
     def __init__(self, mol):
         super().__init__(mol)
+        self.source, self._internal = mol, None
         self.input_xyz = mol.GetConformer().GetPositions() if mol.GetNumConformers() else None
         self.elements = [a.GetSymbol() for a in mol.GetAtoms()]
         self.identity_atoms = [
@@ -180,11 +194,9 @@ class Organic(System):
             h, c = sorted(a.GetNeighbors(), key=lambda n: n.GetAtomicNum())
             if h.GetAtomicNum() != 1:
                 continue
-            refs = [
-                b for b in c.GetNeighbors() if b.GetIdx() != a.GetIdx() and b.GetAtomicNum() > 1
-            ]
-            if refs and not a.GetIsAromatic():
-                self.q.append((refs[0].GetIdx(), c.GetIdx(), a.GetIdx(), h.GetIdx()))
+            beside = self._beside(c.GetIdx(), a.GetIdx())
+            if beside is not None and not a.GetIsAromatic():
+                self.q.append((beside, c.GetIdx(), a.GetIdx(), h.GetIdx()))
         # Exchanging two equivalent branches of an atom, such as the methyl groups of an isopropyl
         # group, gives another structure with the same torsions. These atoms, with all neighbours:
         self.hands, rank = {}, list(Chem.CanonicalRankAtoms(self.mol, breakTies=False))
@@ -210,6 +222,11 @@ class Organic(System):
             if freedom:
                 self.marks += [tuple(np.roll(atoms, -i)[:4].tolist()) for i in range(len(atoms))]
         self._add_cranks()
+
+    def _beside(self, centre, other):
+        """Heavy atom that defines the torsion about the bond between centre and other, or None."""
+        near = [n.GetIdx() for n in self.mol.GetAtomWithIdx(centre).GetNeighbors()]
+        return next((n for n in near if n != other and self.heavy[n]), None)
 
     def _ideal(self, rotor):
         """Angles near which the minima of a torsion are expected."""
@@ -244,17 +261,12 @@ class Organic(System):
     def _add_axes(self):
         """Rotors between the two ends of a straight chain, such as in but-2-yne-1,4-diol."""
         self.beyond = {}  # such a rotor -> the atoms that it turns
-        near = [[n.GetIdx() for n in a.GetNeighbors()] for a in self.mol.GetAtoms()]
         for chain in straight_chains(self.mol):
             first, last = chain[0], chain[-1]
             if self.mol.GetBondBetweenAtoms(*chain[:2]).IsInRing():
                 continue
-            ends = [
-                [i for i in near[end] if i != inner and self.heavy[i]]
-                for end, inner in ((first, chain[1]), (last, chain[-2]))
-            ]
-            if all(ends):
-                rotor = (ends[0][0], first, last, ends[1][0])
+            rotor = (self._beside(first, chain[1]), first, last, self._beside(last, chain[-2]))
+            if None not in rotor:
                 cut = Chem.RWMol(self.mol)
                 cut.RemoveBond(chain[-2], last)
                 self.q.append(rotor)
@@ -273,6 +285,33 @@ class Organic(System):
                 rdMolTransforms.SetDihedralRad(conformer, *quartet, angle)
         return conformer.GetPositions()
 
+    def embed(self, seed, tries=10):
+        """Random structure, or None."""
+        return embed(self.mol, seed, tries=tries)
+
+    def curvature(self, x):
+        """Force field for a starting Hessian at x."""
+        mol = self.at(x)
+        field = self.field(mol)
+        field.molecule = mol  # the force field does not keep it alive
+        return field
+
+    def bounds(self):
+        """Molecule and distance bounds to embed it with."""
+        mol = Chem.Mol(self.mol)
+        mol.RemoveAllConformers()
+        return mol, rdDistGeom.GetMoleculeBoundsMatrix(mol)
+
+    def oriented(self, x):
+        """An embedded structure with the right handedness, or None."""
+        return x
+
+    def internal(self, x):
+        """Internal coordinates for an optimization that starts at x."""
+        if self._internal is None:
+            self._internal = Internal(self.mol)
+        return self._internal
+
     def _add_cranks(self):
         """Parts of large rings that can turn about the line through two atoms of the ring.
 
@@ -281,6 +320,18 @@ class Organic(System):
         atoms on the line its two neighbours in the ring and all atoms attached to it from outside.
         """
         self.cranks, rings = [], self.mol.GetRingInfo()
+        for atoms, bonds in zip(rings.AtomRings(), rings.BondRings()):
+            if len(atoms) < 8 or not self._pucker(atoms, bonds):
+                continue
+            for length in range(1, len(atoms) // 2):
+                for start in range(len(atoms)):
+                    self.cranks += self._part(np.roll(atoms, -start).tolist(), length)
+
+    def _part(self, ring, length):
+        """This number of atoms after the first one of a ring as a part for `crank`.
+
+        The list is empty if another ring ties the moving groups to the rest.
+        """
         near = [{n.GetIdx() for n in a.GetNeighbors()} for a in self.mol.GetAtoms()]
 
         def connected(start, removed):
@@ -291,21 +342,16 @@ class Organic(System):
                 fresh += new
             return found
 
-        for atoms, bonds in zip(rings.AtomRings(), rings.BondRings()):
-            if len(atoms) < 8 or not self._pucker(atoms, bonds):
-                continue
-            for length in range(1, len(atoms) // 2):
-                for start in range(len(atoms)):
-                    i, *others = np.roll(atoms, -start).tolist()
-                    inside, j, outside = others[:length], others[length], others[length + 1 :]
-                    ends = []
-                    for end, first, second in ((i, inside[0], outside[-1]), (j, inside[-1], outside[0])):
-                        attached = connected(near[end] - {first, second}, {end})
-                        ends.append((end, first, second, sorted(attached)))
-                    moving = connected(inside[:1], {i, j})
-                    # Another ring can tie these groups to each other.
-                    if not moving & set(outside) and not any(set(atoms) & set(e[3]) for e in ends):
-                        self.cranks.append((inside, sorted(moving), outside, ends))
+        i, *others = ring
+        inside, j, outside = others[:length], others[length], others[length + 1 :]
+        ends = []
+        for end, first, second in ((i, inside[0], outside[-1]), (j, inside[-1], outside[0])):
+            attached = connected(near[end] - {first, second}, {end})
+            ends.append((end, first, second, sorted(attached)))
+        moving = connected(inside[:1], {i, j})
+        if moving & set(outside) or any(set(ring) & set(e[3]) for e in ends):
+            return []
+        return [(inside, sorted(moving), outside, ends)]
 
     def crank(self, x, part, angle=None, noise=0.0):
         """Turn a part of a ring by an angle or, without one, to the other side of the ring.
@@ -335,11 +381,29 @@ class Organic(System):
                 y[attached] = y[corner[0]] + (x[attached] - x[corner[0]]) @ old.T @ new
         return y
 
+    @property
+    def compared(self):
+        """Atoms that the fingerprint depends on."""
+        return {i for quartet in self.q + self.marks for i in quartet}
+
+    @property
+    def even(self):
+        """Which entries of the fingerprint does a reflection leave as they are?"""
+        return np.zeros(len(self.q) + len(self.marks), dtype=bool)
+
     def fingerprint(self, x):
         """All torsions, followed by the angles that tell apart structures with equal torsions."""
         conformer = self.at(x).GetConformer()
         angle = rdMolTransforms.GetDihedralRad
         return np.array([angle(conformer, *quartet) for quartet in self.q + self.marks])
+
+    def orientations(self, room=0.0):
+        """Torsions that a simulation has to hold, apart from double bonds between nonmetals."""
+        return []
+
+    def renumbered(self, x, orders):
+        """Fingerprints of a structure whose atoms are taken in several orders."""
+        return np.array([self.fingerprint(x[order]) for order in orders])
 
     def _add_flips(self, rank):
         """Bonds that do not rotate freely, but where half a turn gives another conformer.
@@ -391,14 +455,15 @@ class Organic(System):
             elif not hydrogens and not all(b.IsInRing() for b in a.GetBonds()):
                 self.invertible.append((i, *(n.GetIdx() for n in heavy)))
             elif len(hydrogens) == 2:
-                refs = [b for b in heavy[0].GetNeighbors() if b.GetIdx() != i]
-                refs = [b.GetIdx() for b in refs if b.GetAtomicNum() > 1]
                 near = [heavy[0].GetIdx(), *hydrogens]
-                if refs and self.mol.GetBondBetweenAtoms(i, near[0]).GetIsConjugated():
+                beside = self._beside(near[0], i)
+                if beside is None:
+                    continue
+                if self.mol.GetBondBetweenAtoms(i, near[0]).GetIsConjugated():
                     self.invertible.append((i, *near))
-                    self.wagging.append((refs[0], near[0], i, hydrogens[0]))
-                elif refs:
-                    self.q.append((refs[0], near[0], i, hydrogens[0]))
+                    self.wagging.append((beside, near[0], i, hydrogens[0]))
+                else:
+                    self.q.append((beside, near[0], i, hydrogens[0]))
                     self.hands[i] = near
 
     def invert(self, x, centre):
@@ -462,9 +527,12 @@ class Organic(System):
             return issue
         # Reject covalent-scale contacts at previously unbonded atom pairs.
         d = np.linalg.norm(x[self.i] - x[self.j], axis=1)
-        if np.any((d < 1.15 * self.length) & ~self.bond):
+        if np.any((d < 1.15 * self.length) & self._unbonded()):
             return "new_bond"
         return ""
+
+    def _unbonded(self):
+        return ~self.bond
 
 
 class Numberings:
@@ -477,7 +545,7 @@ class Numberings:
 
     def __init__(self, system, identity):
         self.system, self.hands = system, system.hands
-        used = sorted({i for quartet in system.q + system.marks for i in quartet})
+        used = sorted(system.compared)
         ends = {n for near in self.hands.values() for n in near if system.heavy[n]}
         place = {centre: k for k, centre in enumerate(self.hands)}
         self.orders, self.exchanges, flips, images, seen = [], [], [], [], set()
@@ -491,12 +559,18 @@ class Numberings:
             if key not in seen and all(f == (sign < 0) for f in flip):
                 seen.add(key)
                 self.orders.append((order, sign))
+        if len(self.orders) > system.most_orders:
+            # A structure in one of the other numberings is not recognized before its optimization.
+            same = [sign > 0 and (order == np.arange(len(order))).all() for order, sign in self.orders]
+            others = np.random.default_rng(0).permutation(np.flatnonzero(~np.array(same)))
+            chosen = [same.index(True), *sorted(others[: system.most_orders - 1])]
+            self.orders = [self.orders[i] for i in chosen]
         self.flips, self.images = np.array(flips, bool), np.array(images, int)
         # A numbering and its mirror image share their angles, except for the sign.
         distinct = {order.tobytes(): order for order, _ in self.orders}
         self.distinct, place = list(distinct.values()), {key: k for k, key in enumerate(distinct)}
         self.which = [place[order.tobytes()] for order, _ in self.orders]
-        self.signs = np.array([[float(sign)] for _, sign in self.orders])
+        self.signs = np.where(system.even, 1.0, [[float(sign)] for _, sign in self.orders])
 
     def canonical(self, x):
         x = np.asarray(x, dtype=float)
@@ -514,8 +588,7 @@ class Numberings:
 
     def fingerprints(self, x):
         """Fingerprints of a canonical structure in all equivalent numberings."""
-        angles = [self.system.fingerprint(np.asarray(x)[order]) for order in self.distinct]
-        return self.signs * np.array(angles)[self.which]
+        return self.signs * self.system.renumbered(np.asarray(x), self.distinct)[self.which]
 
 
 def grouped(records, identity):
@@ -602,7 +675,7 @@ def proposals(system, identity, options, cached):
             kind, x = "external", supplied[i - offset]
         elif not archive or not system.q or options.policy == "etkdg" or rng.random() < fraction:
             kind = "etkdg"
-            x = embed(system.mol, int(rng.integers(1, 2**31 - 1)), tries=10)
+            x = system.embed(int(rng.integers(1, 2**31 - 1)))
         else:
             u, v = rng.random(2)
             parent = choose_parent(archive, u, v, options.policy)

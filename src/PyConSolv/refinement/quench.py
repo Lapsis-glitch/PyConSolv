@@ -34,6 +34,7 @@ def heavy_rule(identity, heavy):
         for maps in (identity._proper, identity._improper)
     )
     rule._maps = np.unique(np.concatenate([rule._proper, rule._improper]), axis=0)
+    rule.exchanges = [new[pairs[np.isin(pairs, place).all(axis=1)]] for pairs in identity.exchanges]
     rule._xh = identity._xh[:0]
     pyramids = new[identity._pyramids]
     rule._pyramids = pyramids[(pyramids >= 0).all(axis=1)]
@@ -65,11 +66,9 @@ def sample(x, count, discard=0.2, blocks=5):
 
 def _minimum(x):
     """Minimum that a geometry leads to. Runs in a worker."""
-    first = explore._energy(x)
-    if first is None or "crash" in first:
-        return dict(evaluations=1)
-    end = explore._relax((x, first["energy"], first["gradient"]))
-    return dict(end, evaluations=end["evaluations"] + 1)
+    end = explore._minimum(x)
+    good = "x" in end and "issue" not in end  # not another compound
+    return end if good else dict(evaluations=end["evaluations"])
 
 
 def _minimum_of_frame(x):
@@ -84,7 +83,7 @@ def minima(system, geometries, info, workers, timeout, frames=True):
     Also the number of evaluations. Without energy and x, the optimization failed.
     """
     with ProcessPoolExecutor(
-        workers, initializer=explore._start, initargs=(system.mol, info, timeout)
+        workers, initializer=explore._start, initargs=(system, info, timeout)
     ) as pool:
         work = _minimum_of_frame if frames else _minimum
         return list(pool.map(work, geometries, chunksize=4))
@@ -149,12 +148,13 @@ class Census:
         return float(single / max(1, count.sum()))
 
 
-def survey(system, search, x, method, discard=0.2, blocks=5):
+def survey(system, search, x, method, discard=0.2, blocks=5, most=None):
     """Optimize batches of frames until few conformers are missing.
 
     Returns the census and the block of each frame. Those of the first group come first.
     """
-    frames, step = sample(x, MOST, discard, blocks), MOST // BATCH
+    most = MOST if most is None else most
+    frames, step = sample(x, most, discard, blocks), max(1, most // BATCH)
     census, block = Census(search), []
     for k in range(min(step, frames.shape[1])):
         part = frames[:, k::step]
@@ -171,7 +171,7 @@ def quench(system, identity, x, conformers, method, *, temperature=298.15, block
     """Count the conformers that the frames x of a simulation lead to.
 
     x has the shape (groups, frames, copies, atoms, 3). method holds the arguments info, workers and
-    timeout of minima(). conformers are minima of this method, dicts with id, energy (kcal/mol) and
+    timeout of minima(), and most for the largest number of frames. conformers are minima of this method, dicts with id, energy (kcal/mol) and
     x. Geometries with the same arrangement of the heavy atoms are one conformer here. The lowest
     one of the search represents it or, if the search had none, the lowest minimum of a frame.
     """
@@ -183,7 +183,9 @@ def quench(system, identity, x, conformers, method, *, temperature=298.15, block
     weight = copies * np.exp(-(energy - energy.min()) / (0.0019872 * temperature))
     weight /= weight.sum()
 
-    census, block = survey(system, search, x, method, blocks=blocks)
+    method = dict(method)
+    most = method.pop("most", None)
+    census, block = survey(system, search, x, method, blocks=blocks, most=most)
     # The number of the lowest one in the search, or a larger number for a new conformer
     key = [
         min(same, key=search.energy.__getitem__) if same else size + k

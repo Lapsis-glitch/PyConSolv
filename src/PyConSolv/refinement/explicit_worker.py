@@ -27,6 +27,7 @@ from openmm import app, unit
 GAS_CONSTANT = 8.31446261815324e-3
 CUTOFF, SWITCH = 0.9, 0.8
 HOLD = 200.0  # restraint of the central atom of each copy, kJ/mol/nm^2
+STIFF = 130.0  # for torsions that must not change, kJ/mol/rad^2, about that of a metal-carbon double bond
 HYDROGEN_MASS = 3.0  # allows steps of 4 fs with constrained bonds to hydrogen
 OVERLAP = 0.20  # solvent molecules closer than this to a solute atom are removed
 DALTON_PER_NM3 = 1.66053907e-3  # in g/mL
@@ -98,12 +99,14 @@ def tip3p():
 # Systems -------------------------------------------------------------------------------------
 
 
-def compose(solute, copies, solvent, count, box, rigid=()):
+def compose(solute, copies, solvent, count, box, rigid=(), held=()):
     """System of `copies` solutes followed by `count` solvent molecules.
 
     Copy c is scaled through the global parameters q{c} = sqrt(level) and e{c} = level and the
     per-torsion value `level`. Torsions about the `rigid` bonds are never scaled, so that double
-    bonds keep their configuration.
+    bonds keep their configuration. Every entry of `held` has four atoms, an angle and a width in
+    radians, and the number of equivalent orientations in a full turn. This torsion stays near the
+    angle or an equivalent one, without any force within the width.
     """
     system = mm.System()
     system.setDefaultPeriodicBoxVectors(*np.diag(box))
@@ -156,9 +159,21 @@ def compose(solute, copies, solvent, count, box, rigid=()):
     anchor.addGlobalParameter("hold", HOLD)
     for name in ("x0", "y0", "z0"):
         anchor.addPerParticleParameter(name)
+    kept = mm.CustomTorsionForce(
+        f"0.5*{STIFF}*max(0,turn-room)^2;turn=min(off,period-off);"
+        "off=away-period*floor(away/period);away=abs(theta-wanted)"
+    )
+    for name in ("wanted", "room", "period"):
+        kept.addPerTorsionParameter(name)
+    for c in range(copies):
+        for *atoms, wanted, room, fold in held:
+            atoms = [c * len(solute["mass"]) + a for a in atoms]
+            kept.addTorsion(*atoms, [wanted, room, 2 * np.pi / fold])
     forces = dict(
         nonbonded=nonbonded, scaled=scaled, anchor=anchor, bond=bond, angle=angle, fixed=fixed
     )
+    if held:
+        forces["kept"] = kept
     for group, force in enumerate(forces.values()):
         force.setForceGroup(group)
         system.addForce(force)
@@ -305,7 +320,9 @@ def equilibrate(solute, solvent, geometry, job, starts, properties):
     )
     bulk = insert(x, bulk, box)
     count, atoms = len(bulk), len(solute["mass"])
-    system, forces, owner = compose(solute, copies, solvent, count, box, job["rigid"])
+    system, forces, owner = compose(
+        solute, copies, solvent, count, box, job["rigid"], job["held"]
+    )
     for c, a in enumerate(anchors):
         forces["anchor"].addParticle(c * atoms + job["anchor"], a)
     barostat = mm.MonteCarloBarostat(1.01325, job["temperature"], 25)
@@ -383,14 +400,37 @@ def exchange(run, solute, x, slot, ladder, job, rng, first, tally):
     return levels
 
 
-def closest(x, box):
-    """Smallest distance between atoms of different copies."""
-    best = np.inf
-    for shift in range(1, len(x) // 2 + 1):  # every pair of copies once or twice
-        d = x[:, :, None] - np.roll(x, shift, axis=0)[:, None]
-        d -= np.round(d / box) * box
-        best = min(best, (d**2).sum(-1).min())
-    return np.sqrt(best) if np.isfinite(best) else box.min()
+def apart(a, b, box):
+    """All distances between two sets of points in a periodic box."""
+    d = a[:, None] - b
+    d -= np.round(d / box) * box
+    return np.sqrt((d**2).sum(-1))
+
+
+def closest(x, anchors, box, enough=1.0):
+    """Smallest distance between atoms of different copies, or a lower limit for it above enough.
+
+    Each copy lies in a sphere around its anchor. Only atoms close to the sphere of another copy are
+    compared, because the distances between all atoms of large solutes take longer than the dynamics.
+    """
+    i, j = np.triu_indices(len(x), 1)
+    if not len(i):
+        return box.min()
+    reach = np.linalg.norm(x - anchors[:, None], axis=-1).max(axis=1)
+    limit = apart(anchors, anchors, box)[i, j] - reach[i] - reach[j]
+    if limit.min() >= enough:
+        return limit.min()
+    best = enough
+    for k in np.argsort(limit):
+        if limit[k] >= best:
+            break
+        a, b = (
+            x[one][apart(x[one], anchors[[other]], box)[:, 0] < reach[other] + best]
+            for one, other in ((i[k], j[k]), (j[k], i[k]))
+        )
+        if len(a) and len(b):
+            best = min(best, apart(a, b, box).min())
+    return best
 
 
 def abandoned():
@@ -403,7 +443,7 @@ def produce(root, solute, solvent, job, state, properties):
     copies, atoms, ladder = len(state["slot"]), len(solute["mass"]), np.array(job["ladder"])
     cold = int((ladder == 1).sum())
     system, forces, owner = compose(
-        solute, copies, solvent, state["molecules"], state["box"], job["rigid"]
+        solute, copies, solvent, state["molecules"], state["box"], job["rigid"], job["held"]
     )
     # The correction for cut-off dispersion only shifts the energy at constant volume.
     forces["nonbonded"].setUseDispersionCorrection(False)
@@ -415,7 +455,7 @@ def produce(root, solute, solvent, job, state, properties):
     run.context.setVelocities(state["v"])
     rng, slot = np.random.default_rng([job["seed"], 3, done]), state["slot"].copy()
     run.apply(ladder[slot])
-    frames, edge = job["frames"], (state["box"] / job["lattice"]).min()
+    frames = job["frames"]
     for block in range(done, job["blocks"]):
         clock = time.perf_counter()
         kept = np.zeros((frames, copies // len(ladder) * cold, atoms, 3), dtype=np.float32)
@@ -428,10 +468,7 @@ def produce(root, solute, solvent, job, state, properties):
             x = run.positions()[: copies * atoms].reshape(copies, atoms, 3)
             if not np.isfinite(x).all():
                 raise RuntimeError("The simulation became unstable")
-            reach = np.linalg.norm(x - state["anchors"][:, None], axis=-1).max(axis=1)
-            gap[k] = edge - np.sort(reach)[-2:].sum()  # a lower limit
-            if gap[k] < 1.0:
-                gap[k] = closest(x, state["box"])
+            gap[k] = closest(x, state["anchors"], state["box"])
             slots[k] = slot
             order = np.argsort(slot + len(ladder) * (np.arange(copies) // len(ladder)))
             chosen = order.reshape(-1, len(ladder))[:, :cold].ravel()

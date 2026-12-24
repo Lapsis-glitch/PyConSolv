@@ -5,57 +5,88 @@ quasi-Newton optimizer therefore needs far fewer gradients in these coordinates 
 ones. Everything here is in atomic units.
 """
 
+from itertools import combinations
+
 import numpy as np
 from rdkit import Chem
 from scipy.linalg import cho_factor, cho_solve, eigh
 
 # Starting force constants: bonds, angles, torsions (total per bond), straight bends, positions.
 STRETCH, BEND, TWIST, STRAIGHT, POSITION = 0.45, 0.16, 0.021, 0.1, 0.05
+SPAN = 0.05  # distances between the neighbours of a metal, and volumes between their directions
+TOO_WIDE = -0.985  # cosine of 170 degrees, where torsions become useless
+OPPOSITE = -0.906  # neighbours of a metal at a larger angle than this cosine define no torsion
 SOFTEST = 1e-3  # lowest curvature assumed for a step
 SOFTEST_START = 2e-3  # and for a starting Hessian taken from elsewhere, about that of a torsion
 CLOSE = 0.01  # accuracy of the geometry after a step, relative to the step
 
 
 class Internal:
-    """Bonds, angles and torsions of a connected molecule, with their derivatives."""
+    """Bonds, angles and torsions of a connected molecule, with their derivatives.
 
-    def __init__(self, mol):
-        near, straight = _neighbours(mol), _straight(mol)
-        self.atoms = len(near)
+    hubs are atoms whose neighbours can lie opposite each other, such as metals. The distances
+    between these neighbours take the place of the angles. If the neighbours lie in a plane, only the
+    signed volumes between three of their directions tell how they move out of it. Torsions need two
+    neighbours that are far from opposite in the reference structure. straight adds atoms to those
+    with a linear hybridization, and contacts are further pairs of atoms whose distance matters.
+    """
+
+    def __init__(self, mol, hubs=(), reference=None, straight=(), contacts=()):
+        near, straight = _neighbours(mol), _straight(mol) | set(straight)
+        self.atoms, self.mol, self.hubs, self.straight = len(near), mol, hubs, straight
+        self.contacts = [(int(i), int(j)) for i, j in contacts]
         bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()]
+        spans = [
+            (i, k)
+            for j in hubs
+            if j not in straight
+            for n, i in enumerate(near[j])
+            for k in near[j][n + 1 :]
+        ] + self.contacts
         angles = [
             (i, j, k)
             for j, around in enumerate(near)
-            if j not in straight
+            if j not in straight and j not in hubs
             for n, i in enumerate(around)
             for k in around[n + 1 :]
         ]
         # Each axis comes with its next atoms on the inside, which cannot define a torsion.
         axes = [(j, k, k, j) for j, k in bonds if j not in straight and k not in straight]
         self.bends = []  # previous atom, straight atom, next atom, end of the chain, side atom
-        for chain in straight_chains(mol):
+        for chain in straight_chains(mol, straight):
             first, last = chain[0], chain[-1]
             axes.append((first, last, chain[1], chain[-2]))  # around the whole straight part
             side = [(first, a) for a in near[first] if a != chain[1]]
             side += [(last, a) for a in near[last] if a != chain[-2]]
+            if hubs:  # a neighbour of a metal can continue the line
+                inside = {first: chain[1], last: chain[-2]}
+                side.sort(key=lambda s: abs(_cosine(reference, inside[s[0]], *s)))
             if side:
                 self.bends += [(*c, *side[0]) for c in zip(chain, chain[1:], chain[2:])]
         torsions, twist = [], []
         for j, k, after, before in axes:
             left, right = set(near[j]) - {after}, set(near[k]) - {before}
             new = [(i, j, k, m) for i in left for m in right if len({i, j, k, m}) == 4]
+            if j in hubs:
+                new = [t for t in new if _cosine(reference, *t[:3]) > OPPOSITE]
+            if k in hubs:
+                new = [t for t in new if _cosine(reference, *t[1:]) > OPPOSITE]
             torsions += new
             twist += [TWIST / len(new) for _ in new]
-        self.bonds = np.array(bonds, dtype=int).reshape(-1, 2)
+        self.bonds = np.array(bonds + spans, dtype=int).reshape(-1, 2)
         self.angles = np.array(angles, dtype=int).reshape(-1, 3)
         self.torsions = np.array(torsions, dtype=int).reshape(-1, 4)
+        corners = [(j, *three) for j in hubs for three in combinations(near[j], 3)]
+        self.corners = np.array(corners, dtype=int).reshape(-1, 4)
         self.constants = np.r_[
             np.full(len(bonds), STRETCH),
+            np.full(len(spans), SPAN),
             np.full(len(angles), BEND),
             twist,
             np.full(2 * len(self.bends), STRAIGHT),
+            np.full(len(corners), SPAN),
         ]
-        n = len(bonds) + len(angles)
+        n = len(self.bonds) + len(angles)
         self.turns = slice(n, n + len(torsions))
         # Without torsions nothing moves an atom out of a plane, for example in formaldehyde.
         self.whole = not torsions
@@ -65,6 +96,25 @@ class Internal:
     def __call__(self, x):
         """Values and derivatives of all coordinates."""
         return self.values(x), self.derivatives(x)
+
+    def renewed(self, x):
+        """Coordinates that suit x better, or None.
+
+        Ligands of a metal can become linear or move to opposite sides during an optimization.
+        Torsions with such an angle are undefined.
+        """
+        if not self.hubs or not len(self.torsions):
+            return None
+        i, j, k, m = self.torsions.T
+        opened = set()
+        for a, b, c in ((i, j, k), (m, k, j)):
+            cosine = (_unit(x[a] - x[b])[0] * _unit(x[c] - x[b])[0]).sum(1)
+            opened.update(b[cosine < TOO_WIDE].tolist())
+        if not opened:
+            return None
+        near = _neighbours(self.mol)
+        straight = {b for b in opened if len(near[b]) == 2}
+        return Internal(self.mol, self.hubs, x, self.straight | straight, self.contacts)
 
     def values(self, x):
         """Lengths, angles, torsions and the deviations of straight parts."""
@@ -78,7 +128,17 @@ class Internal:
         turn = np.arctan2((_cross(p, q) * _unit(axis)[0]).sum(1), (p * q).sum(1))
         parts = [lengths, np.arccos(np.clip(cosine, -1, 1)), turn]
         parts += [_straight_bend(x[list(bend)]) for bend in self.bends]
+        parts.append(self._volumes(x)[0])
         return np.concatenate([*parts, x.ravel()] if self.whole else parts)
+
+    def _volumes(self, x):
+        """Volumes between three directions at a hub, and their derivatives for the three atoms."""
+        hub, *ends = self.corners.T
+        (u, a), (v, b), (w, c) = (_unit(x[i] - x[hub]) for i in ends)
+        faces = _cross(v, w), _cross(w, u), _cross(u, v)
+        volume = (u * faces[0]).sum(1)[:, None]
+        slopes = [(f - volume * d) / r[:, None] for f, d, r in zip(faces, (u, v, w), (a, b, c))]
+        return volume[:, 0], slopes
 
     def derivatives(self, x):
         """One row per coordinate, one column per Cartesian component."""
@@ -117,6 +177,8 @@ class Internal:
             for column, atom in enumerate(bend):  # an atom can have two roles
                 out[start : start + 2, atom] += slope.reshape(2, 5, 3)[:, column]
             start += 2
+        slopes = self._volumes(x)[1]
+        add(self.corners, -sum(slopes), *slopes)
         out = out.reshape(len(out), 3 * self.atoms)
         if self.whole:
             out[start:] = np.eye(x.size)
@@ -152,6 +214,12 @@ def _cross(a, b):
     return np.stack([b * f - c * e, c * d - a * f, a * e - b * d], axis=1)
 
 
+def _cosine(x, i, j, k):
+    """Cosine of the angle at j."""
+    (u, v), _ = _unit(np.array([x[i] - x[j], x[k] - x[j]]))
+    return u @ v
+
+
 def _neighbours(mol):
     return [[n.GetIdx() for n in a.GetNeighbors()] for a in mol.GetAtoms()]
 
@@ -165,9 +233,9 @@ def _straight(mol):
     }
 
 
-def straight_chains(mol):
+def straight_chains(mol, straight=None):
     """Maximal chains of such atoms, each with the atoms at both ends."""
-    near, straight = _neighbours(mol), _straight(mol)
+    near, straight = _neighbours(mol), _straight(mol) if straight is None else straight
     chains, seen = [], set()
     for start in sorted(straight):
         if start in seen:
@@ -280,7 +348,16 @@ def first_gain(internal, x, energy, gradient, hessian=None, trust=1.0):
 
 
 def minimize(
-    internal, surface, x, first=None, hessian=None, *, gradient=5e-4, energy=1e-6, limit=100
+    internal,
+    surface,
+    x,
+    first=None,
+    hessian=None,
+    *,
+    gradient=5e-4,
+    energy=1e-6,
+    limit=100,
+    stop=None,
 ):
     """Minimize an energy surface. Returns geometry, energy and whether it converged.
 
@@ -288,11 +365,17 @@ def minimize(
     are known. `hessian` is an optional starting Hessian in internal coordinates. The convergence
     limits lie between the levels "tight" and "vtight" of xTB. On flexible molecules 95% of the
     energies end within 0.015 kcal/mol of the minimum.
+
+    `stop(x, energy, change)` can end the minimization before every step. It gets the energy change
+    that the next step promises. Any true answer is returned instead of the convergence.
     """
     hessian = np.diag(internal.constants) if hessian is None else hessian
     here, trust = Model(internal, x, *(first or surface(x))), 1.0
     for _ in range(limit - 1):
         step, predicted, size = here.step(hessian, trust)
+        answer = stop and stop(here.x, here.energy, predicted)
+        if answer:
+            return here.x, here.energy, answer
         y = here.moved(step)
         there = Model(internal, y, *surface(y))
         # Damped BFGS update, which keeps the Hessian positive
@@ -313,4 +396,9 @@ def minimize(
             here = there
             if abs(rise) < energy and np.linalg.norm(here.gradient) < gradient:
                 return here.x, here.energy, True
+            other = internal.renewed(here.x)
+            if other is not None:
+                hessian = starting_hessian(other, here.x, here.b.T @ hessian @ here.b)
+                internal, slope = other, here.gradient.reshape(-1, 3)
+                here = Model(internal, here.x, here.energy, slope)
     return here.x, here.energy, False

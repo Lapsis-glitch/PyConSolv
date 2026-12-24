@@ -1,6 +1,6 @@
 # Conformer search
 
-This experimental Linux/WSL workflow finds the low-energy conformers of one neutral organic molecule. It can search directly with GFN2-xTB in implicit solvent, refine with DFT, and measure how populated each conformer is in explicit solvent. Every energy model gets its own ranked ensemble. For metal complexes use the `pyconsolv` command.
+This experimental Linux/WSL workflow finds the low-energy conformers of one neutral organic molecule or of one [metal complex](#metal-complexes). It can search directly with GFN2-xTB in implicit solvent, refine with DFT, and measure how populated each conformer is in explicit solvent. Every energy model gets its own ranked ensemble.
 
 ## Start from a checkout
 
@@ -30,7 +30,7 @@ The search takes its energies and gradients from the [tblite](https://tblite.rea
 
 For 23 flexible molecules that were not used in development, this search found 97% of the known conformers within 3 kcal/mol. One default run of CREST 3.1.0 found 63%, with 2.7 times as many evaluations. [The results](m8-results.md) show how this depends on the molecule.
 
-`--explore CALLS` is the budget in xTB energy or gradient evaluations, the same unit in which CREST reports its cost. A force-field clean-up counts as one evaluation, because it takes about as long. The search stops earlier if its second half has found nothing new. The budget that a molecule needs depends on the number of its low conformers. The table lists the share of all known conformers within 3 kcal/mol that searches in water had found:
+`--explore CALLS` is the budget in xTB energy or gradient evaluations, the same unit in which CREST reports its cost. A force-field clean-up counts as one evaluation, because it takes about as long. The search stops earlier if its second half has found nothing new, or its last three quarters for a metal complex. The budget that a molecule needs depends on the number of its low conformers. The table lists the share of all known conformers within 3 kcal/mol that searches in water had found:
 
 | Molecule | Torsions | Conformers | 10,000 | 20,000 | 40,000 | 80,000 | 160,000 | 320,000 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -54,7 +54,7 @@ How it works: force-field conformers and moves of known GFN2 minima are cleaned 
 - **Clean-up.** Half of the GFN2 minima of a glycol in water disappear when MMFF94 relaxes them freely. Some proposals therefore keep their torsions within about 10°. They get more room only if a clash remains.
 - **Equivalent atoms.** All structures are numbered so that exchangeable branches, such as the methyl groups of an isopropyl group, are arranged in the same sense. Each conformer is compared in all its equivalent numberings and, for achiral molecules, with its mirror image.
 - **Forecast.** From the first gradient, the force-field Hessian and the starting energy the search predicts how much energy a structure will lose. It learns from the outcome of each optimization how far off such predictions are and what an optimization costs. A structure is optimized when it promises more new conformers per evaluation than further proposals would. Otherwise it waits and is judged again later.
-- **Optimizer.** It works in internal coordinates (bonds, angles and torsions), starts from the force-field Hessian and typically needs 7 to 20 gradients where xTB's own optimizer needs 20 to 60.
+- **Optimizer.** It works in internal coordinates (bonds, angles and torsions), starts from the force-field Hessian and typically needs 7 to 20 gradients where xTB's own optimizer needs 20 to 60. Metal complexes need more. Their optimizations therefore end early if the structure comes close to a known minimum or stays too high above the window.
 
 ## Populations in explicit solvent
 
@@ -66,6 +66,41 @@ python -m PyConSolv.ensemble --smiles OCCOCCOCCO --refine gfn2 --solvent water \
 ```
 
 The result is `explicit.sdf`. This needs AmberTools and OpenMM 8 and is only practical on a GPU. If OpenMM lives in another environment, name its interpreter with `--openmm-python`. See [populations in explicit solvent](refinement.md#populations-in-explicit-solvent) for the method, how to judge convergence, and the form for an existing SDF file.
+
+## Metal complexes
+
+```bash
+python -m PyConSolv.ensemble --xyz tests/Testfiles/complexes/HUJMUU.xyz --refine gfn2 \
+    --solvent dichloromethane --explore 10000 --workers 16 --output runs/schrock
+```
+
+This example is one of Schrock's molybdenum catalysts for olefin metathesis. `--xyz` takes one closed-shell complex with all hydrogen atoms, for example a DFT geometry. Add `--charge` for an ion. The program works out bonds, bond orders and donors from the distances and prints what each metal is bound to. Check this line before you wait for the search. The result is written as `search.sdf` and, for programs that do not read metals from SDF, as `search.xyz`.
+
+A comparison with CREST on nine held-out complexes is under way ([protocol](m9-protocol.md)).
+
+**What the search covers.** All ligands are as flexible as organic molecules. They also turn about their bonds to the metal, and chelate rings change their shape. A free donor atom, such as the oxygen atom of an amide, may bind to the metal as well. Labile metals and those with a number of donors other than four or six may rearrange. Labile are alkali and alkaline earth metals, Sc, Y, lanthanides, Cu, Ag, Zn, Cd, Hg, Ga, In, Tl, Sn, Pb and Bi. A few things stay as they are in the input:
+
+- all bonds to the metal,
+- the arrangement of four or six donors around any other metal, so cis or trans, fac or mer, Λ or Δ. The donors may bend, for example from a square toward a tetrahedron, as long as no two of them change places,
+- ligands with a double bond to the metal, such as a syn or anti alkylidene,
+- stereocentres. A donor atom is one too if it carries different groups, such as the nitrogen atom of a bound secondary amine or the sulfur atom of a thioether,
+- double bonds, for example of imines, and the axes of biaryls that are too crowded to turn.
+
+These are different compounds or isomers that rarely interconvert. To compare them, search each one with the same options and compare the energies in `search.json`. If optimizations end in such a compound, the program says how many and how stable they are. `changed.xyz` has the lowest structure of each kind. A warning appears if the input itself is not stable with GFN2. In parentheses it names what changed. `collapse` means that a donor falls into the metal while the energy drops without end. GFN2 has such holes for some metals, for example iron, and is then the wrong method for the complex.
+
+**What it does not cover.** Ligands bound through neighbouring atoms, such as alkenes, cyclopentadienyl and arenes, metal–metal bonds, and radicals or high-spin complexes. The program refuses such input, but it cannot recognize a high-spin complex with an even number of electrons. It also refuses a few complexes with so much symmetry that their equivalent atoms can be numbered in more than 150,000 ways, for example with many isopropyl groups. Several triphenylphosphines are no problem.
+
+**Which energies to trust.** GFN2 finds the structures. Its energies are less reliable for metals than for organic molecules, so add `--dft 10` to optimize the best ten with r²SCAN-3c.
+
+**In explicit solvent.** GAFF2 has no metals. `--explicit` therefore needs a finished AMBER topology of the complex without solvent, such as `MCPB_setup/LIG_dry.prmtop` from the `pyconsolv` command:
+
+```bash
+python -m PyConSolv.ensemble --xyz complex.xyz --refine gfn2 --solvent chloroform \
+    --explore 10000 --workers 16 --explicit 10 --topology MCPB_setup/LIG_dry.prmtop \
+    --output runs/complex
+```
+
+The order of the atoms in the two files can differ. [More on this step](refinement.md#metal-complexes-in-explicit-solvent).
 
 ## Force-field route with DFT
 
@@ -101,7 +136,7 @@ The last route is not identical to the M3 ranking experiment. That experiment re
 
 ## Input and sampling
 
-- Supply either `--smiles` or `--sdf` with a single 3D molecule. Supported elements are H, C, N, O, F, P, S, Cl, Br and I, subject to MMFF94 and backend coverage. The neutral closed-shell graph must be connected and fully specified for supported stereochemistry. Salts, radicals, unassigned stereocentres, ring cis/trans relations and E/Z bonds, stereocentres at trivalent phosphorus, isotopes, biaryls with three or more ortho substituents and cumulated double bonds are rejected. So are molecules with several diastereomers that RDKit cannot tell apart, for example with a stereocentre next to a 4-methylcyclohexylidene group. There is no general axial, helical or coordination stereo support.
+- Supply either `--smiles` or `--sdf` with a single 3D molecule, or `--xyz` with a metal complex. The following only applies to organic molecules. Supported elements are H, C, N, O, F, P, S, Cl, Br and I, subject to MMFF94 and backend coverage. The neutral closed-shell graph must be connected and fully specified for supported stereochemistry. Salts, radicals, unassigned stereocentres, ring cis/trans relations and E/Z bonds, stereocentres at trivalent phosphorus, isotopes, biaryls with three or more ortho substituents and cumulated double bonds are rejected. So are molecules with several diastereomers that RDKit cannot tell apart, for example with a stereocentre next to a 4-methylcyclohexylidene group. There is no general axial, helical or coordination stereo support.
 - Optionally pass `--proposals-sdf` with a file of externally generated candidate geometries. This allows proposals from a flow model or another generator without adding a model-training dependency. Supply 3D records with explicit H, identical atom ordering, connectivity and bond orders. Candidates count toward `--attempts`. A supplied initial SDF uses the first attempt. External candidates follow, and the remaining attempts use the configured policy. Use the exported SDF as the atom-order template.
 - With `--explore`, the geometry of an `--sdf` input is one of the first starts. The rest of this list describes the force-field route.
 - A SMILES run begins with seeded ETKDGv3. The default energy policy makes a staggered draw on the pinned initial minimum with probability 0.2, samples a uniformly chosen eligible parent with probability 0.2 and chooses by exp(−ΔE/0.75) with probability 0.6. Local moves use independent Gaussian increments with 60° standard deviation before wrapping. Only parents within 3 kcal/mol of the best observed MMFF energy are eligible. This window does not delete representatives or impose a hard cutoff on promotion.

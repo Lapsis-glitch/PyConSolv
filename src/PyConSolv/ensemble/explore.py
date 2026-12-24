@@ -17,6 +17,7 @@ Units: angstrom, kcal/mol, radians.
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
+from copy import copy
 from functools import partial
 import multiprocessing
 import os
@@ -26,12 +27,14 @@ import numpy as np
 from rdkit import Chem, DistanceGeometry
 from rdkit.Chem import rdDistGeom
 from scipy.spatial import cKDTree
+from scipy.spatial.distance import cdist
+from scipy.spatial.transform import Rotation
 from scipy.special import ndtri
 
-from PyConSolv.sampling.molecule import embed, wrap
+from PyConSolv.sampling.molecule import wrap
 from . import backends
 from .identity import DistanceIndex
-from .optimizer import Internal, first_gain, minimize, starting_hessian
+from .optimizer import first_gain, minimize, starting_hessian
 from .pairs import PairModel
 from .search import Numberings, Organic
 from .surface import BOHR, Crash, limit_threads, open_surface
@@ -50,7 +53,18 @@ PARENT_WINDOW = 6.0  # minima this far above the lowest one can still seed moves
 # Starts whose torsions all lie this close to a known minimum end up there again 19 times out of 20.
 SAME_BASIN = np.radians(25)
 SAME_START = np.radians(30)  # the same for an earlier start and what the force field made of it
+AGAIN = 0.05  # chance that such a start gives a new minimum after all
 LEFT = np.radians(40)  # a start with a torsion that changed by more has relaxed to other wells
+# Watched optimizations end where the structure is this close to a known minimum, as a share of the
+# RMSD that two equal conformers may have, and where the ends of groups such as CH3 are not further
+# apart than this, in Angstrom. For the same cost, searches made up from 133 recorded optimizations
+# of six complexes then found 3 to 7% more minima. Without the second condition they missed minima
+# that differ by the rotation of a methyl group.
+NEARBY, SAME_END = 0.5, 0.5
+# They also end if they stay too high. After a step that promises to lower the energy by p kcal/mol,
+# it fell by less than this factor times the square root of p in 99% of 4,900 recorded steps. None of
+# the 20 optimizations that this would have ended came down to the parent window.
+DEPTH = 30.0
 # A search that finds nothing more goes on with these limits reduced by the first factor, because
 # some minima lie closer together, but not below the second.
 CLOSER, CLOSEST = 0.6, 0.3
@@ -75,6 +89,8 @@ OPERATORS = {
     "kick_held": ("kick", HELD, 32),
     "contact_held": ("contact", HELD, 32),
     "ring_held": ("ring", HELD, 32),
+    "place": ("place", FREE, 64),
+    "place_held": ("place", HELD, 32),
 }
 
 _worker = {}
@@ -89,15 +105,15 @@ def _follow_parent():
     os._exit(1)
 
 
-def _start(mol, info, timeout):
+def _start(system, info, timeout):
     threading.Thread(target=_follow_parent, daemon=True).start()
     limit_threads()
     os.environ.update(backends.single_thread())  # for libraries that are loaded later
-    system = Organic(mol)
+    if not isinstance(system, Organic):  # a molecule
+        system = Organic(system)
     _worker.update(
         system=system,
-        contacts=Contacts(system.mol),
-        internal=Internal(system.mol),
+        contacts=Contacts(system),
         surface=lambda: open_surface(info, system.elements, timeout),
     )
 
@@ -111,13 +127,13 @@ def _settle(job, limit=np.inf):
     kind, start, drift = job
     system = _worker["system"]
     if kind == "embed":
-        start = embed(system.mol, start, tries=10)
+        start = system.embed(start)
     elif kind == "contact":
         start = _worker["contacts"].propose(np.random.default_rng(start))
     x = None if start is None else system.tidy(start)
     if drift is not FREE:
         for room in (drift, 2 * drift, 4 * drift):
-            x = None if x is None else system.tidy(x, room, steps=300)
+            x = None if x is None else system.tidy(x, room, steps=system.steps)
             if x is None or system.strain(x) <= limit:
                 break
     if x is None or system.validated(x):
@@ -136,9 +152,8 @@ def _hessian(x, h=0.003):
     Its error against GFN2 is 10 to 30%. It costs about a third of an xTB evaluation and saves two
     on average.
     """
-    system, internal, flat = _worker["system"], _worker["internal"], (x * BOHR).ravel()
-    mol = system.at(x * BOHR)  # a name of its own, as the force field does not keep it alive
-    field = system.field(mol)
+    system, flat = _worker["system"], (x * BOHR).ravel()
+    field = system.curvature(x * BOHR)
 
     def gradient(positions):
         field.CalcEnergy(positions)  # CalcGrad alone would use the distances of the last geometry
@@ -147,7 +162,7 @@ def _hessian(x, h=0.003):
     middle = gradient(flat.tolist())
     rows = [(gradient(p.tolist()) - middle) / h for p in flat + h * np.eye(flat.size)]
     cartesian = 0.5 * (np.array(rows) + np.transpose(rows)) * BOHR**2 / backends.HARTREE
-    return starting_hessian(internal, x, cartesian)
+    return starting_hessian(system.internal(x), x, cartesian)
 
 
 def _energy(x):
@@ -155,7 +170,8 @@ def _energy(x):
     x = np.asarray(x) / BOHR
     try:
         energy, gradient = _worker["surface"]()(x)
-        gain = first_gain(_worker["internal"], x, energy, gradient, _hessian(x))
+        internal = _worker["system"].internal(x)
+        gain = first_gain(internal, x, energy, gradient, _hessian(x))
     except Crash as error:
         return dict(crash=str(error))
     except (RuntimeError, ValueError, np.linalg.LinAlgError):
@@ -167,21 +183,109 @@ def _energy(x):
     )
 
 
-def _relax(job):
-    """xTB minimum and the evaluations spent on it, without a minimum if the optimization failed."""
+class Watch:
+    """Tells when an optimization will not find anything new.
+
+    It either approaches a known minimum, or it will end above the ceiling.
+    """
+
+    def __init__(self, identity, ceiling, minima):
+        self.identity, self.ceiling = copy(identity), ceiling
+        self.identity.rmsd = NEARBY * identity.rmsd
+        self.energies = np.array([m["energy"] for m in minima])
+        self.geometries = np.array([m["x"] for m in minima])
+        self.radii = np.array([self._radii(x) for x in self.geometries])
+        kept = np.array(identity._keep)
+        self.groups = {}  # position of an atom in `kept` -> all atoms of the symmetric group on it
+        for k, atom in enumerate(kept):
+            ends = list(identity._dropped.get(atom, ()))
+            if len(ends) > 2:
+                self.groups[k] = ends + [i for end in ends for i in identity._dropped.get(end, ())]
+
+    def _radii(self, x):
+        """Sorted distances from the centre. Their deviation is at most the RMSD of two structures."""
+        return np.sort(np.linalg.norm(self.identity._coords(x), axis=1))
+
+    def __call__(self, x, energy, change):
+        """What to note about an optimization that can end here, or None."""
+        x, energy = x * BOHR, energy * backends.HARTREE
+        room = DEPTH * np.sqrt(max(-change * backends.HARTREE, 0.0))
+        if energy - room > self.ceiling:
+            return dict(stopped="high", energy=energy)
+        above = energy - self.energies
+        near = np.flatnonzero((above > -0.1) & (above < room + 0.1))
+        if len(near):
+            apart = np.sqrt(((self.radii[near] - self._radii(x)) ** 2).mean(axis=1))
+            for j in near[apart <= self.identity.rmsd]:
+                if self._alike(self.geometries[j], x):
+                    return dict(stopped="known", energy=float(self.energies[j]), like=int(j))
+        return None
+
+    def _alike(self, known, x):
+        """Is x this close to a known minimum, with all symmetric groups in the same orientation?"""
+        rule, kept = self.identity, self.identity._keep
+        a, b = rule._coords(known), rule._coords(x)
+        known, x = known - known[kept].mean(axis=0), x - x[kept].mean(axis=0)
+        for maps, sign in ((rule._proper, 1.0), (rule._improper, -1.0)):
+            maps = rule._possible(a, b, maps)
+            for m in maps[rule._matches(sign * a, b[maps])]:
+                rotation, _ = Rotation.align_vectors(b[m], sign * a)
+                y = rotation.apply(sign * known)
+                if all(self._same_ends(y[g], x[self.groups[m[k]]]) for k, g in self.groups.items()):
+                    return True
+        return False
+
+    @staticmethod
+    def _same_ends(a, b):
+        return cdist(a, b).min(axis=1).max() <= SAME_END
+
+
+def _relax(job, watch=None):
+    """xTB minimum and the evaluations spent on it.
+
+    Without convergence there is no energy. If the minimum is another compound, `issue` tells why. If
+    the optimization has been ended, `stopped` does.
+    """
     x, energy, gradient = job
     system, surface, x = _worker["system"], _worker["surface"](), np.asarray(x) / BOHR
     first = energy / backends.HARTREE, np.asarray(gradient)
+
+    def stop(x, energy, change):
+        if system.collapsed(x * BOHR):
+            return dict(stopped="collapse")
+        return watch and watch(x, energy, change)
     try:
-        x, energy, converged = minimize(_worker["internal"], surface, x, first, _hessian(x))
+        x, energy, converged = minimize(
+            system.internal(x),
+            surface,
+            x,
+            first,
+            _hessian(x),
+            limit=system.patience,
+            stop=stop if system.watched else None,
+        )
     except Crash as error:
         return dict(evaluations=surface.evaluations, crash=str(error))
     except (RuntimeError, ValueError, np.linalg.LinAlgError):
         converged = False
     result = dict(evaluations=surface.evaluations)
-    if converged and not system.validated(x * BOHR):
+    if converged:
         result.update(energy=energy * backends.HARTREE, x=(x * BOHR).tolist())
+        if isinstance(converged, dict):
+            result.update(converged)
+        issue = system.validated(x * BOHR)
+        if issue:
+            result.update(issue=issue)
     return result
+
+
+def _minimum(x):
+    """Minimum that a geometry leads to, with all evaluations spent on it."""
+    first = _energy(x)
+    if first is None or "crash" in first:
+        return dict(first or {}, evaluations=1)
+    end = _relax((x, first["energy"], first["gradient"]))
+    return dict(end, evaluations=end["evaluations"] + 1)
 
 
 class Contacts:
@@ -189,13 +293,14 @@ class Contacts:
 
     Closing a hydrogen-bonded ring needs several torsions to change together, which moves of single
     torsions rarely achieve. Contacts are X-H...Y pairs or, without a donor, heavy atoms in contact.
+    In complexes, half of the proposals first bind a free donor atom to the metal.
     """
 
-    def __init__(self, mol):
-        self.mol = Chem.Mol(mol)
-        self.mol.RemoveAllConformers()
-        self.bounds = rdDistGeom.GetMoleculeBoundsMatrix(self.mol)
-        path = Chem.GetDistanceMatrix(self.mol)
+    def __init__(self, system):
+        self.system, mol = system, system.mol
+        self.mol, self.bounds = system.bounds()
+        self.loose = system.bounds(loose=True)[1] if system.sphere_freedom else None
+        path = Chem.GetDistanceMatrix(mol)
         atoms = [(a.GetIdx(), a.GetAtomicNum()) for a in mol.GetAtoms()]
         acceptors = [i for i, z in atoms if z in (7, 8, 9, 16)]
         donors = [i for i, z in atoms if z == 1 and self._polar(mol.GetAtomWithIdx(i))]
@@ -212,10 +317,13 @@ class Contacts:
 
     def propose(self, rng):
         """One embedded structure, or None if the contacts cannot be met together."""
-        bounds, used = self.bounds.copy(), set()
+        loose = self.loose is not None and rng.random() < 0.5
+        bounds, used = (self.loose if loose else self.bounds).copy(), set()
         wanted = 1 + int(rng.choice(3, p=(0.4, 0.4, 0.2)))
-        for k in rng.permutation(len(self.pairs)):
-            a, b, low, high = self.pairs[k]
+        pairs = [self.pairs[k] for k in rng.permutation(len(self.pairs))]
+        if self.system.arms and rng.random() < 0.5:
+            pairs = [self.system.arms[k] for k in rng.permutation(len(self.system.arms))] + pairs
+        for a, b, low, high in pairs:
             if a in used:
                 continue
             used.add(a)
@@ -231,11 +339,12 @@ class Contacts:
         params.useExpTorsionAnglePrefs = bool(rng.random() < 0.5)
         params.useRandomCoords = True
         params.maxIterations = 5
+        params.embedFragmentsSeparately = False
         params.SetBoundsMat(bounds)
         mol = Chem.Mol(self.mol)
         if rdDistGeom.EmbedMolecule(mol, params) < 0:
             return None
-        return mol.GetConformer().GetPositions()
+        return self.system.oriented(mol.GetConformer().GetPositions())
 
 
 # Search state in the calling process --------------------------------------------------------
@@ -470,12 +579,14 @@ class Explorer:
         self.numberings = Numberings(system, identity)
         self.rng = np.random.default_rng([seed, 88])
         self.minima, self.classical = Archive(identity), Archive(identity)
+        self.high = Archive(identity)  # ends of optimizations that were stopped far above the window
         self.relaxed = np.inf  # lowest strain so far
-        size = len(system.q) + len(system.marks)
+        size = len(system.even)
         self.queue = {FREE: Waiting(size), HELD: Waiting(size)}
         self._known = np.zeros((64, len(self.numberings.orders), len(system.q)))
         self.basins = Torus(size)  # fingerprints of the minima, for each equivalent numbering
         self.visited = {FREE: Torus(size), HELD: Torus(size)}  # proposals and what they gave
+        self.aside = []  # force-field minima that resemble another structure, for a smaller reach
         self.learned = []  # torsions, energy, and for starts the gain and the forecast to apply
         self.model, self.fitted = None, 0
         self.tried = []  # torsions proposed by the pair model
@@ -486,8 +597,11 @@ class Explorer:
         self.reach = 1.0  # factor for SAME_BASIN and SAME_START
         self.evaluations = self.relaxations = self.batches = self.optimizations = 0
         self.lost = dict(invalid=0, repeated=0, failed=0, known=0)
+        self.changed = {}  # minima with other bonds, stereochemistry or coordination, by kind
+        self.input_problem = ""  # why the input itself has no minimum of this kind
         self.history, self.seeded = [], {}
-        flexible = system.ring_freedom + len(system.invertible) + len(system.flips)
+        flexible = system.ring_freedom + system.sphere_freedom
+        flexible += len(system.invertible) + len(system.flips)
         usable = dict(OPERATORS)
         if not system.q:
             usable = {k: v for k, v in usable.items() if v[0] in ("explore", "embed", "ring")}
@@ -495,7 +609,9 @@ class Explorer:
             usable.pop("embed", None)  # torsion moves already reach everything
         if not system.cranks:
             usable = {k: v for k, v in usable.items() if v[0] != "ring"}
-        if not Contacts(system.mol).pairs:
+        if not system.sphere_freedom:
+            usable = {k: v for k, v in usable.items() if v[0] != "place"}
+        if not Contacts(system).pairs:
             usable = {k: v for k, v in usable.items() if v[0] != "contact"}
         self.operators = {
             k: dict(proposals=0, found=0, cost=0.0)
@@ -581,10 +697,10 @@ class Explorer:
                 fresh.append(x)
             else:
                 self.lost["repeated"] += 1
-        if kind is not FREE:
-            new = self.untried(fresh, kind)
+        if kind is not FREE or self.system.vague:
+            new = self.sift(fresh, kind)
             self.lost["repeated"] += len(fresh) - len(new)
-            fresh = [fresh[i] for i in new]
+            fresh = new
         for x in fresh + [start for how, start, _ in proposals if how == "move"]:
             self.visited[kind].add(self.numberings.fingerprints(x))
         starts = self.price(fresh, kind, origin)
@@ -633,7 +749,7 @@ class Explorer:
 
     def untried(self, structures, kind, limit=None):
         """Indices of structures that resemble no earlier one, nor each other, in order."""
-        if not (self.system.q or self.system.marks):
+        if not len(self.system.even):
             return list(range(len(structures)))[:limit]
         if not structures:
             return []
@@ -649,6 +765,26 @@ class Explorer:
             if len(chosen) == limit:
                 break
         return chosen
+
+    def sift(self, structures, kind):
+        """Structures that resemble no earlier one.
+
+        A force-field minimum is never new a second time. The others of these are therefore set aside.
+        """
+        new = self.untried(structures, kind)
+        if kind is FREE:
+            self.aside += [structures[i] for i in sorted({*range(len(structures))} - {*new})]
+        return [structures[i] for i in new]
+
+    def approach(self, budget):
+        """Allow starts closer to known structures, such as the force-field minima set aside."""
+        self.reach *= CLOSER
+        former, self.aside = self.aside, []
+        structures = self.sift(former, FREE)[: max(0, int(budget - self.cost))]
+        if structures:
+            for x in structures:
+                self.visited[FREE].add(self.numberings.fingerprints(x))
+            self.price(structures, FREE, "start")
 
     def price(self, structures, kind, origin):
         """Compute the xTB energy and gradient of new starts and put them in the queue."""
@@ -691,7 +827,11 @@ class Explorer:
             chance[self.rng.permutation(len(energy))[: forecast.FEWEST]] = 1.0
             return chance, chance, forecast.price(energy)
         chance = forecast.chance(self.minima.floor + self.window, energy, waiting.gain[part])
-        chance *= forecast.new(waiting.distance[part])
+        new = forecast.new(waiting.distance[part])
+        if self.system.vague:
+            close = waiting.distance[part] < self.reach * SAME_BASIN
+            new[close] = np.minimum(new[close], AGAIN)
+        chance *= new
         # The starts of some operators do better or worse than others like them
         corrected = chance.copy()
         for origin, (found, said) in self.trust.items():
@@ -734,8 +874,12 @@ class Explorer:
 
     def optimize(self, starts):
         """Optimize starts and return the origins of new low minima."""
-        jobs = [(s["x"].tolist(), s["energy"], s["gradient"].tolist()) for s in starts]
-        rows = self.computed("relax", _relax, jobs)
+        jobs, relax = [(s["x"].tolist(), s["energy"], s["gradient"].tolist()) for s in starts], _relax
+        if self.system.watched:
+            # Minima up to the parent window are kept, as they can seed moves.
+            ceiling = self.minima.floor + max(self.window, PARENT_WINDOW)
+            relax = partial(_relax, watch=Watch(self.identity, ceiling, self.minima.rows))
+        rows = self.computed("relax", relax, jobs)
         self.evaluations += sum(row["evaluations"] for row in rows)
         self.optimizations += len(rows)
         successful = set()
@@ -747,17 +891,25 @@ class Explorer:
             if judged[start["kind"]]:
                 trust = 0.98 * self.trust.get(origin, np.zeros(2))
                 self.trust[origin] = trust + (0.0, start["chance"])
-            if "x" not in row:
+            row = self.accepted(row)
+            if self.system.vague:  # starts like this one end like it
+                self.basins.add(self.numberings.fingerprints(start["x"]))
+            if "x" not in row or "issue" in row:
                 self.lost["failed"] += 1
+                if "issue" in row and "stopped" not in row:
+                    self.note_change(row)
                 continue
             energy, x = row["energy"], self.numberings.canonical(row["x"])
             self.correct(start, energy, x)
             self.learn(x, energy)
-            new = self.keep(energy, x, origin)
+            if "stopped" in row:
+                new = self.ended(row, energy, x)
+            else:
+                new = self.keep(energy, x, origin)
+                self.lost["known"] += not new
             change = energy - start["energy"]
             forecast.add(start["energy"], start["gain"], change, start["distance"], new)
-            if not new:
-                self.lost["known"] += 1
+            if not new or "stopped" in row:
                 continue
             if energy <= self.minima.floor + self.window:
                 self.spend(origin, 0, found=1)
@@ -766,6 +918,31 @@ class Explorer:
                     self.trust[origin] += (1.0, 0.0)
         self.note()
         return successful
+
+    def ended(self, row, energy, x):
+        """Note an optimization that the watch has ended. Returns whether it led somewhere new."""
+        self.lost[row["stopped"]] = self.lost.get(row["stopped"], 0) + 1
+        if row["stopped"] == "known":
+            self.minima.rows[row["like"]]["seen"] += 1
+            return False
+        new = self.high.add(energy, x)[1]
+        if new:
+            self.basins.add(self.numberings.fingerprints(x))
+        return new
+
+    def accepted(self, row):
+        """The result of an optimization, without its issue if other names for equivalent atoms solve it."""
+        x = self.identity.relabelled(row["x"]) if "issue" in row else None
+        if x is None:
+            return row
+        return dict({k: v for k, v in row.items() if k != "issue"}, x=x.tolist())
+
+    def note_change(self, row):
+        """Count the minima that are another compound and remember the lowest one of each kind."""
+        entry = self.changed.setdefault(row["issue"], dict(count=0, energy=np.inf))
+        entry["count"] += 1
+        if row["energy"] < entry["energy"]:
+            entry.update(energy=row["energy"], x=row["x"])
 
     def keep(self, energy, x, origin):
         """Add a minimum and return whether it is new."""
@@ -839,18 +1016,33 @@ class Explorer:
         return [self.numberings.copy(self.minima.rows[ids[i]]["x"], k) for i, k in zip(picks, which)]
 
     def moved(self, base, delta):
-        """Rotate torsions, and sometimes invert an amine or turn an amide or double bond."""
+        """Rotate torsions, and sometimes invert an amine, turn an amide or double bond or fold a ring."""
         rng, system = self.rng, self.system
         x = system.rotate(np.array(base), delta)
         if system.invertible and rng.random() < 0.3:
             x = system.invert(x, system.invertible[rng.integers(len(system.invertible))])
         if system.flips and rng.random() < 0.15:
             x = system.flip(x, system.flips[rng.integers(len(system.flips))])
+        if system.folds and rng.random() < 0.3:
+            x = system.crank(x, system.folds[rng.integers(len(system.folds))])
         return x
 
-    def embed(self, n):
-        """Random structures, which the workers build from a seed."""
-        return [("embed", int(s)) for s in self.rng.integers(1, 2**31 - 1, n)]
+    def embed(self, n, loose=False):
+        """Random structures, which the workers build from a seed.
+
+        In loose ones, the ligands also take new places around metals that can rearrange. For such
+        complexes this is what an odd seed means.
+        """
+        seeds = self.rng.integers(1, 2**31 - 1, n)
+        if self.system.sphere_freedom:
+            seeds = seeds // 2 * 2 + loose
+        return [("embed", int(s)) for s in seeds]
+
+    def place(self, n):
+        """New places for the ligands around a metal, in a low minimum or in a random structure."""
+        moves = n // 2 if self.system.ligands else 0
+        out = [("move", self.system.rearranged(x, self.rng)) for x in self.parents(moves)]
+        return out + self.embed(n - moves, loose=True)
 
     def contact(self, n):
         return [("contact", int(s)) for s in self.rng.integers(1, 2**31 - 1, n)]
@@ -907,16 +1099,18 @@ class Explorer:
     def explore(self, n):
         """Force-field search from ideal torsions and from uniform or Boltzmann-weighted parents.
 
-        Rings are only sampled by embedding, which gets their share of the flexible coordinates.
+        Rings and the places of ligands around a metal are only sampled by embedding, which gets
+        their share of the flexible coordinates.
         """
         rng, system, archive = self.rng, self.system, self.classical
-        fraction = system.ring_freedom / max(1, system.ring_freedom + len(system.q))
+        embedded = system.ring_freedom + system.sphere_freedom
+        fraction = embedded / max(1, embedded + len(system.q))
         low = archive.low(3.0) if archive.rows else []
         out = []
         for _ in range(n):
             moves = system.q or system.flips or system.invertible
             if not len(low) or not moves or rng.random() < fraction:
-                out += self.embed(1)
+                out += self.embed(1, loose=bool(system.sphere_freedom and rng.random() < 0.5))
                 continue
             u = rng.random()
             if u < 0.2:
@@ -958,6 +1152,21 @@ class Explorer:
 
     # Schedule -------------------------------------------------------------------------------
 
+    def begin(self, row):
+        """Note the minimum that the input leads to."""
+        self.evaluations += row["evaluations"]
+        self.optimizations += 1
+        row = self.accepted(row)
+        if "issue" in row and "stopped" not in row:
+            self.note_change(row)
+        if "issue" in row or "x" not in row:
+            self.lost["failed"] += 1
+            self.input_problem = row.get("stopped", row.get("issue", "no minimum"))
+            return
+        x = self.numberings.canonical(row["x"])
+        self.learn(x, row["energy"])
+        self.keep(row["energy"], x, "start")
+
     def prepare(self, attempts, size=64):
         """Start with a force-field search."""
         done = 0
@@ -977,6 +1186,8 @@ class Explorer:
                     self.lost["repeated"] += 1
             done += n
         geometries = [r["x"] for r in self.classical.rows]
+        if self.system.vague:
+            geometries = self.sift(geometries, FREE)
         for x in geometries:
             self.visited[FREE].add(self.numberings.fingerprints(x))
         self.price(geometries, FREE, "start")
@@ -992,11 +1203,11 @@ class Explorer:
         An operator rests after `quiet` batches in a row without a discovery and gets one more
         chance after each discovery of another operator. When all of them rest, they start again
         with proposals that may lie closer to known structures. If these are already as close as
-        allowed, the search ends as soon as its second half has found nothing, or when a batch has
-        on average less than one new proposal. An operator that cannot build a single structure in
-        a whole batch, such as contacts that the molecule cannot close, is not used again.
-        The pair model also gets a batch whenever its data have grown by a quarter, because its
-        earlier results say little about what it can do now.
+        allowed, the search ends as soon as its second half has found nothing, for complexes its
+        last three quarters, or when a batch has on average less than one new proposal. An operator
+        that cannot build a single structure in a whole batch, such as contacts that the molecule
+        cannot close, is not used again. The pair model also gets a batch whenever its data have
+        grown by a quarter, because its earlier results say little about what it can do now.
 
         Until every operator has been tried, one batch of waiting starts is optimized at a time.
         The force-field start alone could otherwise use up a small budget, although other operators
@@ -1010,8 +1221,11 @@ class Explorer:
             live = [o for o in silent if silent[o] < quiet]
             if not live:
                 if self.reach * CLOSER >= CLOSEST:
-                    self.reach *= CLOSER
-                elif self.cost > 2 * last or self.cost - paused < quiet * len(silent):
+                    self.approach(budget)
+                elif (
+                    self.cost > self.system.persistence * last
+                    or self.cost - paused < quiet * len(silent)
+                ):
                     break
                 silent, paused = dict.fromkeys(silent, 0), self.cost
                 continue
@@ -1045,6 +1259,21 @@ class Explorer:
         return float((cost > (self.seeded["cost"] + self.cost) / 2).mean())
 
 
+def _input_minimum(system, info, timeout, record):
+    """The input after an optimization, computed in its own process or read back."""
+    x = np.asarray(system.input_xyz).tolist()
+
+    def run():
+        with ProcessPoolExecutor(1, initializer=_start, initargs=(system, info, timeout)) as pool:
+            row = pool.submit(_minimum, x).result()
+        if "crash" in row:
+            raise RuntimeError(f"The optimization of the input failed. {row['crash']}")
+        return row
+
+    meta = dict(input_sha256=backends.fingerprint(x))
+    return record("explore-input", meta, run)
+
+
 def explore(
     system,
     identity,
@@ -1061,11 +1290,18 @@ def explore(
     operators=None,
 ):
     """Run a complete search and return the Explorer."""
+    first = None
+    if system.adapts:
+        first = _input_minimum(system, info, timeout, record)
+        if "x" in first and "issue" not in first:  # otherwise the shape of the input has to do
+            system = system.adapted(first["x"])
     with ProcessPoolExecutor(
-        workers, initializer=_start, initargs=(system.mol, info, timeout)
+        workers, initializer=_start, initargs=(system, info, timeout)
     ) as pool:
         state = Explorer(system, identity, seed, window, pool, record, operators)
-        flexible = system.ring_freedom + len(system.q)
+        flexible = system.ring_freedom + system.sphere_freedom + len(system.q)
+        if first:
+            state.begin(first)
         try:
             state.prepare(attempts or min(100 * max(1, flexible), max(16, budget // 4)))
             state.search(budget, quiet)

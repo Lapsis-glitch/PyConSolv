@@ -507,6 +507,45 @@ def test_tempered_energies(worker):
     assert worker.torsion_energy(solute, x, rigid=[bond]).max() < torsion.max()
 
 
+@pytest.mark.parametrize("lattice", [(1, 1, 1), (1, 3, 3), (3, 3, 2), (3, 3, 3)])
+@pytest.mark.parametrize("edge", [2.6, 3.4, 4.6])
+def test_distance_between_copies(worker, lattice, edge):
+    """Only close atoms are compared, with the same result as for all of them."""
+    rng = np.random.default_rng(5)
+    box, cells = edge * np.array(lattice), np.stack(np.meshgrid(*map(np.arange, lattice)), -1)
+    anchors = (cells.reshape(-1, 3) + 0.5) * edge
+    x = anchors[:, None] + np.clip(rng.normal(0, 0.6, (len(anchors), 40, 3)), -1.0, 1.0)
+    gap = worker.closest(x, anchors, box)
+    if len(x) == 1:
+        assert gap == box.min()
+        return
+    pairs = [(a, b) for a in range(len(x)) for b in range(a)]
+    shortest = min(worker.apart(x[a], x[b], box).min() for a, b in pairs)
+    assert gap == pytest.approx(shortest) if shortest < 1.0 else 1.0 <= gap <= shortest
+
+
+def test_held_torsions(worker):
+    import openmm as mm
+
+    solute = worker.amber(FILES / "glycol.prmtop")
+    atoms = [int(a) for a in solute["torsions"][0][:4]]
+    x = np.random.default_rng(1).normal(0, 0.2, (2, len(solute["mass"]), 3))
+    now = explicit.dihedrals(x, [atoms])[:, 0]
+    cases = ((0.5, 0.0, 1), (0.5, 0.2, 1), (0.1, 0.2, 1), (-2.5, 0.4, 1), (-2.5, 0.4, 2), (3.1, 0.0, 2))
+    for shift, room, fold in cases:
+        wanted = float(np.angle(np.exp(1j * (now[0] + shift))))
+        held = [[*atoms, wanted, room, fold]]
+        system, forces, owner = worker.compose(solute, 2, dict(solute), 0, [9.0] * 3, held=held)
+        context = mm.Context(system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+        context.setPositions(x.reshape(-1, 3))
+        group = {list(forces).index("kept")}
+        energy = context.getState(getEnergy=True, groups=group).getPotentialEnergy()._value
+        off = np.abs(np.angle(np.exp(1j * fold * (now - wanted)))) / fold
+        expected = 0.5 * worker.STIFF * np.maximum(0, off - room) ** 2
+        assert energy == pytest.approx(expected.sum(), abs=1e-3)
+    assert "kept" not in worker.compose(solute, 1, dict(solute), 0, [9.0] * 3)[1]
+
+
 def test_short_run_and_restart(worker, tmp_path, monkeypatch):
     monkeypatch.setenv("OPENMM_CPU_THREADS", "2")
     quick = dict(minimize=10, melt=50, compress=50, relax=50, heat=50, samples=1, tries=1)
@@ -520,8 +559,8 @@ def test_short_run_and_restart(worker, tmp_path, monkeypatch):
     np.save(tmp_path / "starts.npy", [c.GetPositions() for c in mol.GetConformers()])
     job = dict(
         solute="solute.prmtop", solvent="", density=0.997, spacing=2.1, lattice=[3, 1, 1],
-        ladder=[1.0, 0.7, 0.4], anchor=1, rigid=[], temperature=298.15, stride=10, frames=6,
-        blocks=1, seed=5, platform="auto",
+        ladder=[1.0, 0.7, 0.4], anchor=1, rigid=[], held=[], temperature=298.15, stride=10,
+        frames=6, blocks=1, seed=5, platform="auto",
     )  # fmt: skip
     (tmp_path / "job.json").write_text(json.dumps(job))
     worker.main(tmp_path)
