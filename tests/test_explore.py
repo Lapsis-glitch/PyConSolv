@@ -1,5 +1,7 @@
 """Multilevel search. The force field stands in for GFN2, so no xTB executable is needed."""
 
+from concurrent.futures.process import BrokenProcessPool
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -13,7 +15,7 @@ import pytest
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
-from PyConSolv.ensemble import Options, backends, explore, run
+from PyConSolv.ensemble import Options, __main__ as command_line, backends, explore, run
 from PyConSolv.ensemble.identity import Identity
 from PyConSolv.ensemble.pairs import PairModel
 from PyConSolv.ensemble.search import Numberings, Organic, load_molecule
@@ -845,6 +847,11 @@ def test_workflow_and_resume(surface, tmp_path):
     surface.setattr(explore, "_energy", unavailable)
     surface.setattr(explore, "_relax", unavailable)
     assert run(tmp_path, cfg) == summary
+    # After running out of memory, the same search has to go on with fewer workers.
+    assert run(tmp_path, dataclasses.replace(cfg, workers=1)) == summary
+    assert json.loads((tmp_path / "manifest.json").read_text())["config"]["workers"] == 1
+    with pytest.raises(ValueError, match="settings changed"):
+        run(tmp_path, dataclasses.replace(cfg, seed=cfg.seed + 1))
 
 
 def test_search_result_is_final_without_frequencies(surface, tmp_path):
@@ -879,24 +886,96 @@ def test_options_are_checked(bad):
         Options(**{**dict(smiles="CCO", refine="gfn2", explore=100), **bad}).validate()
 
 
+def test_a_killed_worker_is_explained(monkeypatch, tmp_path, capsys):
+    def broken(output, options):
+        raise BrokenProcessPool("terminated abruptly")
+
+    monkeypatch.setattr(command_line, "run", broken)
+    arguments = ["--smiles", "CCO", "--refine", "gfn2", "--explore", "100"]
+    with pytest.raises(SystemExit) as end:
+        command_line.main(arguments + ["--output", str(tmp_path)])
+    assert end.value.code == 1 and "fewer --workers" in capsys.readouterr().err
+
+
 @pytest.mark.skipif(not Path("/proc/self").exists(), reason="needs /proc")
-def test_workers_do_not_outlive_a_killed_search():
+@pytest.mark.parametrize("cause", ["killed worker", "interrupt"])
+def test_an_interrupted_search_ends(cause):
+    """A worker that the system kills for lack of memory must not leave the others waiting."""
+    code = """
+import multiprocessing, signal, time
+from concurrent.futures import ProcessPoolExecutor
+from PyConSolv.ensemble import Options
+from PyConSolv.ensemble.__main__ import _terminate
+from PyConSolv.ensemble.explore import _start
+from PyConSolv.ensemble.search import load_molecule
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _terminate)
+    mol = load_molecule(Options(smiles="OCCO"))
+    with ProcessPoolExecutor(3, initializer=_start, initargs=(mol, {}, 1)) as pool:
+        list(pool.map(time.sleep, [0.5] * 3))
+        jobs = [pool.submit(time.sleep, 60) for _ in range(9)]
+        time.sleep(0.5)
+        print(*[p.pid for p in multiprocessing.active_children()], flush=True)
+        for job in jobs:
+            job.result()
+"""
+    parent = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    workers = [int(p) for p in parent.stdout.readline().split()]
+    assert len(workers) == 3
+    try:
+        if cause == "interrupt":  # Ctrl+C reaches all processes
+            os.killpg(parent.pid, signal.SIGINT)
+        else:
+            os.kill(workers[0], signal.SIGKILL)
+        assert parent.wait(timeout=20) != 0
+        assert not any(Path(f"/proc/{p}").exists() for p in workers)
+    finally:
+        try:
+            os.killpg(parent.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+@pytest.mark.skipif(not Path("/proc/self").exists(), reason="needs /proc")
+def test_nothing_outlives_a_killed_search():
     code = """
 import multiprocessing, time
 from concurrent.futures import ProcessPoolExecutor
 from PyConSolv.ensemble import Options
+from PyConSolv.ensemble import backends
 from PyConSolv.ensemble.explore import _start
 from PyConSolv.ensemble.search import load_molecule
+def program(_):  # stands in for xTB
+    backends.launch(["sleep", "50"], None, None, 60)
+def running():
+    return [p for p in os.listdir("/proc") if p.isdigit() and mark in environment(p)]
+def environment(p):
+    try:
+        return open(f"/proc/{p}/environ").read() if open(f"/proc/{p}/comm").read() == "sleep\\n" else ""
+    except OSError:
+        return ""
 if __name__ == "__main__":
+    import os
+    os.environ["SEARCH_TEST"] = str(os.getpid())
+    mark = f"SEARCH_TEST={os.getpid()}"
     mol = load_molecule(Options(smiles="OCCO"))
     pool = ProcessPoolExecutor(2, initializer=_start, initargs=(mol, {}, 1))
     list(pool.map(abs, range(8)))
-    print(*[p.pid for p in multiprocessing.active_children()], flush=True)
+    jobs = [pool.submit(program, i) for i in range(2)]
+    while len(running()) < 2:
+        time.sleep(0.05)
+    print(*[p.pid for p in multiprocessing.active_children()], *running(), flush=True)
     time.sleep(60)
 """
     parent = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
     workers = [Path(f"/proc/{p}") for p in parent.stdout.readline().split()]
-    assert workers and all(w.exists() for w in workers)
+    assert len(workers) == 4 and all(w.exists() for w in workers)
     parent.send_signal(signal.SIGKILL)
     parent.wait()
     deadline = time.monotonic() + 20

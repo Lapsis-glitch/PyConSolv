@@ -86,20 +86,14 @@ class Program:
             folder = Path(folder)
             backends.write_xyz(folder / "input.xyz", self.elements, x * BOHR)
             try:
-                done = subprocess.run(
-                    backends.xtb_command(self.info) + ["--grad"],
-                    cwd=folder,
-                    env=backends.single_thread(),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    timeout=self.timeout,
-                )
+                command = backends.xtb_command(self.info) + ["--grad"]
+                code, output = backends.launch(command, folder, subprocess.PIPE, self.timeout)
             except subprocess.TimeoutExpired as error:
                 raise Crash(f"xTB took more than {self.timeout} s") from error
-            if done.returncode < 0 or done.returncode > 125:  # a signal, or not started at all
-                raise Crash(f"xTB ended with exit code {done.returncode}")
-            energy = re.findall(r"TOTAL ENERGY\s+(-?\d+\.\d+)", done.stdout.decode(errors="replace"))
-            if done.returncode or not energy or not (folder / "gradient").exists():
+            if code < 0 or code > 125:  # a signal, or not started at all
+                raise Crash(f"xTB ended with exit code {code}")
+            energy = re.findall(r"TOTAL ENERGY\s+(-?\d+\.\d+)", output.decode(errors="replace"))
+            if code or not energy or not (folder / "gradient").exists():
                 raise RuntimeError("xTB failed")
             lines = (folder / "gradient").read_text().replace("D", "E").splitlines()
         rows = lines[2 + len(x) : 2 + 2 * len(x)]

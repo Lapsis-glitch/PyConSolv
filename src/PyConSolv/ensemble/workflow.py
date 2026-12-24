@@ -219,6 +219,16 @@ def _fingerprint(options, stages):
     )
 
 
+def _same_results(one, other):
+    """Compare two fingerprints. Only the number of workers may differ, which changes no result."""
+
+    def decisive(signature):
+        config = signature.get("config", {})
+        return dict(signature, config={k: v for k, v in config.items() if k != "workers"})
+
+    return decisive(one) == decisive(other)
+
+
 def _checksum(row):
     import hashlib
 
@@ -530,14 +540,13 @@ def run(output: str | Path, options: Options) -> dict:
     with _lock(root):
         manifest = root / "manifest.json"
         if manifest.exists():
-            if json.loads(manifest.read_text()) != signature:
+            if not _same_results(json.loads(manifest.read_text()), signature):
                 raise ValueError(
                     "Inputs, software or settings changed. Use a new output directory."
                 )
         elif any(p.name != ".lock" for p in root.iterdir()):
             raise ValueError("Output directory is not empty and has no run manifest")
-        else:
-            _atomic(manifest, signature)
+        _atomic(manifest, signature)
         (root / "records").mkdir(exist_ok=True)
         _atomic(
             root / "molecule.json",

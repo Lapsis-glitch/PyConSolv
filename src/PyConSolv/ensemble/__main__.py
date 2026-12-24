@@ -1,6 +1,7 @@
 """Command line entry point for the standalone ensemble workflow."""
 
 import argparse
+from concurrent.futures.process import BrokenProcessPool
 import signal
 import sys
 from .backends import SOLVENTS
@@ -188,6 +189,9 @@ def main(argv=None):
         if options.xyz:
             print(described(load_complex(options.xyz, options.charge)), flush=True)
         summary = run(output, options)
+    except BrokenProcessPool:
+        text = "A worker was killed, probably because the memory ran out."
+        p.exit(1, f"{text} Repeat the command with fewer --workers to continue the run.\n")
     except (ValueError, RuntimeError, OSError) as exc:
         p.exit(1, f"{exc}\n")
     finally:

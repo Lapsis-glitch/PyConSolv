@@ -29,6 +29,7 @@ from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse.csgraph import connected_components
 
 from PyConSolv.sampling.molecule import STRETCH, Result, wrap
+from .backends import HARTREE
 from .identity import Identity, TooManyMaps
 from .optimizer import Internal
 from .search import AMIDE, EVERY_60, Organic, turned
@@ -79,10 +80,22 @@ TWIST = 60.0  # degrees by which fixed torsions at these metals may change
 APART = 65.0  # degrees, least angle between ligands in new places around the other metals
 SMALL = 7  # atoms, larger chelate rings do not hold the angle at the metal
 TRIPLES = 20  # largest number of bond triples that tell a sphere from its mirror image
-SLACK, BENT = 0.02, 10.0  # room of the restraints: bonds to the metal, and angles at the donors
-SAME_BOND, SAME_ANGLE = (0.003, 3000.0), (1.5, 5.0)  # room and force of those from `adapted`
+SLACK, BENT = 0.02, 10.0  # room of the restraints: contacts of the metal, and angles at the donors
+SPREAD = 0.03  # angstrom, the same for the distances between the donors
+STIFF = 2000.0, 3000.0  # force that holds bonds to metals and others
+SAME_ANGLE = 1.5, 5.0  # room and force for the angles of a minimum
+ODD = 12.0  # degrees by which an angle of a proposal may differ from the usual one, which counts otherwise
 TOUCH = 0.62, 0.82  # contacts that need the soft repulsion and those it aims at, in van der Waals radii
+# Hydrogen atoms on carbon up to the first distance from a metal, at most the second number of them, are
+# pulled to the third beyond the sum of covalent radii, to find minima with agostic bonds. In angstrom.
+PULL = 4.0, 6, 0.2
 SHIFT = 1.2  # angstrom, no atom of two equal conformers is further apart
+# UFF has no hydrogen bonds and pushes them open. The clean-up therefore closes a contact between a
+# hydrogen atom on N or O and one of these atoms to the length given here, in angstrom. The contact may be
+# longer by the first number below, and the angle at the hydrogen atom has to be above the second. The
+# third is the force.
+BRIDGES = {"F": 1.8, "O": 1.8, "N": 1.9, "Cl": 2.3, "S": 2.4, "Br": 2.5, "Se": 2.5, "I": 2.7}
+CATCH, HOOK, HOLD = 0.8, 100.0, 2e4
 
 
 # Reading -------------------------------------------------------------------------------------
@@ -361,6 +374,11 @@ def _opposite(a, b, angle):
     return float(np.sqrt(a**2 + b**2 - 2 * a * b * np.cos(np.radians(angle))))
 
 
+def _positions(field):
+    x = np.reshape(field.Positions(), (-1, 3))
+    return x if np.isfinite(x).all() else None
+
+
 def _unit(v):
     return v / np.linalg.norm(v, axis=-1, keepdims=True)
 
@@ -405,6 +423,7 @@ class Complex(Organic):
     watched = True  # they take twice as many evaluations as those of organic molecules
     persistence = 4  # small complexes have few conformers, some of which are hard to reach
     steps = 1000
+    gentle = True  # UFF destroys conformers with short contacts to the metal, such as agostic ones
 
     def __init__(self, mol, new_bonds=True):
         self.reference = self.given = x = mol.GetConformer().GetPositions()
@@ -462,11 +481,22 @@ class Complex(Organic):
         self.typed = self.typed.GetMol()
         if not AllChem.UFFHasAllMoleculeParams(self.typed):
             raise ValueError("UFF has no parameters for a ligand of this complex")
+        # Force constants and lengths of the bonds in UFF, which the restraints pull against
+        ends = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()]
+        stretch = AllChem.GetUFFBondStretchParams
+        self.springs = {frozenset(pair): stretch(self.typed, *pair) or (0.0, 0.0) for pair in ends}
         self._hold(mol)
         super().__init__(mol)
         vdw = np.array([1.7 if i in self.metals else TABLE.GetRvdw(e) for i, e in enumerate(self.elements)])
-        self.touching = vdw[self.i] + vdw[self.j]
-        self.touching[Chem.GetDistanceMatrix(mol)[self.i, self.j] < 4] = 0.0  # held by angles and torsions
+        path = Chem.GetDistanceMatrix(mol)[self.i, self.j]
+        self.contact = np.where(path > 2, vdw[self.i] + vdw[self.j], 0.0)
+        self.touching = np.where(path > 3, vdw[self.i] + vdw[self.j], 0.0)  # the rest is held by torsions
+        lengths, depths = zip(*[AllChem.GetUFFVdWParams(self.typed, i, i) for i in range(len(vdw))])
+        self.repulsion = [np.sqrt(np.outer(a, a))[self.i, self.j] for a in (lengths, depths)]
+        metal = np.isin(self.i, list(self.metals)) | np.isin(self.j, list(self.metals))
+        light = ~self.heavy[self.i] | ~self.heavy[self.j]
+        self.touching[metal & light & (self.touching > 0)] = 2.4  # room for agostic contacts
+        self._add_bridges()
         given = np.linalg.norm(self.reference[self.i] - self.reference[self.j], axis=1)
         self.touched = given < 1.15 * self.length  # contacts of the input are not new
         bound = self.bond & (np.isin(self.i, list(self.metals)) | np.isin(self.j, list(self.metals)))
@@ -481,11 +511,45 @@ class Complex(Organic):
         self._add_folds()
         # Fixed axes may turn by TWIST to either side, which makes a difference if half a turn does not.
         # Conformers are compared without the hydrogen atoms on carbon.
-        plain = {i for i, e in enumerate(self.elements) if e == "H" and self.elements[self._near(i)[0]] == "C"}
+        light = np.flatnonzero(~self.heavy).tolist()
+        plain = {h for h in light if self.elements[self._near(h)[0]] == "C"}
+        path = Chem.GetDistanceMatrix(mol)
+        self.reachable = [(m, h) for m in self.metals for h in sorted(plain) if path[m, h] > 2]
         self.marks += [
             q for q, fold in zip(self.torsions_held, self.fold) if fold == 2 and not plain & {*q}
         ]
         self._bounds, self.shape = {}, ([], [])
+
+    def _add_bridges(self):
+        """Hydrogen bonds that can form: hydrogen, its neighbour, acceptor and the length in the clean-up."""
+        arms = map(Chem.MolFromSmarts, ARM)
+        free = {i for arm in arms for i, in self.mol.GetSubstructMatches(arm)}
+        free -= {i for i in free if set(self._near(i)) & set(self.metals)}
+        free |= {i for i, e in enumerate(self.elements) if e in ("O", *HALOGENS)}
+        path, out = Chem.GetDistanceMatrix(self.mol), []
+        for h in np.flatnonzero(~self.heavy).tolist():
+            near = self._near(h)
+            if len(near) == 1 and self.elements[near[0]] in ("N", "O"):
+                out += [(h, near[0], a) for a in sorted(free) if self.elements[a] in BRIDGES and path[h, a] > 3]
+        self.bridges = np.array(out, int).reshape(-1, 3)
+        self.bridge_length = np.array([BRIDGES[self.elements[a]] for *_, a in out])
+        # The soft repulsion only has to keep these atoms from falling into each other.
+        length = {frozenset((h, a)): BRIDGES[self.elements[a]] for h, _, a in out}
+        for p, pair in enumerate(zip(self.i.tolist(), self.j.tolist())):
+            if frozenset(pair) in length:
+                self.touching[p] = 0.8 * length[frozenset(pair)] / TOUCH[1]
+
+    def bridged(self, x):
+        """Rows of `bridges` that are hydrogen bonds in x, one for each hydrogen atom, and their lengths."""
+        h, d, a = self.bridges.T
+        u, v = x[d] - x[h], x[a] - x[h]
+        length = np.linalg.norm(v, axis=1)
+        cosine = (u * v).sum(1) / (np.linalg.norm(u, axis=1) * length)
+        beyond, best = length - self.bridge_length, {}
+        for k in np.flatnonzero((beyond < CATCH) & (cosine < np.cos(np.radians(HOOK)))).tolist():
+            if h[k] not in best or beyond[k] < beyond[best[h[k]]]:
+                best[h[k]] = k
+        return [(k, float(length[k])) for k in best.values()]
 
     def _add_folds(self):
         """Flat chelate rings can fold along the line between the donors, to either side."""
@@ -531,7 +595,8 @@ class Complex(Organic):
     def adapted(self, x):
         """A copy whose proposals have the bond lengths, angles and coordination sphere of x.
 
-        The checks still compare with the input.
+        The checks still compare with the input. x may be a proposal itself. Its bond lengths are those
+        of the structure it comes from, but some of its angles may have changed.
         """
         new, x = copy(self), np.asarray(x, dtype=float)
         new.reference, new._bounds = x, {}
@@ -544,14 +609,22 @@ class Complex(Organic):
             if j not in self.metals
             for i, k in combinations([n for n in self._near(j) if n not in self.metals], 2)
         ]
-        room, force = SAME_BOND
-        lengths = [(i, j, float(np.linalg.norm(x[i] - x[j]))) for i, j in bonds if not {i, j} & set(self.metals)]
-        stretch = [(i, j, False, length - room, length + room, force) for i, j, length in lengths]
         room, force = SAME_ANGLE
-        wide = [(i, j, k, _angle(x, i, j, k)) for i, j, k in angles]
-        bend = [(i, j, k, False, max(a - room, 0.0), min(a + room, 180.0), force) for i, j, k, a in wide]
+        wide = [_angle(x, *atoms) for atoms in angles]
+        if self.shape[1]:
+            usual = [0.5 * (low + high) for *_, low, high, _ in self.shape[1]]
+            wide = [a if abs(a - b) < ODD else b for a, b in zip(wide, usual)]
+        bend = [(*atoms, False, a - room, min(a + room, 180.0), force) for atoms, a in zip(angles, wide)]
+        lengths = [(i, j, np.linalg.norm(x[i] - x[j])) for i, j in bonds if not {i, j} & set(self.metals)]
+        aims = [self._against(*bond, STIFF[1]) for bond in lengths]
+        stretch = [(i, j, False, aim, aim, STIFF[1]) for (i, j, _), aim in zip(lengths, aims)]
         new.shape = stretch, bend
         return new
+
+    def _against(self, i, j, length, force):
+        """What a restraint has to aim at to give a bond this length against the pull of UFF."""
+        stiffness, usual = self.springs[frozenset((i, j))]
+        return float(length + stiffness * (length - usual) / force)
 
     def _supported(self, mol):
         pass  # tested above, with UFF
@@ -804,22 +877,25 @@ class Complex(Organic):
     # Force field ----------------------------------------------------------------------------------
 
     def field(self, mol, held=True, reach=10.0):
-        """UFF for the coordinates of mol, with their coordination sphere held in place."""
+        """UFF for the coordinates of mol, with their coordination sphere and hydrogen bonds held."""
         typed, x = Chem.Mol(self.typed), mol.GetConformer().GetPositions()
         typed.GetConformer().SetPositions(x)
         field = AllChem.UFFGetMoleculeForceField(typed, vdwThresh=reach)
         field.Initialize()
         field.molecule = typed  # the force field does not keep it alive
         if held:
-            pairs = [(i, j, length, SLACK) for (i, j), length in self.lengths.items()]
+            pairs = [(i, j, self._against(i, j, r, STIFF[0]), 0.0) for (i, j), r in self.lengths.items()]
             for metal, donors in self.metals.items():
                 y = self.reference if metal in self.fixed else x
                 for i, j in combinations(donors, 2):
                     sides = self.lengths[metal, i], self.lengths[metal, j]
-                    pairs.append((i, j, _opposite(*sides, _angle(y, i, metal, j)), 5 * SLACK))
+                    pairs.append((i, j, _opposite(*sides, _angle(y, i, metal, j)), SPREAD))
             pairs += [(int(m), int(i), length, SLACK) for (m, i), length in self._bound_too(x)]
             for i, j, length, room in pairs:
-                field.UFFAddDistanceConstraint(i, j, False, length - room, length + room, 2000.0)
+                field.UFFAddDistanceConstraint(i, j, False, length - room, length + room, STIFF[0])
+            for k, length in self.bridged(x):
+                h, _, a = self.bridges[k].tolist()
+                field.UFFAddDistanceConstraint(h, a, False, 0.0, min(length, self.bridge_length[k]), HOLD)
             for i, j, k, angle in self.angles_held:
                 low, high = max(angle - BENT, 0.0), min(angle + BENT, 180.0)
                 field.UFFAddAngleConstraint(i, j, k, False, low, high, 1.0)
@@ -856,29 +932,39 @@ class Complex(Organic):
         """Has a free donor atom bound to a metal although this is not wanted?"""
         return not self.new_bonds and bool(self.also_bound(x, clear))
 
-    def tidy(self, x, drift=5.0, force=200.0, steps=60):
-        """Remove clashes while no torsion moves more than drift degrees.
+    def crowded(self, x):
+        """Are there atoms so close to each other that UFF would tear bonds?"""
+        return bool((np.linalg.norm(x[self.i] - x[self.j], axis=1) < TOUCH[0] * self.touching).any())
 
-        Groups in a crowded complex that have been turned into each other would tear their bonds. A
-        soft repulsion separates them first.
+    def parted(self, x, drift=5.0, force=200.0):
+        """Separate groups that have been turned into each other, by a soft repulsion instead of UFF.
+
+        Nothing else changes, and no torsion moves more than drift degrees.
         """
+        if not self.crowded(x):
+            return x
         distance = np.linalg.norm(x[self.i] - x[self.j], axis=1)
-        clash = (distance < TOUCH[0] * self.touching).any()
-        for soft in (True, False) if clash else (False,):
-            field = self.field(self.at(x), reach=0.0 if soft else 10.0)
-            for quartet, angle in zip(self.q, np.degrees(self.angles(x))):
-                low, high = float(angle) - drift, float(angle) + drift
-                field.UFFAddTorsionConstraint(*quartet, False, low, high, force)
-            if soft:
-                least = TOUCH[1] * self.touching
-                for p in np.flatnonzero(distance < least + 2.0 * (least > 0)):
-                    pair = int(self.i[p]), int(self.j[p])
-                    field.UFFAddDistanceConstraint(*pair, False, float(least[p]), 1e4, 10.0)
-            field.Minimize(maxIts=200 if soft else steps, forceTol=0.05, energyTol=1e-3)
-            x = np.reshape(field.Positions(), (-1, 3))
-            if not np.isfinite(x).all():
-                return None
-        return x
+        field, goal = self.field(self.at(x), reach=0.0), TOUCH[1] * self.touching
+        self._hold_torsions(field, x, drift, force)
+        for p in np.flatnonzero(distance < goal + 2.0 * (goal > 0)):
+            pair = int(self.i[p]), int(self.j[p])
+            field.UFFAddDistanceConstraint(*pair, False, float(goal[p]), 1e4, 10.0)
+        field.Minimize(maxIts=200, forceTol=0.05, energyTol=1e-3)
+        return _positions(field)
+
+    def _hold_torsions(self, field, x, drift, force):
+        for quartet, angle in zip(self.q, np.degrees(self.angles(x))):
+            field.UFFAddTorsionConstraint(*quartet, False, float(angle) - drift, float(angle) + drift, force)
+
+    def tidy(self, x, drift=5.0, force=200.0, steps=60):
+        """Remove clashes while no torsion moves more than drift degrees."""
+        x = self.parted(x, drift, force)
+        if x is None:
+            return None
+        field = self.field(self.at(x))
+        self._hold_torsions(field, x, drift, force)
+        field.Minimize(maxIts=steps, forceTol=0.05, energyTol=1e-3)
+        return _positions(field)
 
     def strain(self, x):
         return self.field(self.at(x)).CalcEnergy()
@@ -903,13 +989,56 @@ class Complex(Organic):
             r.reason = r.reason or self.check(r.x)
         return r
 
+    def contacts(self, x):
+        """Pairs of atoms at less than 90% of their van der Waals distance, and the stiffness in GFN2.
+
+        This is an average over 90 contacts in proposals for four complexes.
+        """
+        length = np.linalg.norm(x[self.i] - x[self.j], axis=1)
+        near = np.flatnonzero(length < 0.9 * self.contact)
+        heavy = self.heavy[self.i[near]] & self.heavy[self.j[near]]
+        beyond = 0.8 - length[near] / self.contact[near]
+        return near, np.minimum(np.where(heavy, 36.0, 12.0) * np.exp(10 * beyond), 50.0)
+
+    def contact_hessian(self, x):
+        """Their share of the Cartesian Hessian at x, all in atomic units."""
+        near, force = self.contacts(x * BOHR)
+        i, j, n = self.i[near], self.j[near], len(x)
+        u = _unit(x[i] - x[j])
+        blocks = (force * BOHR**2 / HARTREE)[:, None, None] * u[:, :, None] * u[:, None, :]
+        out = np.zeros((n, n, 3, 3))
+        for a, b, sign in ((i, i, 1), (j, j, 1), (i, j, -1), (j, i, -1)):
+            np.add.at(out, (a, b), sign * blocks)
+        return out.transpose(0, 2, 1, 3).reshape(3 * n, 3 * n)
+
     def curvature(self, x):
-        return self.field(self.at(x), held=False)
+        return Softened(self, self.field(self.at(x), held=False), x)
 
     def internal(self, x):
         pairs = ((i, self._near(i)) for i in range(len(self.heavy)) if i not in self.metals)
         straight = [i for i, near in pairs if len(near) == 2 and _angle(x, near[0], i, near[1]) > STRAIGHT]
         return Internal(self.mol, self.metals, x, straight, [pair for pair, _ in self._bound_too(x * BOHR)])
+
+    def agostic(self, x):
+        """C-H bonds that a metal may bind: the two atoms to pull together and the length to aim at.
+
+        These are the nearest ones that are not bound yet, and only one of each methyl group.
+        """
+        out, (most, number, beyond) = [], PULL
+        for metal in self.metals:
+            goal = TABLE.GetRcovalent(self.elements[metal]) + TABLE.GetRcovalent("H") + beyond
+            hydrogens = [h for m, h in self.reachable if m == metal]
+            length = np.linalg.norm(x[hydrogens] - x[metal], axis=1)
+            seen, bonds = set(), []
+            for k in np.argsort(length, kind="stable"):
+                (carbon,) = self._near(hydrogens[k])
+                group = [h for h in self._near(carbon) if h in hydrogens]
+                name = carbon if len(group) > 2 else hydrogens[k]
+                if goal + beyond < length[k] < most and name not in seen:
+                    bonds.append(((metal, hydrogens[k]), goal))
+                seen.add(name)
+            out += bonds[:number]
+        return out
 
     # Checks ---------------------------------------------------------------------------------------
 
@@ -1079,6 +1208,33 @@ class Complex(Organic):
         if self.stereo:
             Chem.AssignStereochemistryFrom3D(mol, replaceExistingTags=True)
         return all(mol.GetAtomWithIdx(i).GetChiralTag() == tag for i, tag in self.stereo.items())
+
+
+class Softened:
+    """UFF with springs instead of its repulsion between atoms that are close to each other.
+
+    There, UFF is 10 to 100 times too stiff, along the contact and by its force also across it. An
+    optimization that starts with such a Hessian takes much too short steps.
+    """
+
+    def __init__(self, system, field, x):
+        self.CalcEnergy, self.field = field.CalcEnergy, field
+        near, self.force = system.contacts(x)
+        self.i, self.j = system.i[near], system.j[near]
+        self.usual, self.depth = (a[near] for a in system.repulsion)
+        self.length = np.linalg.norm(x[self.i] - x[self.j], axis=1)
+
+    def CalcGrad(self, positions):
+        gradient, x = np.array(self.field.CalcGrad(positions)), np.reshape(positions, (-1, 3))
+        v = x[self.i] - x[self.j]
+        r = np.linalg.norm(v, axis=1)
+        ratio = (self.usual / r) ** 6
+        pull = self.force * (r - self.length) + 12 * self.depth * (ratio**2 - ratio) / r
+        pull = (pull / r)[:, None] * v
+        out = gradient.reshape(-1, 3)
+        np.add.at(out, self.i, pull)
+        np.add.at(out, self.j, -pull)
+        return gradient
 
 
 # Identity ------------------------------------------------------------------------------------

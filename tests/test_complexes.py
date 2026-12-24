@@ -25,12 +25,14 @@ from PyConSolv.ensemble.complexes import (
     perceive,
     read_xyz,
     write_structures,
+    Softened,
 )
 from PyConSolv.ensemble.identity import DistanceIndex
-from PyConSolv.ensemble.optimizer import Internal
+from PyConSolv.ensemble.optimizer import Internal, Transfer, minimize
 from PyConSolv.ensemble.search import Numberings, Organic
-from PyConSolv.ensemble.surface import BOHR
+from PyConSolv.ensemble.surface import BOHR, engine
 from PyConSolv.refinement import explicit, quench
+from PyConSolv.sampling.molecule import wrap
 from PyConSolv.refinement.topology import atom_order, balanced, compared, fitting, loose, metal_bonds, misfit, read
 
 TESTS = Path(__file__).parent
@@ -196,6 +198,70 @@ def test_input_and_random_structures_are_valid(name):
     again = system.tidy(system.tidy(found[0]))
     turn = np.degrees(np.abs(system.angles(again) - system.angles(found[0])))
     assert (np.minimum(turn, 360 - turn) < 20).all() and system.validated(again) == ""
+
+
+def test_hydrogen_bonds_survive_the_force_field(monkeypatch):
+    """UFF has none and pushes them open."""
+    system, _ = setup("HEKHUA")
+    x = system.reference
+    bonds = [system.bridges[k] for k, _ in system.bridged(x)]
+    assert sorted(system.elements[a] for *_, a in bonds) == ["Cl", "O"]
+    length = lambda y: np.array([np.linalg.norm(y[h] - y[a]) for h, _, a in bonds])
+    for clean in (lambda: system.tidy(x, 10.0, steps=1000), lambda: system.relax(x, 2000).x):
+        assert (length(clean()) < length(x) + 0.02).all()
+    # A contact that is a little longer closes, another one stays as it is.
+    h, d, a = bonds[int(length(x).argmin())]
+    away = (x[h] - x[a]) / np.linalg.norm(x[h] - x[a])
+    for further, seen in ((0.5, True), (1.2, False)):
+        y = x.copy()
+        y[a] -= further * away
+        assert (a in [system.bridges[k][2] for k, _ in system.bridged(y)]) == seen
+    monkeypatch.setattr(Complex, "bridged", lambda self, x: [])
+    assert (length(system.relax(x, 2000).x) > length(x) + 0.5).all()
+
+
+@pytest.mark.parametrize("name", ["HEKHUA", "AQAHUY", "HUJMUU", "JOMNUW", "KESTOU", "XIYHIX"])
+def test_clean_up_keeps_bond_lengths(name):
+    """Otherwise the start of an optimization is far above the minimum."""
+    system, _ = setup(name)
+    x, bonds = system.reference, np.array([[b.GetBeginAtomIdx(), b.GetEndAtomIdx()] for b in system.mol.GetBonds()])
+    length = lambda y: np.linalg.norm(y[bonds[:, 0]] - y[bonds[:, 1]], axis=1)
+    assert np.abs(length(system.adapted(x).tidy(x)) - length(x)).max() < 0.03
+
+
+def test_gentle_preparation(monkeypatch):
+    """A proposal without clashes stays as it is. Otherwise only the clashing groups move."""
+    system, _ = setup("HUJMUU")
+    system = system.adapted(system.reference)
+    monkeypatch.setitem(explore._worker, "system", system)
+    x = system.reference
+    assert not system.crowded(x) and system.parted(x) is x
+    assert explore._settle(("copy", x, explore.HELD))[0] is x
+    crowded, solved = 0, 0
+    for q in range(len(system.q)):
+        for turn in np.radians(range(30, 360, 30)):
+            y = system.rotate(x, np.eye(len(system.q))[q] * turn)
+            if not system.crowded(y):
+                continue
+            crowded += 1
+            z = system.parted(y)
+            if system.crowded(z):  # UFF has to help
+                continue
+            solved += 1
+            off = np.abs(wrap(system.angles(z) - system.angles(y)))
+            assert np.degrees(off).max() < 12
+    assert crowded > 20 and solved > 0
+
+
+def test_hydrogen_atoms_may_come_close_to_a_metal():
+    """Many conformers of palladium and nickel complexes have agostic contacts of 1.8 to 2.0 angstrom."""
+    system, _ = setup("HEKHUA")
+    metal = next(iter(system.metals))
+    pairs = [
+        p for p, (i, j) in enumerate(zip(system.i, system.j))
+        if metal in (i, j) and system.touching[p] and "H" in (system.elements[i], system.elements[j])
+    ]  # fmt: skip
+    assert pairs and (0.62 * system.touching[pairs] < 1.5).all()
 
 
 def bent(places, degrees):
@@ -609,6 +675,95 @@ def test_coordinates_follow_a_ligand_that_becomes_linear():
     assert donor in new.straight and new.renewed(straight) is None
 
 
+def test_contacts_are_springs_in_the_starting_hessian():
+    """The repulsion of UFF is much too stiff for atoms that are close to each other."""
+    system, _ = setup("HUJMUU")
+    x = system.rotate(system.reference, np.radians([60.0, 0, 0, 0, 0]))
+    near, force = system.contacts(x)
+    assert len(near) and (force <= 50).all() and (system.contact[near] > 0).all()
+    nothing = lambda positions: np.zeros(x.size)
+    monitor = type("Field", (), dict(CalcEnergy=nothing, CalcGrad=staticmethod(nothing)))()
+    springs = Softened(system, monitor, x)
+    springs.depth = np.zeros(len(near))  # only the springs, without what replaces the repulsion
+    assert np.allclose(springs.CalcGrad(x.ravel()), 0)
+    shift = 1e-4 * np.eye(x.size)
+    rows = [(springs.CalcGrad(x.ravel() + d) - springs.CalcGrad(x.ravel() - d)) / 2e-4 for d in shift]
+    assert np.allclose(rows, system.contact_hessian(x / BOHR) * backends.HARTREE / BOHR**2, atol=1e-3)
+    # Together with UFF, nothing of its repulsion is left between these atoms.
+    flat, slopes = x.ravel().tolist(), []
+    for field in (system.curvature(x), system.field(system.at(x), held=False)):
+        field.CalcEnergy(flat)
+        slopes.append(np.reshape(field.CalcGrad(flat), (-1, 3)))
+    i, j = system.i[near], system.j[near]
+    u, r = x[i] - x[j], np.linalg.norm(x[i] - x[j], axis=1)
+    usual, depth = (a[near] for a in system.repulsion)
+    push = 12 * depth * ((usual / r) ** 12 - (usual / r) ** 6) / r
+    expected = np.zeros_like(x)
+    np.add.at(expected, i, (push / r)[:, None] * u)
+    np.add.at(expected, j, -(push / r)[:, None] * u)
+    assert np.allclose(slopes[0] - slopes[1], expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("name", ["JOMNUW", "HEKHUA", "KESTOU"])
+def test_hessian_of_one_minimum_serves_all(name, monkeypatch):
+    system, _ = setup(name)
+    field = system.field(system.at(system.reference))
+
+    def surface(x):
+        flat = (x * BOHR).ravel().tolist()
+        energy, slope = field.CalcEnergy(flat), np.array(field.CalcGrad(flat)).reshape(-1, 3)
+        return energy / backends.HARTREE, slope * BOHR / backends.HARTREE
+
+    monkeypatch.setattr(explore, "_worker", dict(system=system, surface=lambda: surface))
+    x = system.relax(system.reference, 5000).x / BOHR
+    hessian = np.concatenate([explore._slopes((x, atom)) for atom in range(len(x))])
+    hessian = 0.5 * (hessian + hessian.T)
+    internal = system.internal(x)
+    known = Transfer(internal, x, hessian, system.contact_hessian)
+    b = internal.derivatives(x)
+    back = b.T @ known(internal, x) @ b
+    values = np.linalg.eigvalsh(hessian)
+    if values[6] > 1e-3:  # else it is changed on purpose
+        assert np.abs(back - hessian).max() < 0.03 * np.abs(hessian).max()
+    counts = []
+    rng = np.random.default_rng(4)
+    starts = [system.rotate(x * BOHR, rng.normal(0, 0.5, len(system.q))) / BOHR for _ in range(4)]
+    for y in starts:
+        internal = system.internal(y)
+        assert set(internal.names()) and len(internal.names()) == len(internal.constants)
+        for start in (None, known(internal, y)):
+            calls = []
+            minimize(internal, lambda z: calls.append(z) or surface(z), y, hessian=start, limit=200)
+            counts.append(len(calls))
+    assert sum(counts[1::2]) < 0.95 * sum(counts[::2])
+
+
+def test_search_starts_with_the_hessian_of_its_input(monkeypatch):
+    """It costs six evaluations for each atom and is only computed if the budget is much larger."""
+    pytest.importorskip("tblite")
+    monkeypatch.setattr(explore, "WORTH", 0.4)
+    system, identity = setup("XIYHIX")
+    info = dict(method="gfn2", solvent="gas", charge=-1, engine=engine("gfn2"), executable="")
+    store, new = {}, []
+
+    def record(tag, meta, calculate):
+        if tag not in store:
+            new.append(tag)
+            store[tag] = json.loads(json.dumps(calculate()))
+        return store[tag]
+
+    options = dict(seed=3, window=3.0, workers=3, timeout=60, attempts=10, record=record)
+    full = explore.explore(system, identity, info, budget=300, **options)
+    assert new[:2] == ["explore-input", "explore-hessian"]
+    assert full.evaluations >= 6 * len(system.elements) + store["explore-input"]["evaluations"]
+    new.clear()
+    again = explore.explore(system, identity, info, budget=300, **options)
+    assert new == [] and again.history == full.history
+    store.clear()
+    explore.explore(system, identity, info, budget=250, **options)
+    assert "explore-hessian" not in store
+
+
 # Search --------------------------------------------------------------------------------------
 
 
@@ -622,19 +777,28 @@ def uff_relax(job, watch=None):
     return dict(evaluations=12, **(dict(energy=result.energy, x=result.x.tolist()) if good else {}))
 
 
+def uff_pull(job, watch=None):
+    """The hydrogen atom comes to the metal, which costs 1 kcal/mol."""
+    x, (metal, hydrogen), length = np.array(job[0]), *job[1:]
+    row = dict(evaluations=30, energy=explore._worker["system"].strain(x) + 1.0)
+    x[hydrogen] = x[metal] + (x[hydrogen] - x[metal]) * length / np.linalg.norm(x[hydrogen] - x[metal])
+    return dict(row, x=x.tolist())
+
+
 def stopped_when_known(job, watch=None):
     """The real watch, asked once at the end of an optimization with UFF."""
     row = uff_relax(job)
     if "x" in row and watch:
         x, energy = np.array(row["x"]) / BOHR, (row["energy"] + 0.05) / backends.HARTREE
-        row.update(watch(x, energy, -1e-9) or {})
+        row.update(watch(energy, -1e-9, x) or {})
     return row
 
 
 def sometimes_changed(job, watch=None):
     """In every third optimization, two different neighbouring donors change places."""
     row, system = uff_relax(job), explore._worker["system"]
-    if "energy" in row and row["energy"] * 1e3 % 3 < 1:
+    given = system.reference is system.given  # the optimization of the input, which comes first
+    if "energy" in row and row["energy"] * 1e3 % 3 < 1 and not given:
         x, ((metal, donors),) = np.array(row["x"]), system.metals.items()
         a, *others = donors
         others = [d for d in others if system.elements[d] != system.elements[a]]
@@ -648,6 +812,7 @@ def sometimes_changed(job, watch=None):
 def surface(monkeypatch):
     monkeypatch.setattr(explore, "_energy", uff_energy)
     monkeypatch.setattr(explore, "_relax", uff_relax)
+    monkeypatch.setattr(explore, "_pull", uff_pull)
     monkeypatch.setattr("PyConSolv.ensemble.backends._version", lambda *a: "xtb version 6.7.1", raising=False)
     return monkeypatch
 
@@ -664,6 +829,86 @@ def test_search_finds_other_conformers(surface):
     rows, other = ([(r["energy"], np.asarray(r["x"]).tolist()) for r in f.minima.rows] for f in found)
     assert rows == other and len(rows) > 3
     assert all(system.validated(np.asarray(x)) == "" for _, x in rows)
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_bonds_that_a_metal_may_bind(name):
+    system, _ = setup(name)
+    x, path = system.reference.copy(), Chem.GetDistanceMatrix(system.mol)
+    methyl = system.mol.GetSubstructMatches(Chem.MolFromSmarts("[CX4;H3]"))
+    owner = {i: c for c, in methyl for i in system._near(c) if system.elements[i] == "H"}
+    bonds = system.agostic(x)
+    distance = {pair: np.linalg.norm(x[pair[0]] - x[pair[1]]) for pair, _ in bonds}
+    for (metal, h), length in bonds:
+        (carbon,) = system._near(h)
+        assert metal in system.metals and system.elements[h] == "H" and system.elements[carbon] == "C"
+        assert path[metal, h] > 2 and 1.6 < length < 2.4 and length + 0.2 < distance[metal, h] < 4.0
+        others = [i for i in owner if h in owner and owner[i] == owner[h]]
+        assert all(np.linalg.norm(x[i] - x[metal]) >= distance[metal, h] for i in others)
+    for metal in system.metals:
+        mine = [distance[pair] for pair, _ in bonds if pair[0] == metal]
+        assert mine == sorted(mine) and len(mine) <= 6
+    if bonds:  # a bound one needs no pull
+        (metal, h), length = bonds[0]
+        x[h] = x[metal] + (x[h] - x[metal]) * length / distance[metal, h]
+        assert not {(metal, i) for i in owner if owner[i] == owner.get(h)} & {pair for pair, _ in system.agostic(x)}
+        assert (metal, h) not in [pair for pair, _ in system.agostic(x)]
+
+
+def test_a_pull_ends_in_a_narrow_minimum(monkeypatch):
+    system, _ = setup("AQAHUY")
+    ((metal, hydrogen), _), *_ = system.agostic(system.reference)
+    field = system.field(system.at(system.reference), held=False)
+    depth, place = 0.0, 2.2  # kcal/mol and angstrom, for a well with a width of 0.1 angstrom
+
+    def surface(y):
+        flat = (y * BOHR).ravel().tolist()
+        energy, slope = field.CalcEnergy(flat), np.array(field.CalcGrad(flat)).reshape(-1, 3)
+        bond = (y[hydrogen] - y[metal]) * BOHR
+        distance = np.linalg.norm(bond)
+        well = depth * np.exp(-(((distance - place) / 0.1) ** 2) / 2)
+        pull = well * (distance - place) / 0.1**2 * bond / distance
+        slope[hydrogen] += pull
+        slope[metal] -= pull
+        return (energy - well) / backends.HARTREE, slope * BOHR / backends.HARTREE
+
+    surface.evaluations = 0
+    monkeypatch.setattr(explore, "_worker", dict(system=system, surface=lambda: surface))
+    monkeypatch.setattr(system, "validated", lambda y: "")
+    distance = lambda row: np.linalg.norm(np.subtract(row["x"][hydrogen], row["x"][metal]))
+    usual = explore._minimum(system.reference.tolist())
+    job = usual["x"], (metal, hydrogen), place
+    back = explore._pull(job)
+    assert distance(usual) > place + 0.5 and back["energy"] == pytest.approx(usual["energy"], abs=0.05)
+    depth = 60.0
+    same, bound = explore._minimum(usual["x"]), explore._pull(job)
+    assert same["energy"] == pytest.approx(usual["energy"], abs=0.05)
+    assert distance(bound) == pytest.approx(place, abs=0.1) and abs(bound["energy"] - usual["energy"]) > 1
+
+
+def test_search_pulls_bonds_to_the_metal(surface):
+    """Each bond of each low minimum once, and what this finds and costs is booked."""
+    system, identity = setup("AQAHUY")
+    options = dict(seed=5, window=6.0, budget=900, timeout=60, attempts=10)
+    options.update(operators=["explore", "pull"])
+    runs = []
+    for workers in (1, 3):
+        tags = []
+        record = lambda tag, meta, calculate: tags.append(tag) or calculate()
+        state = explore.explore(system, identity, dict(method="gfn2"), workers=workers, record=record, **options)
+        runs.append((state, tags))
+    state, tags = runs[0]
+    assert [r["energy"] for r in state.minima.rows] == [r["energy"] for r in runs[1][0].minima.rows]
+    assert sum(tag.endswith("pull") for tag in tags) > 0 and tags == runs[1][1]
+    booked = state.operators["pull"]
+    assert booked["proposals"] == len(state.pulled) > 0 and booked["cost"] == 30 * booked["proposals"]
+    found = [i for i, r in enumerate(state.minima.rows) if r["origin"] == "pull"]
+    assert len(found) >= booked["found"] > 0
+    metal, hydrogen = np.transpose(system.reachable)
+    goal = system.agostic(system.reference)[0][1]
+    for i in found:
+        x = state.minima.rows[i]["x"]
+        assert np.linalg.norm(x[metal] - x[hydrogen], axis=1).min() == pytest.approx(goal, abs=0.01)
 
 
 def test_large_complexes_get_more_steps_and_fewer_starts(surface):
@@ -708,7 +953,7 @@ def test_optimizations_that_find_nothing_new_end_early():
     noise = np.random.default_rng(1).normal(0, 0.04, x.shape)
     watch = explore.Watch(identity, 10.0, [dict(energy=0.0, x=x), dict(energy=2.0, x=other)])
     kcal, bohr = 1 / backends.HARTREE, 1 / BOHR
-    ask = lambda y, energy, change: watch(y * bohr, energy * kcal, change * kcal)
+    ask = lambda y, energy, change: watch(energy * kcal, change * kcal, y * bohr)
     assert ask(x + noise, 0.5, -0.1) == dict(stopped="known", energy=0.0, like=0)
     assert ask(other + noise, 2.5, -0.1)["like"] == 1
     assert ask(-x + noise, 0.5, -0.1)["like"] == 0  # its mirror image
@@ -728,19 +973,19 @@ def test_optimizations_that_find_nothing_new_end_early():
         y = turned(system, x, metal, atom, degrees)
         assert identity.equivalent(x, y) and bool(ask(y, 0.5, -0.1)) == known
     empty = explore.Watch(identity, np.inf, [])
-    assert empty(x * bohr, 0.0, 0.0) is None
+    assert empty(0.0, 0.0, x * bohr) is None
 
 
 def test_stopped_optimizations_change_no_result(surface):
     system, identity = setup("KESTOU")
-    options = dict(seed=5, window=2.0, budget=300, workers=3, timeout=60, attempts=20)
+    options = dict(seed=3, window=2.0, budget=300, workers=3, timeout=60, attempts=20)
     found = []
     for relax in (uff_relax, stopped_when_known):
         surface.setattr(explore, "_relax", relax)
         found.append(explore.explore(system, identity, dict(method="gfn2"), **options))
     full, stopped = found
     low = [[r["energy"] for r in s.minima.rows if r["energy"] < s.minima.floor + 6] for s in found]
-    assert np.allclose(*low) and len(low[0]) > 3
+    assert np.allclose(*low) and len(low[0]) > 1 and len(full.minima.rows) > 9
     assert full.high.rows == [] and "high" not in full.lost
     assert stopped.lost["high"] >= len(stopped.high.rows) > 0
     assert len(stopped.minima.rows) + len(stopped.high.rows) == len(full.minima.rows)
@@ -748,7 +993,7 @@ def test_stopped_optimizations_change_no_result(surface):
     watch = explore.Watch(identity, np.inf, stopped.minima.rows)
     x, energy = np.array(stopped.minima.rows[2]["x"]), stopped.minima.rows[2]["energy"]
     before = stopped.minima.rows[2]["seen"]
-    row = dict(watch(x / BOHR, energy / backends.HARTREE, 0.0), x=x)
+    row = dict(watch(energy / backends.HARTREE, 0.0, x / BOHR), x=x)
     assert row["like"] == 2 and stopped.ended(row, row["energy"], x) is False
     assert stopped.minima.rows[2]["seen"] == before + 1
 

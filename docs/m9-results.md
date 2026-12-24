@@ -15,7 +15,7 @@ The ratio of the two shares is 1.02 as a geometric mean over the complexes, with
 | Complex | Metal | Atoms | Conformers | CREST | PyConSolv | Ratio | Evaluations | CPU time |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | ESEWUU | Au | 35 | 140 | 62% | 99% | 1.61 | 40% | 75% |
-| TUXLEE | Cd | 49 | 137 | 100% | 4% | 0.50 | 40% | 113% |
+| TUXLEE | Cd | 49 | 137 | 100% | 4% | 0.50 | 40% | 138% |
 | PAWKOQ | Cu | 42 | 128 | 54% | 91% | 1.71 | 40% | 153% |
 | LAHYUO | Pt | 50 | 64 | 95% | 98% | 1.03 | 40% | 49% |
 | DATWOM | Pd | 63 | 13 | 100% | 62% | 0.62 | 7% | 7% |
@@ -35,12 +35,14 @@ The ratio of the two shares is 1.02 as a geometric mean over the complexes, with
 The causes were looked for after the results were known:
 
 - **The clean-up with UFF.** This force field prepares all proposals for complexes before GFN2 optimizes them, and it destroys many conformers. The search missed 23 conformers of DATWOM, SAWGAB, LAHYUO, PAWKOQ and ESEWUU. If one cleans up these very structures and optimizes them with GFN2, only one of them comes back. Of 54 conformers that the search had found, 39 do.
-- **Contacts between the metal and C–H bonds.** This explains six of the seven conformers that are missing for DATWOM and SAWGAB. In them, a hydrogen atom on carbon lies 1.93 to 1.95 Å from palladium or 1.78 Å from nickel. In the conformers that were found, this distance is at least 2.26 Å. UFF pushes such hydrogen atoms away. A part of the attraction in GFN2 is a step in its dispersion energy, so DFT may not confirm these contacts.
+- **Contacts between the metal and C–H bonds.** This explains six of the seven conformers that are missing for DATWOM and SAWGAB. In them, a hydrogen atom on carbon lies 1.93 to 1.95 Å from palladium or 1.78 Å from nickel. In the conformers that were found, this distance is at least 2.26 Å. UFF pushes such hydrogen atoms away. DFT does not confirm these contacts. In an optimization of one such conformer of each complex with r²SCAN-3c and CPCM(CH₂Cl₂), the hydrogen atom moves away from the metal, from 1.95 to 3.53 Å in DATWOM and from 1.78 to more than 2.5 Å in SAWGAB. In DATWOM, the conformer then ends in the same minimum as its counterpart without the contact. The comparison is one of GFN2 minima, so these conformers count nevertheless.
 - **Hydrogen bonds in the cadmium complex.** Each of the three ligands of TUXLEE has a COOH group that can form a very short hydrogen bond (1.5 Å) to its carboxylate group, which binds the metal. UFF has no hydrogen bonds and opens them. In a test with 40 of the low conformers, only 1 of 83 hydrogen bonds stayed shorter than 2.2 Å when the clean-up held the torsions, and none when it did not. The clean-up left the structures 33 to 87 kcal/mol above these conformers. After an optimization with GFN2, only 7 and 1 of the 40 were the same conformer again. For four other complexes of this test, the structures are 3 to 21 kcal/mol too high.
 - **An early end.** The searches of these two complexes stopped after 6 and 7% of the evaluations of CREST, because they had found nothing new for a long time.
 - **Little to gain.** CREST finds at least 95% of the conformers of five complexes. Even a program that finds everything would only have reached 1.26 [0.97, 1.64] here. For the other three complexes, CREST finds 50 to 62% and PyConSolv 91 to 100%.
 
-If the other compounds that CREST finds count as missed conformers, the ratio is 1.01 [0.64, 1.59]. After a quarter of the evaluations of CREST, it is 0.98 [0.66, 1.45]. EHAKIH is left out, because CREST refused it twice. The last search, TUXLEE, was finished with a faster filter for unlike structures. The sixth amendment of the protocol describes this. All batches that both versions computed agree in every digit.
+If the other compounds that CREST finds count as missed conformers, the ratio is 1.01 [0.64, 1.59]. After a quarter of the evaluations of CREST, it is 0.98 [0.66, 1.45]. EHAKIH is left out, because CREST refused it twice. The last search, TUXLEE, was finished with a faster filter for unlike structures. The sixth amendment of the protocol describes this. The original search ended two hours after the results had been opened and agrees with the faster one in every digit. The table gives the CPU time of the original search.
+
+The search has been changed since then. It now frees complexes from clashes without UFF, which keeps their hydrogen bonds, pulls C–H bonds to the metal and reuses a Hessian from GFN2 ([guide](ensemble.md#recommended-search)). These eight complexes cannot test the new version, because the changes were made with them in mind.
 
 The values for each complex are in [m9-coverage.csv](m9-coverage.csv).
 
@@ -119,6 +121,7 @@ The simulation does not tell where the copper iodide prefers to be. In the publi
 - **Errors in the corrections.** A third independent review found ten more problems. Most of them were in the corrections above or left open by them. Hydrogen atoms on silicon lost their bonds. MCPB.py bound silicon, arsenic and selenium to their second neighbours, too. The terms of a second metal were taken for those of a ligand, so [Mn₂(CO)₁₀] kept an angle without a valid force constant, and its test simulation crashed. Metals that are held together only by hydrides came apart, and tellurium or antimony in a chelate stayed unbound. All ten are corrected. `--no-new-bonds` stopped optimizations at contacts that would have opened again, and lost 81 of 418 valid minima of three complexes. With the new rule it loses none of them, and still saves 14% of the steps.
 - **Cuts through double bonds.** `--fragment` and `--independent` cut ligands at a given distance from the metal. With the default radius, this went through a double bond in 152 of 1,681 larger complexes of the development file, so that C=O became C–H, for example. In 58, a piece of a ligand lost its connection to the metal, and MCPB.py stops at such pieces after the QM calculations. With the new rules, 5 of these cuts and none of the loose pieces remain. Of 12 such complexes, the old version finished two and the new one all.
 - **Long searches that waited.** A filter sorts out unlike structures before they are compared exactly. It was off for complexes with many equivalent atoms. In a search with 280,000 evaluations, the workers therefore waited three quarters of the time. The new filter is on for all molecules and gives the same results.
+- **Interrupted searches.** After Ctrl+C, or when the system had killed a worker for lack of memory, a search waited forever. It now ends within seconds. The same command continues it, also with fewer workers, and gives the same result as a search without interruption.
 
 ## Limits
 

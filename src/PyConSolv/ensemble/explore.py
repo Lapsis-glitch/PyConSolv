@@ -17,10 +17,10 @@ Units: angstrom, kcal/mol, radians.
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
-from copy import copy
 from functools import partial
 import multiprocessing
 import os
+import signal
 import threading
 
 import numpy as np
@@ -34,7 +34,7 @@ from scipy.special import ndtri
 from PyConSolv.sampling.molecule import wrap
 from . import backends
 from .identity import DistanceIndex
-from .optimizer import first_gain, minimize, starting_hessian
+from .optimizer import Transfer, first_gain, minimize, pulled, starting_hessian
 from .pairs import PairModel
 from .search import Numberings, Organic
 from .surface import BOHR, Crash, limit_threads, open_surface
@@ -42,7 +42,8 @@ from .surface import BOHR, Crash, limit_threads, open_surface
 # How far a torsion may drift, in degrees, while the force field cleans up a proposal, after a first
 # step of at most five. FREE goes to the force-field minimum, where duplicates are recognized without
 # any xTB call. Only half of the GFN2 minima of a glycol in water survive that, but 96% survive with
-# the HELD limit.
+# the HELD limit. In metal complexes, even HELD proposals lose minima with short contacts, so they are
+# only freed from clashes where this is possible.
 FREE, HELD = None, 10.0
 # Held torsions can keep a clash alive. A proposal whose strain remains this far above the lowest one,
 # in kcal/mol, is cleaned up again with twice this room and then with four times. Each round starts
@@ -55,12 +56,13 @@ SAME_BASIN = np.radians(25)
 SAME_START = np.radians(30)  # the same for an earlier start and what the force field made of it
 AGAIN = 0.05  # chance that such a start gives a new minimum after all
 LEFT = np.radians(40)  # a start with a torsion that changed by more has relaxed to other wells
-# Watched optimizations end where the structure is this close to a known minimum, as a share of the
-# RMSD that two equal conformers may have, and where the ends of groups such as CH3 are not further
-# apart than this, in Angstrom. For the same cost, searches made up from 133 recorded optimizations
-# of six complexes then found 3 to 7% more minima. Without the second condition they missed minima
-# that differ by the rotation of a methyl group.
-NEARBY, SAME_END = 0.5, 0.5
+# Watched optimizations end when the next step leads to a known minimum. The limits for the energy and the
+# RMSD are those for two equal conformers, and the ends of groups such as CH3 may be this far apart, in
+# angstrom. In 971 recorded optimizations of four complexes, this saved 15 to 27% of the evaluations on
+# known minima compared with a test of the present structure, and it ended none of the 495 that led to a
+# new one. Without the limit for the ends, searches missed minima that differ by the turn of a methyl
+# group.
+SAME_END = 0.5
 # They also end if they stay too high. After a step that promises to lower the energy by p kcal/mol,
 # it fell by less than this factor times the square root of p in 99% of 4,900 recorded steps. None of
 # the 20 optimizations that this would have ended came down to the parent window.
@@ -77,6 +79,10 @@ CLEAR, SETTLED = 0.2, 0.5
 # each batch of another one. Operators that were poor early on are therefore tried again. The pair
 # model improves with the amount of data, and a trial is cheap because poor starts only wait.
 KEEP, STALE = 0.6, 0.95
+# A search for a complex first computes the Hessian of its input's minimum with the method of the search if
+# that takes no more than this share of the budget. Optimizations that start with it need half as many
+# evaluations as with the Hessian of UFF. The atoms are moved by the second number, in bohr.
+WORTH, SHAKE = 0.1, 0.02
 RETRY = 1.25  # the pair model gets another try whenever its data have grown by this factor
 
 # Name: proposal method, drift limit, proposals per batch. Tried once in this order.
@@ -94,7 +100,12 @@ OPERATORS = {
     "ring_held": ("ring", HELD, 32),
     "place": ("place", FREE, 64),
     "place_held": ("place", HELD, 32),
+    "pull": ("pull", HELD, 16),
 }
+
+# Proposals that are a changed copy of a known structure. Those called "copy" come from a GFN2 minimum of a
+# complex, the others from a minimum of the force field or, for organic molecules, from either.
+MOVED = "move", "copy"
 
 _worker = {}
 
@@ -102,14 +113,25 @@ _worker = {}
 # Work done in the worker processes ----------------------------------------------------------
 
 
-def _follow_parent():
-    """Exit when the calling process is gone. Idle pool workers would otherwise stay forever."""
-    multiprocessing.parent_process().join()
+def _exit(*_):
+    backends.stop_all()
     os._exit(1)
 
 
-def _start(system, info, timeout):
-    threading.Thread(target=_follow_parent, daemon=True).start()
+def _follow_parent():
+    """Exit when the calling process is gone. Idle pool workers would otherwise stay forever."""
+    multiprocessing.parent_process().join()
+    _exit()
+
+
+def _start(system, info, timeout, known=None):
+    """known is a minimum and its Hessian, in atomic units."""
+    if multiprocessing.parent_process():
+        threading.Thread(target=_follow_parent, daemon=True).start()
+        # An exception, such as that of the handler from __main__, would only end the present job. The
+        # worker would go on, and a pool that ends because another worker has died would wait for it.
+        for number in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(number, _exit)
     limit_threads()
     os.environ.update(backends.single_thread())  # for libraries that are loaded later
     if not isinstance(system, Organic):  # a molecule
@@ -118,6 +140,7 @@ def _start(system, info, timeout):
         system=system,
         contacts=Contacts(system),
         surface=lambda: open_surface(info, system.elements, timeout),
+        transfer=known and Transfer(system.internal(known[0]), *known, system.contact_hessian),
     )
 
 
@@ -125,14 +148,21 @@ def _settle(job, limit=np.inf):
     """Build a proposal and clean it up. Returns geometry, force-field energy and strain, or None.
 
     The energy is only given for a force-field minimum. Held torsions may drift further as long as
-    the strain is above the limit.
+    the strain is above the limit. In complexes, the force field is not used for proposals with held
+    torsions if a soft repulsion is enough to remove their clashes.
     """
     kind, start, drift = job
     system = _worker["system"]
+    if kind == "copy":  # it keeps the bond lengths and angles that GFN2 has given its parent
+        system = system.adapted(start)
     if kind == "embed":
         start = system.embed(start)
     elif kind == "contact":
         start = _worker["contacts"].propose(np.random.default_rng(start))
+    if start is not None and drift is not FREE and system.gentle:
+        x, limit = system.parted(start), np.inf
+        if x is not None and not system.crowded(x) and not system.validated(x):
+            return x, None, np.inf
     x = None if start is None else system.tidy(start)
     if drift is not FREE:
         for room in (drift, 2 * drift, 4 * drift):
@@ -150,12 +180,14 @@ def _settle(job, limit=np.inf):
 
 
 def _hessian(x, h=0.003):
-    """Starting Hessian for the optimizer at x (bohr), from the force field.
+    """Starting Hessian for the optimizer at x (bohr), from a known minimum or from the force field.
 
-    Its error against GFN2 is 10 to 30%. It costs about a third of an xTB evaluation and saves two
-    on average.
+    The error of MMFF94 against GFN2 is 10 to 30%. It costs about a third of an xTB evaluation and
+    saves two on average.
     """
     system, flat = _worker["system"], (x * BOHR).ravel()
+    if _worker.get("transfer"):
+        return _worker["transfer"](system.internal(x), x)
     field = system.curvature(x * BOHR)
 
     def gradient(positions):
@@ -193,8 +225,7 @@ class Watch:
     """
 
     def __init__(self, identity, ceiling, minima):
-        self.identity, self.ceiling = copy(identity), ceiling
-        self.identity.rmsd = NEARBY * identity.rmsd
+        self.identity, self.ceiling = identity, ceiling
         self.energies = np.array([m["energy"] for m in minima])
         self.geometries = np.array([m["x"] for m in minima])
         self.radii = np.array([self._radii(x) for x in self.geometries])
@@ -209,14 +240,17 @@ class Watch:
         """Sorted distances from the centre. Their deviation is at most the RMSD of two structures."""
         return np.sort(np.linalg.norm(self.identity._coords(x), axis=1))
 
-    def __call__(self, x, energy, change):
-        """What to note about an optimization that can end here, or None."""
-        x, energy = x * BOHR, energy * backends.HARTREE
-        room = DEPTH * np.sqrt(max(-change * backends.HARTREE, 0.0))
-        if energy - room > self.ceiling:
+    def __call__(self, energy, change, target):
+        """What to note about an optimization that can end here, or None.
+
+        It has reached this energy, and the next step promises the change and leads to the target.
+        """
+        x, energy, change = target * BOHR, energy * backends.HARTREE, change * backends.HARTREE
+        if energy - DEPTH * np.sqrt(max(-change, 0.0)) > self.ceiling:
             return dict(stopped="high", energy=energy)
-        above = energy - self.energies
-        near = np.flatnonzero((above > -0.1) & (above < room + 0.1))
+        # An optimization cannot end in a minimum that it has already passed.
+        ahead = np.abs(energy + change - self.energies) < Archive.TOLERANCE
+        near = np.flatnonzero(ahead & (energy > self.energies - 0.1))
         if len(near):
             apart = np.sqrt(((self.radii[near] - self._radii(x)) ** 2).mean(axis=1))
             for j in near[apart <= self.identity.rmsd]:
@@ -250,23 +284,32 @@ def _relax(job, watch=None):
     the optimization has been ended, `stopped` does.
     """
     x, energy, gradient = job
-    system, surface, x = _worker["system"], _worker["surface"](), np.asarray(x) / BOHR
     first = energy / backends.HARTREE, np.asarray(gradient)
+    return _optimized(partial(minimize, first=first), x, watch)
 
-    def stop(x, energy, change):
+
+def _pull(job, watch=None):
+    """The same after a spring has pulled two atoms to a distance in angstrom."""
+    x, atoms, length = job
+    return _optimized(partial(pulled, atoms=atoms, length=length / BOHR), x, watch)
+
+
+def _optimized(optimizer, x, watch):
+    system, surface, x = _worker["system"], _worker["surface"](), np.asarray(x) / BOHR
+
+    def stop(x, energy, change, target):
         if system.collapsed(x * BOHR):
             return dict(stopped="collapse")
         # Many contacts on the way open again.
         if abs(change) * backends.HARTREE < SETTLED and system.overbound(x * BOHR, CLEAR):
             return dict(stopped="new_bond")
-        return watch and watch(x, energy, change)
+        return watch and watch(energy, change, target)
     try:
-        x, energy, converged = minimize(
+        x, energy, converged = optimizer(
             system.internal(x),
             surface,
             x,
-            first,
-            _hessian(x),
+            hessian=_hessian(x),
             limit=system.patience,
             stop=stop if system.watched else None,
         )
@@ -283,6 +326,23 @@ def _relax(job, watch=None):
         if issue:
             result.update(issue=issue)
     return result
+
+
+def _slopes(job):
+    """Changes of the gradient with the position of one atom, or None after a failure. Atomic units."""
+    x, atom = np.asarray(job[0]), job[1]
+    surface, out = _worker["surface"](), []
+    try:
+        for axis in range(3):
+            move = np.zeros_like(x)
+            move[atom, axis] = SHAKE
+            ahead, behind = surface(x + move)[1], surface(x - move)[1]
+            out.append(np.round((ahead - behind).ravel() / (2 * SHAKE), 7).tolist())
+    except Crash as error:
+        return dict(crash=str(error))
+    except (RuntimeError, ValueError):
+        return None
+    return out
 
 
 def _minimum(x):
@@ -600,6 +660,7 @@ class Explorer:
         self.forecast = {FREE: Forecast(), HELD: Forecast()}
         self.promise = {}  # discoveries and evaluations to expect from each operator, fading
         self.trust = {}  # actual and expected discoveries from the starts of each operator, fading
+        self.pulled = set()  # minima and the bonds that have been pulled to a metal in them
         self.reach = 1.0  # factor for SAME_BASIN and SAME_START
         self.evaluations = self.relaxations = self.batches = self.optimizations = 0
         self.lost = dict(invalid=0, repeated=0, failed=0, known=0)
@@ -611,7 +672,8 @@ class Explorer:
         flexible += len(system.invertible) + len(system.flips)
         usable = dict(OPERATORS)
         if not system.q:
-            usable = {k: v for k, v in usable.items() if v[0] in ("explore", "embed", "ring")}
+            rigid = "explore", "embed", "ring", "pull"
+            usable = {k: v for k, v in usable.items() if v[0] in rigid}
         if not flexible:
             usable.pop("embed", None)  # torsion moves already reach everything
         if not system.cranks:
@@ -620,6 +682,8 @@ class Explorer:
             usable = {k: v for k, v in usable.items() if v[0] != "place"}
         if not Contacts(system).pairs:
             usable = {k: v for k, v in usable.items() if v[0] != "contact"}
+        if not len(system.reachable):
+            usable.pop("pull", None)
         self.operators = {
             k: dict(proposals=0, found=0, cost=0.0)
             for k in usable
@@ -695,7 +759,7 @@ class Explorer:
         ):
             if result is None:
                 self.lost["invalid"] += 1
-                if how == "move" and kind is not FREE:
+                if how in MOVED and kind is not FREE:
                     self.learn(start, np.inf)
                 continue
             x, energy, strain = result
@@ -708,7 +772,7 @@ class Explorer:
             new = self.sift(fresh, kind)
             self.lost["repeated"] += len(fresh) - len(new)
             fresh = new
-        for x in fresh + [start for how, start, _ in proposals if how == "move"]:
+        for x in fresh + [start for how, start, _ in proposals if how in MOVED]:
             self.visited[kind].add(self.numberings.fingerprints(x))
         starts = self.price(fresh, kind, origin)
         if self.forecast[kind].ready:
@@ -727,12 +791,15 @@ class Explorer:
         found = np.append(0.0, np.cumsum(np.take(chance, order)))
         spent = np.append(0.0, np.cumsum(np.take(price, order))) + cost
         best = int(np.argmax(found / spent))
+        self.rate(origin, found[best], spent[best])
+
+    def rate(self, origin, found, spent):
+        """Add the discoveries and evaluations of a batch to what its operator promises."""
         for name in self.promise:
             self.promise[name] = self.promise[name] * (KEEP if name == origin else STALE)
         for name in self.trust:
             self.trust[name] = self.trust[name] * STALE
-        old = self.promise.get(origin, np.zeros(2))
-        self.promise[origin] = old + (found[best], spent[best])
+        self.promise[origin] = self.promise.get(origin, np.zeros(2)) + (found, spent)
 
     def yields(self, names):
         """Expected discoveries and evaluations of operators.
@@ -881,12 +948,8 @@ class Explorer:
 
     def optimize(self, starts):
         """Optimize starts and return the origins of new low minima."""
-        jobs, relax = [(s["x"].tolist(), s["energy"], s["gradient"].tolist()) for s in starts], _relax
-        if self.system.watched:
-            # Minima up to the parent window are kept, as they can seed moves.
-            ceiling = self.minima.floor + max(self.window, PARENT_WINDOW)
-            relax = partial(_relax, watch=Watch(self.identity, ceiling, self.minima.rows))
-        rows = self.computed("relax", relax, jobs)
+        jobs = [(s["x"].tolist(), s["energy"], s["gradient"].tolist()) for s in starts]
+        rows = self.computed("relax", self.watched(_relax), jobs)
         self.evaluations += sum(row["evaluations"] for row in rows)
         self.optimizations += len(rows)
         successful = set()
@@ -898,34 +961,76 @@ class Explorer:
             if judged[start["kind"]]:
                 trust = 0.98 * self.trust.get(origin, np.zeros(2))
                 self.trust[origin] = trust + (0.0, start["chance"])
-            row = self.accepted(row)
             if self.system.vague:  # starts like this one end like it
                 self.basins.add(self.numberings.fingerprints(start["x"]))
-            if "x" not in row or "issue" in row:
-                reason = "new_bond" if row.get("stopped") == "new_bond" else "failed"
-                self.lost[reason] = self.lost.get(reason, 0) + 1
-                if "issue" in row and "stopped" not in row:
-                    self.note_change(row)
+            end = self.judge(row, origin)
+            if end is None:
                 continue
-            energy, x = row["energy"], self.numberings.canonical(row["x"])
+            energy, x, new, low = end
             self.correct(start, energy, x)
             self.learn(x, energy)
-            if "stopped" in row:
-                new = self.ended(row, energy, x)
-            else:
-                new = self.keep(energy, x, origin)
-                self.lost["known"] += not new
             change = energy - start["energy"]
             forecast.add(start["energy"], start["gain"], change, start["distance"], new)
-            if not new or "stopped" in row:
-                continue
-            if energy <= self.minima.floor + self.window:
-                self.spend(origin, 0, found=1)
+            if low:
                 successful.add(origin)
                 if judged[start["kind"]]:
                     self.trust[origin] += (1.0, 0.0)
         self.note()
         return successful
+
+    def watched(self, optimize):
+        """An optimization that ends early where this saves much. Minima up to the parent window are
+        kept, as they can seed moves."""
+        if not self.system.watched:
+            return optimize
+        ceiling = self.minima.floor + max(self.window, PARENT_WINDOW)
+        return partial(optimize, watch=Watch(self.identity, ceiling, self.minima.rows))
+
+    def judge(self, row, origin):
+        """Note where an optimization has ended.
+
+        Returns the energy, the geometry, whether it is a new place and whether it is a new low minimum,
+        or None after a failure.
+        """
+        row = self.accepted(row)
+        if "x" not in row or "issue" in row:
+            reason = "new_bond" if row.get("stopped") == "new_bond" else "failed"
+            self.lost[reason] = self.lost.get(reason, 0) + 1
+            if "issue" in row and "stopped" not in row:
+                self.note_change(row)
+            return None
+        energy, x = row["energy"], self.numberings.canonical(row["x"])
+        if "stopped" in row:
+            return energy, x, self.ended(row, energy, x), False
+        new = self.keep(energy, x, origin)
+        self.lost["known"] += not new
+        low = new and energy <= self.minima.floor + self.window
+        self.spend(origin, 0, found=int(low))
+        return energy, x, new, low
+
+    def pull(self, n):
+        """Pull C-H bonds to the metals in low minima, each of them once.
+
+        Minima with such an agostic bond are narrow, and their torsions can be those of a minimum
+        without it. Moves of torsions therefore miss them. Returns the operator if it found something.
+        """
+        jobs = []
+        for i in self.low().tolist():
+            x = self.minima.rows[i]["x"]
+            for atoms, length in self.system.agostic(x):
+                if len(jobs) < n and (i, atoms) not in self.pulled:
+                    self.pulled.add((i, atoms))
+                    jobs.append((x.tolist(), atoms, length))
+        rows = self.computed("pull", self.watched(_pull), jobs)
+        spent = sum(row["evaluations"] for row in rows)
+        self.evaluations += spent
+        self.optimizations += len(rows)
+        self.operators["pull"]["proposals"] += len(rows)
+        self.spend("pull", spent)
+        found = sum(end is not None and end[-1] for end in [self.judge(r, "pull") for r in rows])
+        self.rate("pull", found, spent or n)
+        self.note()
+        return {"pull"} if found else set()
 
     def ended(self, row, energy, x):
         """Note an optimization that the watch has ended. Returns whether it led somewhere new."""
@@ -986,6 +1091,16 @@ class Explorer:
 
         return self.record(tag, meta, run)["rows"]
 
+    def attempt(self, name):
+        """Screen the next proposals of an operator. Returns whether any of them was valid."""
+        proposals = self.propose(name)
+        self.operators[name]["proposals"] += len(proposals)
+        self.spend(name, FORCE_FIELD_COST * len(proposals))
+        if proposals:
+            return self.screen(proposals, name)
+        self.offer(name, OPERATORS[name][2])
+        return True
+
     # Proposal methods return (kind, start) ---------------------------------------------------
 
     def propose(self, name):
@@ -1000,7 +1115,8 @@ class Explorer:
         if ranked:
             guess = self.surrogate().sampled(np.array([self.system.angles(x) for x in moves]))
             moves = [moves[i] for i in np.argsort(guess, kind="stable")]
-        out = [("move", moves[i], drift) for i in self.untried(moves, drift, n)]
+        how = "copy" if self.system.adapts and method != "explore" else "move"
+        out = [(how, moves[i], drift) for i in self.untried(moves, drift, n)]
         return out + [(*p, drift) for p in proposals if p[0] != "move"]
 
     def surrogate(self):
@@ -1244,13 +1360,11 @@ class Explorer:
             if name == "pair":
                 self.asked = len(self.learned)
             self.promise.setdefault(name, np.zeros(2))
-            proposals = self.propose(name)
-            self.operators[name]["proposals"] += len(proposals)
-            self.spend(name, FORCE_FIELD_COST * len(proposals))
-            usable = self.screen(proposals, name) if proposals else True
-            if not proposals:
-                self.offer(name, OPERATORS[name][2])
-            successful = self.harvest(budget, once=bool(untried))
+            if name == "pull":
+                usable, successful = True, self.pull(OPERATORS[name][2])
+            else:
+                usable, successful = self.attempt(name), set()
+            successful |= self.harvest(budget, once=bool(untried))
             if successful:
                 last = self.cost
                 silent = {o: min(k, quiet - 1) for o, k in silent.items()}
@@ -1283,6 +1397,27 @@ def _input_minimum(system, info, timeout, record):
     return record("explore-input", meta, run)
 
 
+def _known_hessian(system, info, workers, timeout, x, record):
+    """The Hessian of the method at a minimum (bohr), or None after a failure."""
+    jobs = [(x.tolist(), atom) for atom in range(len(x))]
+
+    def run():
+        with ProcessPoolExecutor(
+            workers, initializer=_start, initargs=(system, info, timeout)
+        ) as pool:
+            rows = list(pool.map(_slopes, jobs))
+        crashes = [row["crash"] for row in rows if isinstance(row, dict)]
+        if crashes:
+            raise RuntimeError(f"The Hessian of the input failed. {crashes[0]}")
+        return dict(rows=rows)
+
+    rows = record("explore-hessian", dict(input_sha256=backends.fingerprint(jobs)), run)["rows"]
+    if None in rows:
+        return None
+    hessian = np.concatenate(rows)
+    return 0.5 * (hessian + hessian.T)
+
+
 def explore(
     system,
     identity,
@@ -1299,13 +1434,17 @@ def explore(
     operators=None,
 ):
     """Run a complete search and return the Explorer."""
-    first = None
+    first = known = None
     if system.adapts:
         first = _input_minimum(system, info, timeout, record)
         if "x" in first and "issue" not in first:  # otherwise the shape of the input has to do
-            system = system.adapted(first["x"])
+            system, x = system.adapted(first["x"]), np.asarray(first["x"]) / BOHR
+            if 2 * x.size <= WORTH * budget:
+                hessian = _known_hessian(system, info, workers, timeout, x, record)
+                known = None if hessian is None else (x, hessian)
+                first = dict(first, evaluations=first["evaluations"] + 2 * x.size)
     with ProcessPoolExecutor(
-        workers, initializer=_start, initargs=(system, info, timeout)
+        workers, initializer=_start, initargs=(system, info, timeout, known)
     ) as pool:
         state = Explorer(system, identity, seed, window, pool, record, operators)
         flexible = system.ring_freedom + system.sphere_freedom + len(system.q)

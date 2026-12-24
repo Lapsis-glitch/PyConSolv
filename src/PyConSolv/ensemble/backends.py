@@ -29,7 +29,7 @@ SOLVENTS = {
     "toluene": "toluene",
     "hexane": "hexane",
 }
-_running = set()  # optimizers started by this process
+_running = set()  # programs started by this process
 
 
 class SaddlePoint(ValueError):
@@ -165,8 +165,33 @@ def _lowest_mode(path, atoms):
     return mode if mode.shape == (atoms, 3) and np.abs(mode).max() > 0 else None
 
 
+def launch(cmd, folder, stdout, timeout):
+    """Run a program in its own process group, on one thread. Returns its exit code and output."""
+    process = subprocess.Popen(
+        cmd,
+        cwd=folder,
+        env=single_thread(),
+        stdout=stdout,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    _running.add(process)
+    try:
+        output, _ = process.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        raise
+    finally:
+        _running.discard(process)
+    return process.returncode, output
+
+
 def stop_all():
-    """Kill the running optimizers, which have their own process groups."""
+    """Kill the running programs, which have their own process groups."""
     for process in list(_running):
         try:
             os.killpg(process.pid, signal.SIGKILL)
@@ -233,30 +258,10 @@ def optimize(folder, info, elements, x, timeout):
         cmd += [str(Path(__file__).with_name("mace_worker.py")), info["model"]]
     else:
         cmd = xtb_command(info) + ["--ohess" if info["frequencies"] else "--opt", "vtight"]
-    env = single_thread()
     log = folder / "output.log"
     (folder / "command.json").write_text(json.dumps(cmd))
     with log.open("wb") as stream:
-        process = subprocess.Popen(
-            cmd,
-            cwd=folder,
-            stdout=stream,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
-        )
-        _running.add(process)
-        try:
-            code = process.wait(timeout=timeout)
-        except BaseException:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
-            raise
-        finally:
-            _running.discard(process)
+        code, _ = launch(cmd, folder, stream, timeout)
     if code:
         raise RuntimeError(f"{method} exited {code}. See {log}")
     return parse(folder, info, elements, log.read_text(errors="replace"))

@@ -97,6 +97,14 @@ class Internal:
         """Values and derivatives of all coordinates."""
         return self.values(x), self.derivatives(x)
 
+    def names(self):
+        """The atoms and the kind of each coordinate, to find it again in other sets."""
+        kinds = "bonds", "angles", "torsions"
+        plain = [(kind, *row) for kind in kinds for row in getattr(self, kind).tolist()]
+        bends = [("bends", *bend, side) for bend in self.bends for side in (0, 1)]
+        whole = [("position", k) for k in range(3 * self.atoms)] if self.whole else []
+        return plain + bends + [("corners", *row) for row in self.corners.tolist()] + whole
+
     def renewed(self, x):
         """Coordinates that suit x better, or None.
 
@@ -338,6 +346,28 @@ def starting_hessian(internal, x, cartesian):
     return (moves * curvature) @ moves.T + (rest * internal.constants) @ rest
 
 
+class Transfer:
+    """The Hessian of one minimum as a starting Hessian for other conformers.
+
+    In internal coordinates, the constants of bonds, angles and torsions are nearly the same
+    everywhere. What differs are the contacts between atoms. contacts(x) returns their share of the
+    Cartesian Hessian.
+    """
+
+    def __init__(self, internal, x, cartesian, contacts):
+        self.contacts = contacts
+        self.place = {name: k for k, name in enumerate(internal.names())}
+        self.hessian = starting_hessian(internal, x, cartesian - contacts(x))
+
+    def __call__(self, internal, x):
+        place = np.array([self.place.get(name, -1) for name in internal.names()])
+        shared = np.flatnonzero(place >= 0)
+        hessian = np.diag(internal.constants)
+        hessian[np.ix_(shared, shared)] = self.hessian[np.ix_(place[shared], place[shared])]
+        b = internal.derivatives(x)
+        return starting_hessian(internal, x, b.T @ hessian @ b + self.contacts(x))
+
+
 def first_gain(internal, x, energy, gradient, hessian=None, trust=1.0):
     """Energy change that the starting model predicts for the first step.
 
@@ -366,20 +396,54 @@ def minimize(
     limits lie between the levels "tight" and "vtight" of xTB. On flexible molecules 95% of the
     energies end within 0.015 kcal/mol of the minimum.
 
-    `stop(x, energy, change)` can end the minimization before every step. It gets the energy change
-    that the next step promises. Any true answer is returned instead of the convergence.
+    `stop(x, energy, change, target)` can end the minimization before every step. It also gets the
+    energy change that the next step promises and the geometry to which it leads. Any true answer is
+    returned instead of the convergence.
     """
     hessian = np.diag(internal.constants) if hessian is None else hessian
-    here, trust = Model(internal, x, *(first or surface(x))), 1.0
+    here = Model(internal, x, *(first or surface(x)))
+    here, _, answer = _descend(surface, here, hessian, 1.0, gradient, energy, limit, stop)
+    return here.x, here.energy, answer
+
+
+def pulled(internal, surface, x, hessian, *, atoms, length, force=0.1, limit=100, stop=None):
+    """Minimum next to the place where a spring has pulled two atoms together, like `minimize`.
+
+    The spring goes as soon as the energy hardly changes, or after 25 steps. A minimum that owes its
+    existence to such a contact is narrow. The Hessian with the curvature found so far and short
+    steps keep the minimizer from jumping out of it. All values are in atomic units.
+    """
+
+    def spring(x):
+        bond, slope = x[atoms[0]] - x[atoms[1]], np.zeros_like(x)
+        distance = np.linalg.norm(bond)
+        slope[atoms[0]] = force * (1 - length / distance) * bond
+        slope[atoms[1]] = -slope[atoms[0]]
+        return 0.5 * force * (distance - length) ** 2, slope
+
+    def held(x):
+        (energy, slope), (more, pull) = surface(x), spring(x)
+        return energy + more, slope + pull
+
+    here = Model(internal, x, *held(x))
+    here, hessian, _ = _descend(held, here, hessian, 0.5, 5e-3, 1e-4, 25, None)
+    more, pull = spring(here.x)
+    here = Model(here.internal, here.x, here.energy - more, here.gradient.reshape(-1, 3) - pull)
+    here, _, answer = _descend(surface, here, hessian, 0.1, 5e-4, 1e-6, limit, stop)
+    return here.x, here.energy, answer
+
+
+def _descend(surface, here, hessian, trust, gradient, energy, limit, stop):
+    """Follow the energy down from a model. Returns the last model, the Hessian and the answer."""
     for _ in range(limit - 1):
         step, predicted, size = here.step(hessian, trust)
-        answer = stop and stop(here.x, here.energy, predicted)
-        if answer:
-            return here.x, here.energy, answer
         y = here.moved(step)
-        there = Model(internal, y, *surface(y))
+        answer = stop and stop(here.x, here.energy, predicted, y)
+        if answer:
+            return here, hessian, answer
+        there = Model(here.internal, y, *surface(y))
         # Damped BFGS update, which keeps the Hessian positive
-        d, change = internal.difference(there.q, here.q), there.force - here.force
+        d, change = here.internal.difference(there.q, here.q), there.force - here.force
         hd = hessian @ d
         dhd, dc = d @ hd, d @ change
         if dhd > 1e-14:
@@ -395,10 +459,9 @@ def minimize(
         if rise < 1e-4:  # otherwise try a shorter step from the same place
             here = there
             if abs(rise) < energy and np.linalg.norm(here.gradient) < gradient:
-                return here.x, here.energy, True
-            other = internal.renewed(here.x)
+                return here, hessian, True
+            other = here.internal.renewed(here.x)
             if other is not None:
                 hessian = starting_hessian(other, here.x, here.b.T @ hessian @ here.b)
-                internal, slope = other, here.gradient.reshape(-1, 3)
-                here = Model(internal, here.x, here.energy, slope)
-    return here.x, here.energy, False
+                here = Model(other, here.x, here.energy, here.gradient.reshape(-1, 3))
+    return here, hessian, False

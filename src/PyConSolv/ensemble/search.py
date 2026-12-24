@@ -162,6 +162,8 @@ class Organic(System):
     watched = False  # do optimizations end early if they will find nothing new?
     persistence = 2  # a search that finds nothing more ends at this multiple of its last discovery
     steps = 300  # of the force field to clean up proposals that keep their torsions
+    reachable = ()  # metals and hydrogen atoms that may bind to them
+    gentle = False  # do these only lose their clashes, without a step towards a force-field minimum?
     settling = 2000  # most steps of the force field to find a minimum
     sphere_freedom = 0  # ligands that can change their place around a metal
     folds = []  # flat chelate rings as parts for `crank`
