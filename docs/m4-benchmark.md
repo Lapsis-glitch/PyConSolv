@@ -1,5 +1,17 @@
 # Gas-phase generator pilot
 
+> **Correction, 2026-12-22. CREST is ahead of PyConSolv on this panel, not behind it.** The scores below count a conformer and its mirror image as two classes. All eight molecules are achiral, so the two always have the same energy and are the same conformer. CREST lists one of them and PyConSolv listed both, so CREST was credited with only about half of what it had found. With mirror images merged, the lead of 10.5 points becomes a deficit of 24.2 points:
+>
+> | Generator | Coverage as published | Mirror images merged |
+> |---|---:|---:|
+> | CREST standard | 50.94% | **88.6%** |
+> | CREST quick | 50.05% | 83.8% |
+> | PyConSolv energy | 61.45% | 64.4% |
+> | ETKDGv3 + MMFF | 58.96% | 63.0% |
+> | OpenConf ensemble | 29.00% | 35.2% |
+>
+> PyConSolv energy − standard CREST is −24.2 points (paired molecule bootstrap −36.7 to −11.7), and −15.1 (−33.3 to +1.5) with the DFT energies, where +16.8 was published. The ten-structure cap also hides most of what CREST finds. `python tools/m8_mirrors.py` repeats this from the recorded data ([per-run values](m8-mirrors.csv)). Since this correction, the search merges mirror images by default. The [M8 protocol](m8-protocol.md) compares complete ensembles. The text below is unchanged.
+
 [Per-run CSV](m4-results.csv) covers eight small organics and three starting seeds per arm. Each arm supplied up to ten structures in returned order to the same GFN2-xTB very tight optimization and Hessian. We reject changed connectivity, detected stereo changes and nonpositive vibrational modes. We pool surviving structures per molecule and greedily group in energy order with graph symmetry, proper rotations, 0.25 Å RMSD and polar-H direction checks. Coverage is the mean fraction of those observed classes within 3 kcal/mol of the best observed electronic energy. The energy safeguard counts runs within 0.5 kcal/mol. This is a retrospective, incomplete denominator on a surface also used by CREST.
 
 | Generator | Coverage | Mean hits at 5 / 10 | Within 0.5 | Failed / tried | Median generation / total s |

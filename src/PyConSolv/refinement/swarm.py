@@ -74,6 +74,9 @@ def swarm(
         code=digest(__file__),
     )
     root = Path(output).resolve()
+    masses = [system.getParticleMass(i)._value for i in range(n)]
+    freedom = 3 * sum(m > 0 for m in masses) - system.getNumConstraints()
+    freedom -= 3 * any(isinstance(f, mm.CMMotionRemover) for f in system.getForces())
 
     def simulate(index):
         integrator = mm.LangevinMiddleIntegrator(temperature, 1.0, 0.001)
@@ -84,11 +87,14 @@ def swarm(
         ctx.computeVirtualSites()
         mm.LocalEnergyMinimizer.minimize(ctx, 10.0, 1000)
         ctx.setVelocitiesToTemperature(temperature, seed + 2 * index + 1)
+        # A minimized box takes up half of the kinetic energy. Strong friction replaces it in time.
+        integrator.setFriction(10.0)
         for k in (1000.0, 100.0, 10.0):
             ctx.setParameter("pcs_k", k)
             integrator.step(release)
         ctx.setParameter("pcs_k", 0.0)
         integrator.step(equilibration)
+        integrator.setFriction(1.0)
         frames = []
         for _ in range(blocks):
             integrator.step(stride)
@@ -96,9 +102,23 @@ def swarm(
             xyz = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
             energy = state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
             if not np.isfinite(energy) or not np.isfinite(xyz).all():
-                raise RuntimeError("Unstable solvent trajectory")
-            frames.append(dict(solute_nm=xyz[list(solute)].tolist(), potential_kj_mol=energy))
+                raise mm.OpenMMException("nonfinite energy or coordinates")
+            kinetic = state.getKineticEnergy().value_in_unit(unit.kilojoule_per_mole)
+            frames.append(
+                dict(
+                    solute_nm=xyz[list(solute)].tolist(),
+                    potential_kj_mol=energy,
+                    temperature_k=2 * kinetic / (freedom * 8.31446261815324e-3),
+                )
+            )
         return dict(frames=frames, production_ps=blocks * stride / 1000, seed=seed + 2 * index)
+
+    def attempt(index):
+        """One unstable replica must not discard the others."""
+        try:
+            return simulate(index)
+        except mm.OpenMMException as e:
+            return dict(error=f"Unstable trajectory: {e}", seed=seed + 2 * index)
 
     with _lock(root):
         path = root / "swarm.json"
@@ -111,7 +131,7 @@ def swarm(
         (root / "records").mkdir(exist_ok=True)
         return [
             _checkpoint(
-                root, f"replica-{i:06}", dict(settings=_checksum(settings)), lambda: simulate(i)
+                root, f"replica-{i:06}", dict(settings=_checksum(settings)), lambda: attempt(i)
             )
             for i in range(replicas)
         ]

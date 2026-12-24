@@ -1,0 +1,1075 @@
+"""Multilevel conformer search on an xTB surface.
+
+Every proposal passes a funnel of rising cost:
+
+    torsion move or embedding -> force-field clean-up -> new at that level? -> one xTB energy
+    -> likely to end inside the window? -> xTB optimization -> new minimum?
+
+Starts that promise less than new proposals would bring wait until those become less productive.
+Proposal operators compete for a budget counted in xTB energy or gradient evaluations, the unit in
+which CREST reports its own cost. A force-field clean-up counts as one evaluation. All random choices
+are made in the calling process and batches are merged in order, so the result does not depend on the
+number of workers.
+
+Units: angstrom, kcal/mol, radians.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
+import multiprocessing
+import os
+import threading
+
+import numpy as np
+from rdkit import Chem, DistanceGeometry
+from rdkit.Chem import rdDistGeom
+from scipy.spatial import cKDTree
+from scipy.special import ndtri
+
+from PyConSolv.sampling.molecule import embed, wrap
+from . import backends
+from .identity import DistanceIndex
+from .optimizer import Internal, first_gain, minimize, starting_hessian
+from .pairs import PairModel
+from .search import Numberings, Organic
+from .surface import BOHR, Crash, limit_threads, open_surface
+
+# How far a torsion may drift, in degrees, while the force field cleans up a proposal, after a first
+# step of at most five. FREE goes to the force-field minimum, where duplicates are recognized without
+# any xTB call. Only half of the GFN2 minima of a glycol in water survive that, but 96% survive with
+# the HELD limit.
+FREE, HELD = None, 10.0
+# Held torsions can keep a clash alive. A proposal whose strain remains this far above the lowest one,
+# in kcal/mol, is cleaned up again with twice this room and then with four times. Each round starts
+# where the last one ended, so its torsions can turn much further in total.
+STRAIN = 15.0
+FORCE_FIELD_COST = 1.0  # one force-field clean-up in units of one xTB evaluation
+PARENT_WINDOW = 6.0  # minima this far above the lowest one can still seed moves
+# Starts whose torsions all lie this close to a known minimum end up there again 19 times out of 20.
+SAME_BASIN = np.radians(25)
+SAME_START = np.radians(30)  # the same for an earlier start and what the force field made of it
+LEFT = np.radians(40)  # a start with a torsion that changed by more has relaxed to other wells
+# A search that finds nothing more goes on with these limits reduced by the first factor, because
+# some minima lie closer together, but not below the second.
+CLOSER, CLOSEST = 0.6, 0.3
+CANDIDATES = 4  # moves drawn for each one that is used; the pair model selects them
+LEAST, MOST = 0.02, 0.9  # limits for the chance of success that an optimization needs
+# What an operator promises fades by the first factor with each batch of its own and by the second with
+# each batch of another one. Operators that were poor early on are therefore tried again. The pair
+# model improves with the amount of data, and a trial is cheap because poor starts only wait.
+KEEP, STALE = 0.6, 0.95
+RETRY = 1.25  # the pair model gets another try whenever its data have grown by this factor
+
+# Name: proposal method, drift limit, proposals per batch. Tried once in this order.
+OPERATORS = {
+    "explore": ("explore", FREE, 128),
+    "embed": ("embed", FREE, 64),
+    "ring": ("ring", FREE, 96),
+    "contact": ("contact", FREE, 96),
+    "segment": ("segment", FREE, 96),
+    "kick": ("kick", FREE, 96),
+    "pair": ("pair", HELD, 32),
+    "segment_held": ("segment", HELD, 32),
+    "kick_held": ("kick", HELD, 32),
+    "contact_held": ("contact", HELD, 32),
+    "ring_held": ("ring", HELD, 32),
+}
+
+_worker = {}
+
+
+# Work done in the worker processes ----------------------------------------------------------
+
+
+def _follow_parent():
+    """Exit when the calling process is gone. Idle pool workers would otherwise stay forever."""
+    multiprocessing.parent_process().join()
+    os._exit(1)
+
+
+def _start(mol, info, timeout):
+    threading.Thread(target=_follow_parent, daemon=True).start()
+    limit_threads()
+    os.environ.update(backends.single_thread())  # for libraries that are loaded later
+    system = Organic(mol)
+    _worker.update(
+        system=system,
+        contacts=Contacts(system.mol),
+        internal=Internal(system.mol),
+        surface=lambda: open_surface(info, system.elements, timeout),
+    )
+
+
+def _settle(job, limit=np.inf):
+    """Build a proposal and clean it up. Returns geometry, force-field energy and strain, or None.
+
+    The energy is only given for a force-field minimum. Held torsions may drift further as long as
+    the strain is above the limit.
+    """
+    kind, start, drift = job
+    system = _worker["system"]
+    if kind == "embed":
+        start = embed(system.mol, start, tries=10)
+    elif kind == "contact":
+        start = _worker["contacts"].propose(np.random.default_rng(start))
+    x = None if start is None else system.tidy(start)
+    if drift is not FREE:
+        for room in (drift, 2 * drift, 4 * drift):
+            x = None if x is None else system.tidy(x, room, steps=300)
+            if x is None or system.strain(x) <= limit:
+                break
+    if x is None or system.validated(x):
+        return None
+    if drift is not FREE:
+        return x, None, system.strain(x)
+    result = system.relax(x, steps=2000)
+    if result.reason or system.validated(result.x):
+        return None
+    return result.x, result.energy, system.strain(result.x)
+
+
+def _hessian(x, h=0.003):
+    """Starting Hessian for the optimizer at x (bohr), from the force field.
+
+    Its error against GFN2 is 10 to 30%. It costs about a third of an xTB evaluation and saves two
+    on average.
+    """
+    system, internal, flat = _worker["system"], _worker["internal"], (x * BOHR).ravel()
+    mol = system.at(x * BOHR)  # a name of its own, as the force field does not keep it alive
+    field = system.field(mol)
+
+    def gradient(positions):
+        field.CalcEnergy(positions)  # CalcGrad alone would use the distances of the last geometry
+        return np.array(field.CalcGrad(positions))
+
+    middle = gradient(flat.tolist())
+    rows = [(gradient(p.tolist()) - middle) / h for p in flat + h * np.eye(flat.size)]
+    cartesian = 0.5 * (np.array(rows) + np.transpose(rows)) * BOHR**2 / backends.HARTREE
+    return starting_hessian(internal, x, cartesian)
+
+
+def _energy(x):
+    """xTB energy, gradient (atomic units) and forecast energy change, or None after a failure."""
+    x = np.asarray(x) / BOHR
+    try:
+        energy, gradient = _worker["surface"]()(x)
+        gain = first_gain(_worker["internal"], x, energy, gradient, _hessian(x))
+    except Crash as error:
+        return dict(crash=str(error))
+    except (RuntimeError, ValueError, np.linalg.LinAlgError):
+        return None
+    return dict(
+        energy=energy * backends.HARTREE,
+        gradient=np.round(gradient, 9).tolist(),
+        gain=float(gain) * backends.HARTREE,
+    )
+
+
+def _relax(job):
+    """xTB minimum and the evaluations spent on it, without a minimum if the optimization failed."""
+    x, energy, gradient = job
+    system, surface, x = _worker["system"], _worker["surface"](), np.asarray(x) / BOHR
+    first = energy / backends.HARTREE, np.asarray(gradient)
+    try:
+        x, energy, converged = minimize(_worker["internal"], surface, x, first, _hessian(x))
+    except Crash as error:
+        return dict(evaluations=surface.evaluations, crash=str(error))
+    except (RuntimeError, ValueError, np.linalg.LinAlgError):
+        converged = False
+    result = dict(evaluations=surface.evaluations)
+    if converged and not system.validated(x * BOHR):
+        result.update(energy=energy * backends.HARTREE, x=(x * BOHR).tolist())
+    return result
+
+
+class Contacts:
+    """Distance geometry with imposed contacts, to propose folded structures directly.
+
+    Closing a hydrogen-bonded ring needs several torsions to change together, which moves of single
+    torsions rarely achieve. Contacts are X-H...Y pairs or, without a donor, heavy atoms in contact.
+    """
+
+    def __init__(self, mol):
+        self.mol = Chem.Mol(mol)
+        self.mol.RemoveAllConformers()
+        self.bounds = rdDistGeom.GetMoleculeBoundsMatrix(self.mol)
+        path = Chem.GetDistanceMatrix(self.mol)
+        atoms = [(a.GetIdx(), a.GetAtomicNum()) for a in mol.GetAtoms()]
+        acceptors = [i for i, z in atoms if z in (7, 8, 9, 16)]
+        donors = [i for i, z in atoms if z == 1 and self._polar(mol.GetAtomWithIdx(i))]
+        self.pairs = [(h, y, 1.6, 2.4) for h in donors for y in acceptors if path[h, y] >= 4]
+        if not self.pairs:
+            heavy = [i for i, z in atoms if z > 1]
+            self.pairs = [
+                (i, j, 3.3, 4.2) for i in heavy for j in heavy if i < j and path[i, j] >= 5
+            ]
+
+    @staticmethod
+    def _polar(hydrogen):
+        return hydrogen.GetNeighbors()[0].GetAtomicNum() in (7, 8, 16)
+
+    def propose(self, rng):
+        """One embedded structure, or None if the contacts cannot be met together."""
+        bounds, used = self.bounds.copy(), set()
+        wanted = 1 + int(rng.choice(3, p=(0.4, 0.4, 0.2)))
+        for k in rng.permutation(len(self.pairs)):
+            a, b, low, high = self.pairs[k]
+            if a in used:
+                continue
+            used.add(a)
+            i, j = min(a, b), max(a, b)
+            bounds[i, j] = min(bounds[i, j], high)
+            bounds[j, i] = max(min(bounds[j, i], low), 1.5)
+            if len(used) == wanted:
+                break
+        if not DistanceGeometry.DoTriangleSmoothing(bounds):
+            return None
+        params = rdDistGeom.ETKDGv3()
+        params.randomSeed = int(rng.integers(1, 2**31 - 1))
+        params.useExpTorsionAnglePrefs = bool(rng.random() < 0.5)
+        params.useRandomCoords = True
+        params.maxIterations = 5
+        params.SetBoundsMat(bounds)
+        mol = Chem.Mol(self.mol)
+        if rdDistGeom.EmbedMolecule(mol, params) < 0:
+            return None
+        return mol.GetConformer().GetPositions()
+
+
+# Search state in the calling process --------------------------------------------------------
+
+
+class Archive:
+    """Distinct minima with their lowest energy and the number of times each was reached."""
+
+    TOLERANCE = 0.5  # kcal/mol, structures further apart in energy are never merged
+
+    def __init__(self, identity):
+        self.identity, self.index, self.rows = identity, DistanceIndex(identity), []
+        self.energies = np.zeros(64)
+        self.floor = np.inf
+
+    def find(self, energy, x):
+        """Index of the class of a structure, or None."""
+        n = len(self.rows)
+        near = np.flatnonzero(np.abs(self.energies[:n] - energy) < self.TOLERANCE)
+        for j in self.index.candidates(x, n, near):
+            if self.identity.equivalent(self.rows[j]["x"], x):
+                return j
+        return None
+
+    def add(self, energy, x, **info):
+        """Return the class index and whether it is new."""
+        n, j = len(self.rows), self.find(energy, x)
+        if j is not None:
+            row = self.rows[j]
+            row["seen"] += 1
+            if energy < row["energy"] - 1e-6:
+                row.update(energy=energy, x=x)
+                self.index.add(x, j)
+                self.energies[j] = energy
+                self.floor = min(self.floor, energy)
+            return j, False
+        if n == len(self.energies):
+            self.energies = np.concatenate([self.energies, np.zeros(n)])
+        self.rows.append(dict(energy=energy, x=x, seen=1, **info))
+        self.energies[n] = energy
+        self.floor = min(self.floor, energy)
+        self.index.add(x)
+        return n, True
+
+    def low(self, window):
+        """Indices of the minima up to `window` above the lowest one, by energy."""
+        energies = self.energies[: len(self.rows)]
+        order = np.argsort(energies, kind="stable")
+        return order[energies[order] <= self.floor + window]
+
+
+class Torus:
+    """Angles of many structures, to find the most similar one by the largest difference."""
+
+    def __init__(self, size):
+        self.size, self.count, self.fresh = size, 0, []
+        self._trees = []  # each holds at least twice as many points as the next one
+
+    @staticmethod
+    def _inside(points):
+        points = np.mod(points, 2 * np.pi)
+        return np.where(points >= 2 * np.pi, 0.0, points)  # after rounding
+
+    def add(self, points):
+        self.fresh.append(self._inside(points))
+        self.count += len(points)
+
+    def trees(self):
+        """Search trees of all points, in the order of their arrival."""
+        if self.fresh and self.size:
+            points, self.fresh = np.concatenate(self.fresh), []
+            while self._trees and self._trees[-1].n < 2 * len(points):
+                points = np.concatenate([self._trees.pop().data, points])
+            self._trees.append(cKDTree(points, boxsize=2 * np.pi))
+        return self._trees
+
+    def latest(self, since):
+        """The stored points with this index and later ones."""
+        parts, start = [np.zeros((0, self.size))], self.count
+        for tree in reversed(self.trees()):
+            start -= tree.n
+            parts.append(tree.data[max(0, since - start) :])
+            if start <= since:
+                break
+        return np.concatenate(parts[::-1])
+
+    def distance(self, points, known=None, since=0):
+        """Distance of each point to the nearest stored one, at most pi.
+
+        If the distances to the first `since` stored points are known, only the later ones are
+        searched.
+        """
+        nearest = np.full(len(points), np.pi) if known is None else known.copy()
+        if not self.size or not len(points) or since == self.count:
+            return nearest
+        points = self._inside(np.asarray(points))
+        later = [cKDTree(self.latest(since), boxsize=2 * np.pi)] if since else self.trees()
+        for tree in later:
+            # A low limit makes the search faster, so points with similar limits go together
+            for part in np.array_split(np.argsort(nearest), 8):
+                if len(part):
+                    limit = nearest[part[-1]]
+                    found = tree.query(points[part], p=np.inf, distance_upper_bound=limit)[0]
+                    nearest[part] = np.minimum(nearest[part], found)
+        return nearest
+
+    def near(self, points, limit):
+        """Whether a stored point lies closer than the limit, for each point."""
+        close = np.zeros(len(points), bool)
+        points = self._inside(np.asarray(points))
+        for tree in self.trees():
+            rest = np.flatnonzero(~close)
+            if len(rest):
+                found = tree.query(points[rest], p=np.inf, distance_upper_bound=limit)[0]
+                close[rest] = found < limit
+        return close
+
+
+class Forecast:
+    """Judges starts of one kind by what became of the earlier ones."""
+
+    MEMORY, NEAR, FEWEST = 400, 20, 16
+
+    def __init__(self):
+        self.rows = []  # energy, forecast gain, actual energy change, distance to a known basin, new?
+        self.costs = []  # energy and evaluations, with failed optimizations
+
+    def add(self, energy, gain, change, distance, new):
+        self.rows.append((energy, gain, change, distance, new))
+
+    @property
+    def ready(self):
+        return len(self.rows) >= self.FEWEST
+
+    def price(self, energy):
+        """Expected evaluations of each optimization. Starts with a high energy take longer."""
+        if not self.ready:
+            return np.full(len(energy), 10.0)
+        old, cost = np.array(self.costs[-self.MEMORY :], float).T
+        low, high = np.percentile(old, [5, 95])
+        middle, mean = np.clip(old, low, high).mean(), cost.mean()
+        old = np.clip(old, low, high) - middle
+        slope = (old * (cost - mean)).sum() / ((old**2).sum() + 5 * old.var() + 1.0)
+        return np.clip(mean + slope * (np.clip(energy, low, high) - middle), mean / 2, 2 * mean)
+
+    def change(self, energy, gain):
+        """Expected energy changes, and the errors of the earlier ones.
+
+        They come from a linear fit to the gain and the energy, as higher starts relax further than
+        their first step suggests. Before there is enough experience, the gain itself is used.
+        """
+        if not self.ready:
+            return gain, 3.0 * ndtri((np.arange(20) + 0.5) / 20)
+        old_energy, old_gain, change = np.array(self.rows[-self.MEMORY :], float)[:, :3].T
+        middle = np.median(old_energy)
+        x = np.stack([np.ones(len(change)), old_energy - middle, old_gain], axis=1)
+        guess = np.array([0.0, 0.0, 1.0])
+        ridge = np.diag([1e-6, 1.0, 1.0])  # counts as much as one start 1 kcal/mol from the others
+        weight = np.ones(len(change))
+        for _ in range(8):  # outliers count less
+            left = x.T * weight
+            fit = np.linalg.solve(left @ x + ridge, left @ change + ridge @ guess)
+            error = change - x @ fit
+            weight = 1 / np.maximum(np.abs(error), 1.5 * np.median(np.abs(error)) + 1e-3)
+            weight /= weight.max()
+        return fit[0] + fit[1] * (energy - middle) + fit[2] * gain, np.sort(error)
+
+    def chance(self, limit, energy, gain):
+        """Chance that starts end below the energy limit.
+
+        It is the share of earlier starts whose error was small enough. Many starts leave their
+        basin and end several kcal/mol lower than expected, but hardly any end higher.
+        """
+        change, errors = self.change(energy, gain)
+        share = (np.arange(len(errors)) + 0.5) / len(errors)
+        return np.interp(limit - energy - change, errors, share, left=0.0, right=1.0)
+
+    def new(self, distance):
+        """Share of new minima among the earlier starts at the most similar distances."""
+        if not self.ready:
+            return np.ones(len(distance))
+        known, new = np.array(self.rows[-self.MEMORY :], float)[:, 3:].T
+        order = np.argsort(known, kind="stable")
+        known, found = known[order], np.append(0.0, np.cumsum(new[order]))
+        # The most similar ones are neighbours in this order. The window moves on as long as the
+        # next one is closer than the first one.
+        n = min(self.NEAR, len(known))
+        first = np.searchsorted(known[:-n] + known[n:], 2 * distance)
+        return (1 + found[first + n] - found[first]) / (1 + n)
+
+
+class Waiting:
+    """Starts with an xTB energy that wait for their optimization, and arrays to judge them all."""
+
+    def __init__(self, size):
+        self.starts, self.origin = [], np.zeros(0, "U16")
+        self.energy, self.gain, self.distance = np.zeros((3, 0))
+        self.angles, self.seen = np.zeros((0, size)), 0
+
+    def __len__(self):
+        return len(self.starts)
+
+    def update(self, basins):
+        """Bring the distances to the nearest known basin up to date."""
+        self.distance = basins.distance(self.angles, self.distance, self.seen)
+        self.seen = basins.count
+
+    def add(self, starts, basins):
+        if not starts:
+            return
+        self.update(basins)
+        angles = np.array([s["angles"] for s in starts])
+        self.starts += starts
+        self.angles = np.concatenate([self.angles, angles])
+        self.distance = np.append(self.distance, basins.distance(angles))
+        for name in ("origin", "energy", "gain"):
+            setattr(self, name, np.append(getattr(self, name), [s[name] for s in starts]))
+
+    def remove(self, places):
+        left = np.delete(np.arange(len(self)), places)
+        self.starts = [self.starts[i] for i in left]
+        for name in ("angles", "distance", "origin", "energy", "gain"):
+            setattr(self, name, getattr(self, name)[left])
+
+
+class Explorer:
+    """`record(tag, meta, calculate)` may return the stored result of an earlier run."""
+
+    def __init__(self, system, identity, seed, window, pool, record, operators=None):
+        self.system, self.identity, self.window, self.pool = system, identity, window, pool
+        self.record = record
+        self.numberings = Numberings(system, identity)
+        self.rng = np.random.default_rng([seed, 88])
+        self.minima, self.classical = Archive(identity), Archive(identity)
+        self.relaxed = np.inf  # lowest strain so far
+        size = len(system.q) + len(system.marks)
+        self.queue = {FREE: Waiting(size), HELD: Waiting(size)}
+        self._known = np.zeros((64, len(self.numberings.orders), len(system.q)))
+        self.basins = Torus(size)  # fingerprints of the minima, for each equivalent numbering
+        self.visited = {FREE: Torus(size), HELD: Torus(size)}  # proposals and what they gave
+        self.learned = []  # torsions, energy, and for starts the gain and the forecast to apply
+        self.model, self.fitted = None, 0
+        self.tried = []  # torsions proposed by the pair model
+        self.asked = 0  # amount of data when the pair operator was last used
+        self.forecast = {FREE: Forecast(), HELD: Forecast()}
+        self.promise = {}  # discoveries and evaluations to expect from each operator, fading
+        self.trust = {}  # actual and expected discoveries from the starts of each operator, fading
+        self.reach = 1.0  # factor for SAME_BASIN and SAME_START
+        self.evaluations = self.relaxations = self.batches = self.optimizations = 0
+        self.lost = dict(invalid=0, repeated=0, failed=0, known=0)
+        self.history, self.seeded = [], {}
+        flexible = system.ring_freedom + len(system.invertible) + len(system.flips)
+        usable = dict(OPERATORS)
+        if not system.q:
+            usable = {k: v for k, v in usable.items() if v[0] in ("explore", "embed", "ring")}
+        if not flexible:
+            usable.pop("embed", None)  # torsion moves already reach everything
+        if not system.cranks:
+            usable = {k: v for k, v in usable.items() if v[0] != "ring"}
+        if not Contacts(system.mol).pairs:
+            usable = {k: v for k, v in usable.items() if v[0] != "contact"}
+        self.operators = {
+            k: dict(proposals=0, found=0, cost=0.0)
+            for k in usable
+            if not operators or k in operators
+        }
+        path = Chem.GetDistanceMatrix(system.mol)  # bonds between the axes of any two torsions
+        self.spacing = np.array(
+            [[path[np.ix_(a[1:3], b[1:3])].min() for b in system.q] for a in system.q]
+        )
+
+    @property
+    def cost(self):
+        return self.evaluations + FORCE_FIELD_COST * self.relaxations
+
+    @property
+    def known(self):
+        """Torsions of each class in minima, in all equivalent numberings."""
+        return self._known[: len(self.minima.rows)]
+
+    def low(self, window=None):
+        return self.minima.low(self.window if window is None else window)
+
+    def torsions(self, x):
+        """Torsions of a structure in all equivalent numberings."""
+        return self.numberings.fingerprints(x)[:, : len(self.system.q)]
+
+    def learn(self, x, energy, gain=0.0, forecast=None):
+        """Note the torsions and the energy of a structure. Returns the place of the new entries."""
+        torsions, known = self.torsions(x), len(self.learned)
+        self.learned += [(angles, energy, gain, forecast) for angles in torsions]
+        if self.model:
+            self.model.visit(torsions)
+        return slice(known, len(self.learned))
+
+    def correct(self, start, energy, x):
+        """Replace the forecast for a start by the outcome of its optimization.
+
+        If it has relaxed to other wells, its own wells hold no minimum. They keep the energy that
+        the start had, which is high for a combination under strain.
+        """
+        n = len(self.system.q)
+        turned = np.abs(wrap(self.system.angles(x) - start["angles"][:n]))
+        if (turned > LEFT).any():
+            energy = start["energy"]
+        place = start["noted"]
+        self.learned[place] = [(angles, energy, 0.0, None) for angles, *_ in self.learned[place]]
+
+    def known_energies(self):
+        """Torsions, in all numberings, and relaxed energies of all computed structures.
+
+        For starts the energy after relaxation is a forecast, which improves during the search.
+        """
+        angles, energy, gain, applied = zip(*self.learned)
+        energy, gain = np.array(energy), np.array(gain)
+        for forecast in self.forecast.values():
+            starts = np.array([f is forecast for f in applied])
+            if starts.any():
+                energy[starts] += forecast.change(energy[starts], gain[starts])[0]
+        return np.array(angles), energy
+
+    # Funnel ---------------------------------------------------------------------------------
+
+    def screen(self, proposals, origin):
+        """Clean up proposals. The new ones get an xTB energy and wait in the queue.
+
+        Returns whether any proposal was valid.
+        """
+        self.relaxations += len(proposals)
+        fresh, kind, invalid = [], proposals[0][2], self.lost["invalid"]
+        settle = partial(_settle, limit=self.relaxed + STRAIN)
+        for (how, start, _), result in zip(
+            proposals, self.pool.map(settle, proposals, chunksize=4), strict=True
+        ):
+            if result is None:
+                self.lost["invalid"] += 1
+                if how == "move" and kind is not FREE:
+                    self.learn(start, np.inf)
+                continue
+            x, energy, strain = result
+            x, self.relaxed = self.numberings.canonical(x), min(self.relaxed, strain)
+            if energy is None or self.classical.add(energy, x)[1]:
+                fresh.append(x)
+            else:
+                self.lost["repeated"] += 1
+        if kind is not FREE:
+            new = self.untried(fresh, kind)
+            self.lost["repeated"] += len(fresh) - len(new)
+            fresh = [fresh[i] for i in new]
+        for x in fresh + [start for how, start, _ in proposals if how == "move"]:
+            self.visited[kind].add(self.numberings.fingerprints(x))
+        starts = self.price(fresh, kind, origin)
+        if self.forecast[kind].ready:
+            cost = FORCE_FIELD_COST * len(proposals) + len(fresh)
+            _, chance, price = self.prospects(kind, len(starts))
+            self.offer(origin, cost, chance, price)
+        return self.lost["invalid"] - invalid < len(proposals)
+
+    def offer(self, origin, cost, chance=(), price=()):
+        """Remember the discoveries and evaluations that a batch of proposals promises.
+
+        The cost of the batch includes the clean-up and the first energy of all proposals. Of the
+        starts, only those are optimized that raise the yield.
+        """
+        order = np.argsort(-np.divide(chance, price), kind="stable")
+        found = np.append(0.0, np.cumsum(np.take(chance, order)))
+        spent = np.append(0.0, np.cumsum(np.take(price, order))) + cost
+        best = int(np.argmax(found / spent))
+        for name in self.promise:
+            self.promise[name] = self.promise[name] * (KEEP if name == origin else STALE)
+        for name in self.trust:
+            self.trust[name] = self.trust[name] * STALE
+        old = self.promise.get(origin, np.zeros(2))
+        self.promise[origin] = old + (found[best], spent[best])
+
+    def yields(self, names):
+        """Expected discoveries and evaluations of operators.
+
+        An operator without evidence is assumed to be average.
+        """
+        found, spent = np.transpose([self.promise[name] for name in names])
+        return 1 + found, (spent.sum() + 200) / (found.sum() + 1) + spent
+
+    def choose(self, names):
+        """Draw the next operator, by its yield and the uncertainty of that."""
+        found, spent = self.yields(names)
+        return names[int(np.argmax(self.rng.gamma(found) / spent))]
+
+    def alternative(self):
+        """Discoveries per evaluation that new proposals of the best operator would bring."""
+        if not self.promise:
+            return 0.0
+        found, spent = self.yields(list(self.promise))
+        return float((found / spent).max())
+
+    def untried(self, structures, kind, limit=None):
+        """Indices of structures that resemble no earlier one, nor each other, in order."""
+        if not (self.system.q or self.system.marks):
+            return list(range(len(structures)))[:limit]
+        if not structures:
+            return []
+        angles = np.array([self.system.fingerprint(x) for x in structures])
+        near = self.visited[kind].near(angles, self.reach * SAME_START)
+        near |= self.basins.near(angles, self.reach * SAME_BASIN)
+        chosen, taken = [], np.zeros((0, angles.shape[1]))
+        for i in np.flatnonzero(~near):
+            if (np.abs(wrap(taken - angles[i])).max(1) < self.reach * SAME_START).any():
+                continue
+            chosen.append(int(i))
+            taken = np.concatenate([taken, self.numberings.fingerprints(structures[i])])
+            if len(chosen) == limit:
+                break
+        return chosen
+
+    def price(self, structures, kind, origin):
+        """Compute the xTB energy and gradient of new starts and put them in the queue."""
+        structures = [np.asarray(x) for x in structures]
+        rows = self.computed("energy", _energy, [x.tolist() for x in structures])
+        self.evaluations += len(rows)
+        self.spend(origin, len(rows))
+        starts = [
+            dict(
+                row,
+                x=x,
+                gradient=np.array(row["gradient"]),
+                angles=self.system.fingerprint(x),
+                kind=kind,
+                origin=origin,
+            )
+            for x, row in zip(structures, rows, strict=True)
+            if row and "crash" not in row
+        ]
+        self.lost["failed"] += len(rows) - len(starts)
+        for s in starts:
+            s["noted"] = self.learn(s["x"], s["energy"], s["gain"], self.forecast[kind])
+        self.queue[kind].add(starts, self.basins)
+        return starts
+
+    def prospects(self, kind, last=None):
+        """Judge the waiting starts of one kind, or only the last ones.
+
+        Returns the chance of each to give a new minimum in the window, the same corrected by the
+        record of its operator, and the evaluations it will take.
+        """
+        waiting, forecast = self.queue[kind], self.forecast[kind]
+        waiting.update(self.basins)
+        part = slice(0 if last is None else len(waiting) - last, None)
+        energy = waiting.energy[part]
+        if not forecast.ready:
+            # The first ones are drawn at random, since a forecast learned from the best looking
+            # starts would be wrong for the rest.
+            chance = np.zeros(len(energy))
+            chance[self.rng.permutation(len(energy))[: forecast.FEWEST]] = 1.0
+            return chance, chance, forecast.price(energy)
+        chance = forecast.chance(self.minima.floor + self.window, energy, waiting.gain[part])
+        chance *= forecast.new(waiting.distance[part])
+        # The starts of some operators do better or worse than others like them
+        corrected = chance.copy()
+        for origin, (found, said) in self.trust.items():
+            corrected[waiting.origin[part] == origin] *= (10 + found) / (10 + said)
+        return chance, np.minimum(corrected, 1.0), forecast.price(energy)
+
+    def promising(self, limit):
+        """Take the best waiting starts, if they promise more for their cost than new proposals.
+
+        All others wait, because the yield of new proposals falls and the forecast improves.
+        """
+        best, goal = [], self.alternative()
+        for kind, waiting in self.queue.items():
+            if not len(waiting):
+                continue
+            plain, chance, price = self.prospects(kind)
+            good = np.flatnonzero(chance >= np.clip(price * goal, LEAST, MOST))
+            energy = waiting.energy[good] + waiting.gain[good]
+            order = good[np.lexsort((energy, -chance[good] / price[good]))][:limit]
+            for rank, i in enumerate(order):
+                start = waiting.starts[i]
+                start.update(chance=float(plain[i]), distance=float(waiting.distance[i]))
+                best.append((-chance[i] / price[i], rank, kind, i, start))
+        best = sorted(best, key=lambda b: b[:2])[:limit]
+        for kind, waiting in self.queue.items():
+            waiting.remove([i for *_, k, i, _ in best if k is kind])
+        return [start for *_, start in best]
+
+    def harvest(self, budget, once=False, size=32):
+        """Optimize waiting starts until none is worth it. Returns the origins that found something."""
+        successful = set()
+        while self.cost < budget:
+            starts = self.promising(size)
+            if not starts:
+                break
+            successful |= self.optimize(starts)
+            if once:
+                break
+        return successful
+
+    def optimize(self, starts):
+        """Optimize starts and return the origins of new low minima."""
+        jobs = [(s["x"].tolist(), s["energy"], s["gradient"].tolist()) for s in starts]
+        rows = self.computed("relax", _relax, jobs)
+        self.evaluations += sum(row["evaluations"] for row in rows)
+        self.optimizations += len(rows)
+        successful = set()
+        judged = {kind: forecast.ready for kind, forecast in self.forecast.items()}
+        for start, row in zip(starts, rows, strict=True):
+            forecast, origin = self.forecast[start["kind"]], start["origin"]
+            forecast.costs.append((start["energy"], row["evaluations"]))
+            self.spend(origin, row["evaluations"])
+            if judged[start["kind"]]:
+                trust = 0.98 * self.trust.get(origin, np.zeros(2))
+                self.trust[origin] = trust + (0.0, start["chance"])
+            if "x" not in row:
+                self.lost["failed"] += 1
+                continue
+            energy, x = row["energy"], self.numberings.canonical(row["x"])
+            self.correct(start, energy, x)
+            self.learn(x, energy)
+            new = self.keep(energy, x, origin)
+            change = energy - start["energy"]
+            forecast.add(start["energy"], start["gain"], change, start["distance"], new)
+            if not new:
+                self.lost["known"] += 1
+                continue
+            if energy <= self.minima.floor + self.window:
+                self.spend(origin, 0, found=1)
+                successful.add(origin)
+                if judged[start["kind"]]:
+                    self.trust[origin] += (1.0, 0.0)
+        self.note()
+        return successful
+
+    def keep(self, energy, x, origin):
+        """Add a minimum and return whether it is new."""
+        j, new = self.minima.add(energy, x, origin=origin, cost=self.cost)
+        if j == len(self._known):
+            self._known = np.concatenate([self._known, np.zeros_like(self._known)])
+        if self.minima.rows[j]["x"] is x:  # new, or lower in energy and maybe numbered differently
+            self._known[j] = self.torsions(x)
+        if new:
+            self.basins.add(self.numberings.fingerprints(x))
+        return new
+
+    def spend(self, origin, cost, found=0):
+        """Book the cost and the discoveries of an operator."""
+        if origin in self.operators:
+            self.operators[origin]["cost"] += cost
+            self.operators[origin]["found"] += found
+
+    def computed(self, kind, function, jobs):
+        """Run the xTB jobs of one batch, or read them back from an earlier run."""
+        if not jobs:
+            return []
+        tag = f"explore-{self.batches:06}-{kind}"
+        self.batches += 1
+        meta = dict(input_sha256=backends.fingerprint(jobs))
+
+        def run():
+            rows = list(self.pool.map(function, jobs))
+            crashes = [row["crash"] for row in rows if row and "crash" in row]
+            if len(crashes) > max(1, len(rows) // 10):  # not stored, so a resumed run tries again
+                raise RuntimeError(f"{len(crashes)} of {len(rows)} jobs failed. {crashes[0]}")
+            return dict(rows=rows)
+
+        return self.record(tag, meta, run)["rows"]
+
+    # Proposal methods return (kind, start) ---------------------------------------------------
+
+    def propose(self, name):
+        """The next proposals of an operator, without those that resemble an earlier one."""
+        method, drift, n = OPERATORS[name]
+        make = getattr(self, method)
+        if method in ("embed", "contact"):
+            return [(*p, drift) for p in make(n)]
+        ranked = method in ("kick", "segment")
+        proposals = [p for _ in range(CANDIDATES if ranked else 1) for p in make(n)]
+        moves = [x for kind, x in proposals if kind == "move"]
+        if ranked:
+            guess = self.surrogate().sampled(np.array([self.system.angles(x) for x in moves]))
+            moves = [moves[i] for i in np.argsort(guess, kind="stable")]
+        out = [("move", moves[i], drift) for i in self.untried(moves, drift, n)]
+        return out + [(*p, drift) for p in proposals if p[0] != "move"]
+
+    def surrogate(self):
+        """Pair model of all energies so far, fitted again when a tenth is new."""
+        if self.model is None or len(self.learned) > 1.1 * self.fitted:
+            angles, energy = self.known_energies()
+            energy = np.where(np.isfinite(energy), energy, self.minima.floor + 10)
+            self.model = PairModel(angles, energy, self.system.targets, self.rng)
+            if self.tried:
+                self.model.visit(self.tried)
+            self.fitted = len(self.learned)
+        return self.model
+
+    def parents(self, n):
+        """Low minima in random numberings, favouring low energies and those reached less often."""
+        ids = self.low(PARENT_WINDOW)
+        weight = np.exp(-(self.minima.energies[ids] - self.minima.floor) / 1.5)
+        weight /= np.sqrt([self.minima.rows[i]["seen"] for i in ids])
+        picks = self.rng.choice(len(ids), n, p=weight / weight.sum())
+        which = self.rng.integers(len(self.numberings.orders), size=n)
+        return [self.numberings.copy(self.minima.rows[ids[i]]["x"], k) for i, k in zip(picks, which)]
+
+    def moved(self, base, delta):
+        """Rotate torsions, and sometimes invert an amine or turn an amide or double bond."""
+        rng, system = self.rng, self.system
+        x = system.rotate(np.array(base), delta)
+        if system.invertible and rng.random() < 0.3:
+            x = system.invert(x, system.invertible[rng.integers(len(system.invertible))])
+        if system.flips and rng.random() < 0.15:
+            x = system.flip(x, system.flips[rng.integers(len(system.flips))])
+        return x
+
+    def embed(self, n):
+        """Random structures, which the workers build from a seed."""
+        return [("embed", int(s)) for s in self.rng.integers(1, 2**31 - 1, n)]
+
+    def contact(self, n):
+        return [("contact", int(s)) for s in self.rng.integers(1, 2**31 - 1, n)]
+
+    def kick(self, n):
+        """Move one or two torsions of a low minimum to another well, or anywhere at times.
+
+        The wells are the ideal ones and those in which minima have been found.
+        """
+        rng, out, wells = self.rng, [], self.surrogate().centres
+        for base in self.parents(n):
+            angles = self.system.angles(base)
+            delta = rng.normal(0, 0.15, len(angles))
+            count = min(len(angles), 1 + int(rng.random() < 0.5))
+            for q in rng.choice(len(angles), count, replace=False):
+                if rng.random() < 0.15:
+                    delta[q] = rng.uniform(-np.pi, np.pi)
+                else:
+                    target = rng.choice(wells[q])
+                    delta[q] = wrap(target + rng.normal(0, 0.35) - angles[q])
+            out.append(("move", self.moved(base, delta)))
+        return out
+
+    def ring(self, n):
+        """Turn one or two parts of a ring of a low minimum to the other side, or anywhere at times."""
+        rng, cranks, out = self.rng, self.system.cranks, []
+        for x in self.parents(n):
+            for _ in range(1 + int(rng.random() < 0.5)):
+                angle = rng.uniform(-np.pi, np.pi) if rng.random() < 0.3 else None
+                x = self.system.crank(x, cranks[rng.integers(len(cranks))], angle, rng.normal(0, 0.2))
+            out.append(("move", self.moved(x, rng.normal(0, 0.15, len(self.system.q)))))
+        return out
+
+    def segment(self, n):
+        """Transplant neighbouring torsions from one low minimum to another.
+
+        Half of the children also get one torsion in another well.
+        """
+        rng, out, wells = self.rng, [], self.surrogate().centres
+        parents = self.parents(2 * n)
+        for a, b in zip(parents[:n], parents[n:]):
+            u, v = self.system.angles(a), self.system.angles(b)
+            near = np.argsort(self.spacing[rng.integers(len(u))], kind="stable")
+            take = near[: rng.integers(1, max(2, len(u)))]
+            goal = u.copy()
+            goal[take] = v[take]
+            if rng.random() < 0.5:
+                q = rng.integers(len(u))
+                goal[q] = rng.choice(wells[q])
+            delta = wrap(goal - u) + rng.normal(0, 0.12, len(u))
+            out.append(("move", self.moved(a, delta)))
+        return out
+
+    def explore(self, n):
+        """Force-field search from ideal torsions and from uniform or Boltzmann-weighted parents.
+
+        Rings are only sampled by embedding, which gets their share of the flexible coordinates.
+        """
+        rng, system, archive = self.rng, self.system, self.classical
+        fraction = system.ring_freedom / max(1, system.ring_freedom + len(system.q))
+        low = archive.low(3.0) if archive.rows else []
+        out = []
+        for _ in range(n):
+            moves = system.q or system.flips or system.invertible
+            if not len(low) or not moves or rng.random() < fraction:
+                out += self.embed(1)
+                continue
+            u = rng.random()
+            if u < 0.2:
+                base = np.array(archive.rows[0]["x"])
+                goal = np.array([rng.choice(targets) for targets in system.targets])
+                delta = wrap(goal - system.angles(base))
+            else:
+                weight = np.exp(-(archive.energies[low] - archive.floor) / 0.75)
+                p = weight / weight.sum() if u >= 0.4 else None
+                base = np.array(archive.rows[rng.choice(low, p=p)]["x"])
+                delta = wrap(rng.normal(0, np.pi / 3, len(system.q)))
+            out.append(("move", self.moved(base, delta)))
+        return out
+
+    def pair(self, n):
+        """Well combinations with low energy under the pair model, reached from the nearest one.
+
+        Each choice counts as a visit in all equivalent numberings. Those that relax into another
+        combination leave no other trace and would otherwise be proposed again.
+        """
+        model = self.surrogate()
+        ids = self.low(PARENT_WINDOW + 3)
+        _, copies, torsions = self.known.shape
+        states = model.state(self.known[ids].reshape(-1, torsions))
+        out = []
+        for _ in range(n):
+            goal = model.choose()
+            j = int((states != goal).sum(1).argmin())
+            base = self.numberings.copy(self.minima.rows[ids[j // copies]]["x"], j % copies)
+            now = self.system.angles(base)
+            delta = np.where(states[j] != goal, wrap(model.centre(goal) - now), 0)
+            delta += self.rng.normal(0, 0.08, len(delta))
+            x = self.system.rotate(base, delta)
+            torsions = self.torsions(x)
+            self.tried += list(torsions)
+            model.visit(torsions)
+            out.append(("move", x))
+        return out
+
+    # Schedule -------------------------------------------------------------------------------
+
+    def prepare(self, attempts, size=64):
+        """Start with a force-field search."""
+        done = 0
+        while done < attempts:
+            n = min(size if done else 16, attempts - done)
+            jobs = [(*p, FREE) for p in self.explore(n)]
+            if not done and self.system.input_xyz is not None:
+                jobs[0] = ("move", self.system.input_xyz, FREE)
+            self.relaxations += n
+            for r in self.pool.map(_settle, jobs, chunksize=4):
+                if r is None:
+                    self.lost["invalid"] += 1
+                    continue
+                x, energy, strain = r
+                self.relaxed = min(self.relaxed, strain)
+                if not self.classical.add(energy, self.numberings.canonical(x))[1]:
+                    self.lost["repeated"] += 1
+            done += n
+        geometries = [r["x"] for r in self.classical.rows]
+        for x in geometries:
+            self.visited[FREE].add(self.numberings.fingerprints(x))
+        self.price(geometries, FREE, "start")
+        self.seeded = dict(attempts=attempts, minima=len(geometries), cost=self.cost)
+
+    def note(self):
+        low = len(self.low()) if self.minima.rows else 0
+        self.history.append(dict(cost=self.cost, optimizations=self.optimizations, low=low))
+
+    def search(self, budget, quiet=4):
+        """Spend the budget on the operators that promise the best yield.
+
+        An operator rests after `quiet` batches in a row without a discovery and gets one more
+        chance after each discovery of another operator. When all of them rest, they start again
+        with proposals that may lie closer to known structures. If these are already as close as
+        allowed, the search ends as soon as its second half has found nothing, or when a batch has
+        on average less than one new proposal. An operator that cannot build a single structure in
+        a whole batch, such as contacts that the molecule cannot close, is not used again.
+        The pair model also gets a batch whenever its data have grown by a quarter, because its
+        earlier results say little about what it can do now.
+
+        Until every operator has been tried, one batch of waiting starts is optimized at a time.
+        The force-field start alone could otherwise use up a small budget, although other operators
+        are usually more efficient.
+        """
+        silent, last, paused = dict.fromkeys(self.operators, 0), self.cost, 0.0
+        self.harvest(budget, once=True)
+        while not self.minima.rows and any(map(len, self.queue.values())) and self.cost < budget:
+            self.harvest(budget, once=True)  # in case all of the first optimizations failed
+        while self.minima.rows and self.cost < budget:
+            live = [o for o in silent if silent[o] < quiet]
+            if not live:
+                if self.reach * CLOSER >= CLOSEST:
+                    self.reach *= CLOSER
+                elif self.cost > 2 * last or self.cost - paused < quiet * len(silent):
+                    break
+                silent, paused = dict.fromkeys(silent, 0), self.cost
+                continue
+            untried = [o for o in live if o not in self.promise]
+            improved = "pair" in live and len(self.learned) > RETRY * self.asked
+            name = untried[0] if untried else "pair" if improved else self.choose(live)
+            if name == "pair":
+                self.asked = len(self.learned)
+            self.promise.setdefault(name, np.zeros(2))
+            proposals = self.propose(name)
+            self.operators[name]["proposals"] += len(proposals)
+            self.spend(name, FORCE_FIELD_COST * len(proposals))
+            usable = self.screen(proposals, name) if proposals else True
+            if not proposals:
+                self.offer(name, OPERATORS[name][2])
+            successful = self.harvest(budget, once=bool(untried))
+            if successful:
+                last = self.cost
+                silent = {o: min(k, quiet - 1) for o, k in silent.items()}
+            silent[name] = 0 if name in successful else silent[name] + 1
+            if not usable:
+                del silent[name]
+        self.note()
+
+    def late(self):
+        """Share of the low minima found in the second half of the search, after the first starts.
+
+        A large share means that a longer search would find more.
+        """
+        cost = np.array([self.minima.rows[i]["cost"] for i in self.low()])
+        return float((cost > (self.seeded["cost"] + self.cost) / 2).mean())
+
+
+def explore(
+    system,
+    identity,
+    info,
+    *,
+    seed,
+    window,
+    budget,
+    workers,
+    timeout,
+    attempts=0,
+    quiet=4,
+    record=lambda tag, meta, calculate: calculate(),
+    operators=None,
+):
+    """Run a complete search and return the Explorer."""
+    with ProcessPoolExecutor(
+        workers, initializer=_start, initargs=(system.mol, info, timeout)
+    ) as pool:
+        state = Explorer(system, identity, seed, window, pool, record, operators)
+        flexible = system.ring_freedom + len(system.q)
+        try:
+            state.prepare(attempts or min(100 * max(1, flexible), max(16, budget // 4)))
+            state.search(budget, quiet)
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+    return state

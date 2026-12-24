@@ -1,6 +1,6 @@
-# Multilevel conformer discovery
+# Conformer search
 
-This experimental Ubuntu/WSL workflow searches one neutral organic molecule and exports separate ranked ensembles for each energy model. The existing `pyconsolv` command still prepares and runs the legacy explicit-solvent workflows, including metal complexes. Use the new command for small-molecule discovery. It does not estimate equilibrium populations.
+This experimental Linux/WSL workflow finds the low-energy conformers of one neutral organic molecule. It can search directly with GFN2-xTB in implicit solvent, refine with DFT, and measure how populated each conformer is in explicit solvent. Every energy model gets its own ranked ensemble. For metal complexes use the `pyconsolv` command.
 
 ## Start from a checkout
 
@@ -11,7 +11,63 @@ export PYTHONPATH="$PWD/src"
 python -m PyConSolv.ensemble --smiles OCCO --attempts 50 --output runs/eg-search
 ```
 
-Open `runs/eg-search/mmff.sdf` in a molecular viewer. The first structure is the lowest-energy MMFF94 representative. The file contains explicit hydrogens, ranks, relative energies in kcal/mol, and source identifiers. After installing this checkout or its wheel in a dedicated environment, `pyconsolv-ensemble` provides the same commands. A pre-existing 1.1 installation will not have this entry point.
+Open `runs/eg-search/mmff.sdf` in a molecular viewer. The first structure is the lowest-energy MMFF94 representative. The file contains explicit hydrogens, ranks, relative energies in kcal/mol, Boltzmann weights and source identifiers. After installing this checkout or its wheel in a dedicated environment, `pyconsolv-ensemble` provides the same commands. A pre-existing 1.1 installation will not have this entry point.
+
+This quick form only uses the force field in vacuum. MMFF94 ranks conformers poorly and lacks many of the minima that exist in solution, so use it for a first look only.
+
+## Recommended search
+
+Search on the GFN2-xTB surface in implicit solvent:
+
+```bash
+module load xtb/6.7.1
+python -m pip install 'tblite>=0.4'     # once; makes the search several times faster
+python -m PyConSolv.ensemble --smiles OCCOCCOCCO --refine gfn2 --solvent water \
+    --explore 40000 --workers 16 --output runs/glycol
+```
+
+The search takes its energies and gradients from the [tblite](https://tblite.readthedocs.io) library, which implements the same GFN2-xTB and ALPB models as xTB. Without tblite it starts the xTB program for every gradient, with the same result but at a higher cost.
+
+For 23 flexible molecules that were not used in development, this search found 97% of the known conformers within 3 kcal/mol. One default run of CREST 3.1.0 found 63%, with 2.7 times as many evaluations. [The results](m8-results.md) show how this depends on the molecule.
+
+`--explore CALLS` is the budget in xTB energy or gradient evaluations, the same unit in which CREST reports its cost. A force-field clean-up counts as one evaluation, because it takes about as long. The search stops earlier if its second half has found nothing new. The budget that a molecule needs depends on the number of its low conformers. The table lists the share of all known conformers within 3 kcal/mol that searches in water had found:
+
+| Molecule | Torsions | Conformers | 10,000 | 20,000 | 40,000 | 80,000 | 160,000 | 320,000 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5-Hydroxypentanesulfonic acid | 7 | 83 | 86% | 93% | 95% | 99% | | |
+| Undecanenitrile | 8 | 1,119 | 87% | 99% | 100% | | | |
+| 6-Chloro-6-ethylundecane | 9 | 819 | 89% | 96% | 98% | 99% | 100% | |
+| Triethylene glycol | 9 | 2,160 | 30% | 55% | 85% | 96% | | |
+| *N*,*N*′,*N*″-Tripropylthiophosphoric triamide | 9 | 1,520 | 23% | 44% | 72% | 84% | 93% | |
+| Methyl 11-sulfanylundecanoate | 12 | 2,052 | 22% | 44% | 62% | 76% | 84% | 91% |
+| Dibutyl butylphosphonate | 11 | 9,353 | 5% | 12% | 25% | 46% | 72% | 94% |
+
+Of 13 molecules with up to six torsions, 12 needed 2,500 to 20,000 evaluations for 92 to 100%. Ethyl 4-hydroxybutanoate is harder, because its soft ester torsions have many shallow minima. There the search found 85% with 20,000 and 89% with 60,000.
+
+- `search.sdf` is the result: all conformers up to `--window` (default 3 kcal/mol) above the lowest one, with relative energies and Boltzmann weights. Their energies are converged to about 0.01 kcal/mol.
+- `summary.json` has the course of the search. `found_in_second_half` is the share of these conformers that only the second half of the search has found. If it is large, use a new directory with a larger budget. Below 0.05 a longer search would hardly find more, although conformers that none of its moves can reach leave no trace in this number.
+- Add `--frequencies` to optimize each conformer again with the xTB program and very tight convergence, and to verify it with a Hessian. The result is then `gfn2.sdf`. This can cost several times more than the search itself.
+
+How it works: force-field conformers and moves of known GFN2 minima are cleaned up with MMFF94, compared with everything seen before, judged by one GFN2 gradient and only then optimized. Duplicates are dropped along the way, and structures that will probably end outside the energy window have to wait.
+
+- **Proposals.** New force-field minima, imposed hydrogen bonds, torsion kicks, transplanted torsion segments, turned parts of large rings and well combinations from a learned energy model compete for the budget according to what their latest structures promise. The learned model has terms for single torsions and pairs of torsions. It improves with the data, so it is tried again whenever these have grown by a quarter. It also selects the most promising of several kicks and transplants.
+- **Clean-up.** Half of the GFN2 minima of a glycol in water disappear when MMFF94 relaxes them freely. Some proposals therefore keep their torsions within about 10°. They get more room only if a clash remains.
+- **Equivalent atoms.** All structures are numbered so that exchangeable branches, such as the methyl groups of an isopropyl group, are arranged in the same sense. Each conformer is compared in all its equivalent numberings and, for achiral molecules, with its mirror image.
+- **Forecast.** From the first gradient, the force-field Hessian and the starting energy the search predicts how much energy a structure will lose. It learns from the outcome of each optimization how far off such predictions are and what an optimization costs. A structure is optimized when it promises more new conformers per evaluation than further proposals would. Otherwise it waits and is judged again later.
+- **Optimizer.** It works in internal coordinates (bonds, angles and torsions), starts from the force-field Hessian and typically needs 7 to 20 gradients where xTB's own optimizer needs 20 to 60.
+
+## Populations in explicit solvent
+
+Implicit solvent finds conformers more reliably than it weighs them, and some that are common in solution lie above the energy window of the search. Add `--explicit NS` to simulate the molecule in explicit solvent, count how often each conformer occurs and add those that the search did not have:
+
+```bash
+python -m PyConSolv.ensemble --smiles OCCOCCOCCO --refine gfn2 --solvent water \
+    --explore 40000 --workers 16 --explicit 8 --output runs/glycol
+```
+
+The result is `explicit.sdf`. This needs AmberTools and OpenMM 8 and is only practical on a GPU. If OpenMM lives in another environment, name its interpreter with `--openmm-python`. See [populations in explicit solvent](refinement.md#populations-in-explicit-solvent) for the method, how to judge convergence, and the form for an existing SDF file.
+
+## Force-field route with DFT
 
 To promote up to four MMFF conformers into implicit water, spend up to two additional GFN2-xTB attempts on original geometries, and refine one candidate with DFT, use
 
@@ -31,23 +87,27 @@ The example requires local licensed ORCA and xTB installations. Substitute execu
 | Local screening | No extra options | MMFF94 optimization in vacuum |
 | Independent baseline | `--policy etkdg` | Each attempt starts with a new ETKDGv3 embedding except the supplied input |
 | Uniform archive | `--policy uniform` | Uniform draws from currently eligible parents |
-| GFN2-xTB | `--refine gfn2` | Vacuum or ALPB water/chloroform |
+| Search on GFN2-xTB | `--refine gfn2 --explore 40000` | Recommended. Vacuum or ALPB solvent. Add `--dft 10` to pass the best ten to ORCA |
+| GFN2-xTB | `--refine gfn2` | Refines the lowest MMFF94 conformers only. Vacuum or ALPB solvent |
 | g-xTB | `--refine gxtb --gxtb /path/to/xtb` | Separate xTB build with the `--gxtb` flag, vacuum only |
 | MACE-OFF23 | `--refine mace --mace-python /path/to/python --mace-model /path/to/trusted.model` | Separate ASE, PyTorch and MACE environment, CPU double precision, vacuum only |
-| Direct DFT | `--dft 3` | Up to three MMFF representatives to ORCA, optionally CPCM water/chloroform |
+| Direct DFT | `--dft 3` | Up to three MMFF representatives to ORCA, optionally with CPCM solvent |
 | Sequential DFT | `--refine gfn2 --dft 3` | ORCA starts from the selected GFN2 geometries |
 | Proxy ranking | `--refine gxtb --gxtb /path/to/xtb --dft 3 --dft-start source` | ORCA starts from each selected representative's original geometry, after the intermediate stage has merged duplicates |
+
+Solvents: water, methanol, acetonitrile, dmso, dmf, acetone, thf, dichloromethane, chloroform, toluene and hexane. All of them work with GFN2-xTB, ORCA and `--explicit`.
 
 The last route is not identical to the M3 ranking experiment. That experiment retained every original source for scoring, including ones whose proxy geometries coalesced. There is no implicit mixing of vacuum proxy energies and solvent energies. A request to apply a solvent to MACE or g-xTB fails. Loads of MACE model files can execute Python code. Only use trusted weights trained for the relevant chemistry.
 
 ## Input and sampling
 
-- Supply either `--smiles` or `--sdf` with a single 3D molecule. Supported elements are H, C, N, O, F, P, S, Cl, Br and I, subject to MMFF94 and backend coverage. The neutral closed-shell graph must be connected and fully specified for supported stereochemistry. Salts, radicals, unassigned potential stereo, isotopes, aromatic biaryl axes and cumulated double bonds are rejected. There is no general axial, helical or coordination stereo support.
+- Supply either `--smiles` or `--sdf` with a single 3D molecule. Supported elements are H, C, N, O, F, P, S, Cl, Br and I, subject to MMFF94 and backend coverage. The neutral closed-shell graph must be connected and fully specified for supported stereochemistry. Salts, radicals, unassigned stereocentres, ring cis/trans relations and E/Z bonds, stereocentres at trivalent phosphorus, isotopes, biaryls with three or more ortho substituents and cumulated double bonds are rejected. So are molecules with several diastereomers that RDKit cannot tell apart, for example with a stereocentre next to a 4-methylcyclohexylidene group. There is no general axial, helical or coordination stereo support.
 - Optionally pass `--proposals-sdf` with a file of externally generated candidate geometries. This allows proposals from a flow model or another generator without adding a model-training dependency. Supply 3D records with explicit H, identical atom ordering, connectivity and bond orders. Candidates count toward `--attempts`. A supplied initial SDF uses the first attempt. External candidates follow, and the remaining attempts use the configured policy. Use the exported SDF as the atom-order template.
+- With `--explore`, the geometry of an `--sdf` input is one of the first starts. The rest of this list describes the force-field route.
 - A SMILES run begins with seeded ETKDGv3. The default energy policy makes a staggered draw on the pinned initial minimum with probability 0.2, samples a uniformly chosen eligible parent with probability 0.2 and chooses by exp(−ΔE/0.75) with probability 0.6. Local moves use independent Gaussian increments with 60° standard deviation before wrapping. Only parents within 3 kcal/mol of the best observed MMFF energy are eligible. This window does not delete representatives or impose a hard cutoff on promotion.
-- Independent embedding precedes archive draws with probability `--embed-fraction`, default 0.3 for molecules with rings and 0 otherwise. Systems without usable torsions always re-embed. Ring sampling is heuristic. The rotor rule skips amides and adds available terminal OH and SH torsions. No minimum-count guarantee is made.
-- The identity test uses proper rotations, graph symmetries, heavy atoms, polar H, an X–H angle guard and a pyramidal inversion check. The default RMSD threshold is 0.25 Å. More than 512 graph mappings fails explicitly. The optional `--merge-mirrors` requires acyclic molecules without detected potential stereo. Duplicate membership counts are search history and do not determine degeneracy.
-- `--limit` caps intermediate promotions (default 20, zero for all). Within a capped stage, `--diversity` reserves a fraction of slots for farthest-first selection on atom-indexed internal distances. The default 0.2 rounds down, with at least one energy-selected source. Use zero for pure energy ranking. The diversity heuristic may select high-energy outliers.
+- Independent embedding precedes archive draws with probability `--embed-fraction`. The default is the share of flexible rings in the freedom of the molecule: the rotatable ring bonds less three per ring, but at least one for a ring that is not flat, against the torsions. Systems without usable torsions always re-embed. The torsions include terminal OH, SH and amine NH₂ groups and the two sides of internal triple bonds. Moves with `--explore` also invert amines, anilines and similar nitrogen atoms. They turn amide bonds, and double bonds with two equivalent branches such as a ring, by half a turn, and parts of a ring with eight or more atoms about the line through two of these. No minimum-count guarantee is made.
+- The identity test uses rotations, graph symmetries, heavy atoms, polar H, an X–H angle guard and a pyramidal inversion check. The default RMSD threshold is 0.25 Å. More than 2048 graph mappings fails explicitly. A conformer of an achiral molecule and its mirror image count as one, because they always have the same energy. `--no-merge-mirrors` lists both. Boltzmann weights at 298.15 K include the number of mirror images and symmetry-equivalent arrangements (`degeneracy`). Duplicate membership counts are search history.
+- `--limit` caps intermediate promotions (default 20, zero for all). With `--explore` it only applies together with `--frequencies`, where it defaults to all. Within a capped stage, `--diversity` reserves a fraction of slots for farthest-first selection on atom-indexed internal distances. The default 0.2 rounds down, with at least one energy-selected source. Use zero for pure energy ranking. The diversity heuristic may select high-energy outliers.
 - `--rescue N` reserves up to N independent pre-relaxation candidates at the first external stage, chosen without replacement from distinct valid raw geometries. This includes some starts that failed MMFF relaxation. It is an extra budget at an intermediate stage. For direct DFT it is part of the DFT cap and must leave a regular slot. Rescue defaults to zero because its benefit per promoted structure is not established. The number of eligible candidates can be smaller than the cap.
 
 ## Coverage-oriented direct branch
@@ -78,9 +138,9 @@ The output directory must be new or match the existing manifest. Repeating the e
 | `summary.json` | Completion state, accepted and failed attempts, distinct representatives and rescue-only counts |
 | `STAGE.json` and `STAGE.sdf` | Lowest-energy representative and member list for each class within a model |
 
-`--workers` controls independent external jobs. Each gets one numerical thread. `--timeout` is the maximum seconds per external attempt. `--retries` allows fresh attempts on process errors and timeouts. Completed rejects are retained on resume. A stage with no valid output stops the run, preserving earlier stages. Inspect the failure list even if a run completes. Times summed across attempts do not give parallel wall time. Use local Linux scratch for large campaigns when WSL mount I/O dominates.
+`--workers` controls independent external jobs. Each gets one numerical thread. `--timeout` is the maximum seconds per external attempt. `--retries` allows fresh attempts on process errors and timeouts. These are also attempted again on resume. Structures that were calculated and rejected are not. The search with `--explore` instead repeats an xTB job that crashed or ran out of time once, and stops if more than a tenth of a batch still fails. The same command then continues after the last complete batch. A saddle point found by `--frequencies` is left along its lowest mode and optimized again. A stage with no valid output stops the run, preserving earlier stages. Inspect the failure list even if a run completes. Times summed across attempts do not give parallel wall time. Use local Linux scratch for large campaigns when WSL mount I/O dominates.
 
-Optimized structures are candidate minima. ORCA and optional xTB `--frequencies` filter nonpositive projected vibrational frequencies. MMFF and MACE return optimization endpoints. For chemistry outside this panel, inspect bonding, protonation, stereochemistry and low modes, and validate the ranking independently. Differences between stages include solvent models and optimizer effects. Neither populations nor explicit-solvent dynamics are inferred.
+Optimized structures are candidate minima. ORCA and optional xTB `--frequencies` filter nonpositive projected vibrational frequencies. MMFF and MACE return optimization endpoints. For chemistry outside this panel, inspect bonding, protonation, stereochemistry and low modes, and validate the ranking independently. Differences between stages include solvent models and optimizer effects. Boltzmann weights use electronic energies only, with the implicit solvent if there is one.
 
 ## Python API
 
@@ -110,6 +170,6 @@ After the first third of attempts and at least three distinct classes, 40% of no
 
 Adaptive promotion replaces first-stage diversity picking with batches of four then three until the limit. The score starts at relative MMFF energy, adds a locally averaged, median-centered energy residual clipped at ±3 kcal/mol and shrunk with one zero pseudo-observation, and subtracts a diversity bonus up to 1.5 kcal/mol. Features are pair distances on the identity atoms. Kernel width is 0.45 Å RMS distance difference. Invalid outcomes consume budget. The second stage, if requested, keeps its original ranking. Use a finite limit smaller than the archive. Selecting all bypasses adaptation. Raw rescue and direct grid cannot be combined with --adaptive.
 
-For experiments see the [generator comparison](m4-benchmark.md), [held-out results](m6-results.md) and [solvent, metals and reaction checks](refinement.md).
+For experiments see the [comparison with CREST](m8-results.md), the older [generator comparison](m4-benchmark.md), its [held-out results](m6-results.md) and [solvent, metals and reaction checks](refinement.md).
 
 Two faster experimental policies learn marginal torsion distributions independently from the current archive. Both use a wrapped Gaussian of 30° standard deviation around each recorded angle and 5% uniform exploration per coordinate. The resample policy draws directly. The marginal policy uses the Fourier representation of the conditional flow matching velocity (12 harmonics, 24 Heun steps). Both discard joint correlations and can produce clashes. Test them with --policy marginal or --policy resample. See [the longer-chain study](m6-followup.md).

@@ -122,3 +122,43 @@ def test_swarm_restart(tmp_path):
     assert result[0]["frames"] != result[1]["frames"]
     with pytest.raises(ValueError):
         swarm(*args, **opts, temperature=310.0)
+
+
+def test_interrupted_packing_is_resumed(tmp_path, monkeypatch):
+    pytest.importorskip("openmm")
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+    from PyConSolv.refinement import solvate as module
+
+    mol = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+    AllChem.EmbedMolecule(mol, randomSeed=2)
+    Chem.MolToMolFile(mol, str(tmp_path / "ethanol.sdf"))
+    names = "C2 C1 O1 H21 H22 H23 H11 H12 HO1".split()
+    args = (tmp_path / "box", tmp_path / "ethanol.sdf", 1, "ETOH", names)
+    seen = []
+
+    def stop(output, xml, x, solute, **settings):
+        seen.append((xml.read_text(), np.array(x)))
+        if len(seen) == 1:
+            raise KeyboardInterrupt
+        return "done"
+
+    monkeypatch.setattr(module, "swarm", stop)
+    with pytest.raises(KeyboardInterrupt):
+        module.solvate(*args, box_nm=2.7)
+    assert module.solvate(*args, box_nm=2.7) == "done"
+    assert seen[0][0] == seen[1][0] and np.array_equal(seen[0][1], seen[1][1])
+    with pytest.raises(ValueError, match="Changed"):
+        module.solvate(*args, box_nm=2.8)
+    # OpenMM leaves gaps between its water tiles, which have to be closed.
+    system = module_system(seen[0][0])
+    mass = sum(system.getParticleMass(i)._value for i in range(system.getNumParticles()))
+    edge = system.getDefaultPeriodicBoxVectors()[0][0]._value
+    assert mass * 1.66053907e-3 / edge**3 == pytest.approx(0.997, abs=0.002)
+    assert not (tmp_path / "box" / "packing.json").read_text() == ""
+
+
+def module_system(xml):
+    from openmm import XmlSerializer
+
+    return XmlSerializer.deserialize(xml)

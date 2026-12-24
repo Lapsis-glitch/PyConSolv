@@ -41,6 +41,7 @@ files = ["requirements.txt"]
 [project.optional-dependencies]
 openmm = ["openmm>=8"]
 pyscf = ["pyscf>=2.12"]
+tblite = ["tblite>=0.4"]
 
 [project.scripts]
 pyconsolv = "PyConSolv.pyconsolv:main"

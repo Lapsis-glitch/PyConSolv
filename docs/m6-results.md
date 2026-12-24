@@ -1,5 +1,7 @@
 # Held-out result and decision
 
+> **Correction, 2026-12-22.** The scores below count a conformer and its mirror image as two classes, although all six molecules are achiral. This hid most of the lead of CREST, which lists only one of the two. With mirror images merged, mean coverage is 54.0% for standard CREST (published 32.3%), 36.6% for energy + adaptive (26.4%), 35.2% for flow + adaptive (25.9%), 29.3% for energy (24.2%), 28.2% for flow (23.2%), 29.5% for shuffled (21.9%) and 26.4% for ETKDG (20.8%). Combined − CREST is −18.7 points (−29.0 to −8.3) instead of −6.4. The decision stands: flow − energy is −1.1 (−4.2 to +3.0) and flow − shuffled −1.3 (−6.0 to +3.6). `python tools/m8_mirrors.py` repeats this from the recorded data ([per-run values](m8-mirrors.csv)). The text below is unchanged.
+
 **Keep the training-free default.** Neither flow matching nor the combined method met the [frozen criteria](m6-plan.md). The [108 runs](m6-results.csv) cover six new molecules with two starting seeds, nine arms and ten GFN2 slots per run. All 12 standard CREST searches used for scoring terminated normally. Timing includes downstream refinement. CREST performed much more search work on the target Hamiltonian.
 
 | Arm | Mean coverage | Mean hits at 5 / 10 | Within 0.5 kcal/mol | Rejected / 120 | Median seconds |

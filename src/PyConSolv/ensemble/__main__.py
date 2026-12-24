@@ -1,8 +1,15 @@
 """Command line entry point for the standalone ensemble workflow."""
 
 import argparse
+import signal
 import sys
+from .backends import SOLVENTS
 from .workflow import Options, run
+
+
+def _terminate(signum, frame):
+    """Turn a termination request into an exception, so that running optimizers are stopped."""
+    raise SystemExit(128 + signum)
 
 
 def main(argv=None):
@@ -40,18 +47,40 @@ def main(argv=None):
     p.add_argument(
         "--embed-fraction",
         type=float,
-        help="Independent embedding fraction (default 0.3 for rings, 0 otherwise)",
+        help="Independent embedding fraction (default: share of flexible rings in the freedom)",
     )
     p.add_argument(
         "--rmsd", type=float, default=0.25, help="Symmetry-aware RMSD threshold in angstroms"
     )
-    p.add_argument("--merge-mirrors", action="store_true")
+    p.add_argument(
+        "--merge-mirrors",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Count a conformer and its mirror image as one, unless the molecule is chiral",
+    )
     p.add_argument(
         "--adaptive", action="store_true", help="Update proxy promotion after each batch"
     )
     p.add_argument("--refine", choices=["none", "gfn2", "gxtb", "mace"], default="none")
-    p.add_argument("--solvent", choices=["gas", "water", "chloroform"], default="gas")
-    p.add_argument("--limit", type=int, default=20, help="MMFF classes to refine, 0 for all")
+    p.add_argument("--solvent", choices=["gas", *SOLVENTS], default="gas")
+    p.add_argument(
+        "--explore",
+        type=int,
+        default=0,
+        metavar="CALLS",
+        help="Search directly on the --refine surface with up to this many xTB evaluations",
+    )
+    p.add_argument(
+        "--window",
+        type=float,
+        default=3.0,
+        help="Energy window of interest for --explore in kcal/mol",
+    )
+    p.add_argument(
+        "--limit",
+        type=int,
+        help="Classes to refine, 0 for all (default 20, or all with --explore --frequencies)",
+    )
     p.add_argument(
         "--diversity", type=float, default=0.2, help="Fraction of slots reserved for diversity"
     )
@@ -91,8 +120,24 @@ def main(argv=None):
     p.add_argument("--orca", default="orca")
     p.add_argument("--mace-python")
     p.add_argument("--mace-model", help="Trusted local MACE-OFF23 weights")
+    p.add_argument(
+        "--explicit",
+        type=float,
+        default=0.0,
+        metavar="NS",
+        help="Weigh the final conformers by a simulation of this length in explicit --solvent",
+    )
+    p.add_argument(
+        "--groups",
+        type=int,
+        default=3,
+        help="Independent groups of nine tempered copies for --explicit",
+    )
+    p.add_argument("--platform", default="auto", help="OpenMM platform for --explicit")
+    p.add_argument("--openmm-python", help="Interpreter with OpenMM, if it is not this one")
     args = vars(p.parse_args(argv))
     output = args.pop("output")
+    previous = signal.signal(signal.SIGTERM, _terminate)
     try:
         options = Options(**args)
         if options.dft:
@@ -103,11 +148,20 @@ def main(argv=None):
         summary = run(output, options)
     except (ValueError, RuntimeError, OSError) as exc:
         p.exit(1, f"{exc}\n")
+    finally:
+        signal.signal(signal.SIGTERM, previous)
     for stage in summary["stages"]:
-        print(
-            f"{stage['method']} ({stage['solvent']})  {stage['distinct']} distinct, "
-            f"{stage['accepted']}/{stage['attempts']} valid"
-        )
+        if stage["method"] == "explicit":
+            print(stage["text"])
+            continue
+        text = f"{stage['method']} ({stage['solvent']})  {stage['distinct']} distinct, "
+        if "found_in_second_half" in stage:
+            late = stage["found_in_second_half"]
+            text += f"{100 * late:.0f}% of them only found in the second half"
+            text += ". A larger --explore would find more" if late > 0.05 else ""
+        else:
+            text += f"{stage['accepted']}/{stage['attempts']} valid"
+        print(text)
     print(f"{output}/{summary['final_sdf']}")
     return 0
 

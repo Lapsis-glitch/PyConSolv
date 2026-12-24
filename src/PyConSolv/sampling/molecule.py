@@ -136,15 +136,18 @@ class System:
         return r
 
 
-def embed(m, seed):
+def embed(m, seed, tries=1):
     copy = Chem.Mol(m)
     p = MM.ETKDGv3()
     p.randomSeed = int(seed)
-    p.maxIterations = 1
+    p.maxIterations = tries
     p.numThreads = 1
     p.pruneRmsThresh = -1
     if MM.EmbedMolecule(copy, p) < 0:
-        return None
+        # The torsion preferences reject every ring with a triple bond.
+        p.useExpTorsionAnglePrefs = p.useBasicKnowledge = False
+        if MM.EmbedMolecule(copy, p) < 0:
+            return None
     return copy.GetConformer().GetPositions()
 
 

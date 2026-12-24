@@ -1,0 +1,316 @@
+"""Geometry optimization in redundant internal coordinates.
+
+Bond lengths, angles and torsions of a flexible molecule are nearly independent of each other. A
+quasi-Newton optimizer therefore needs far fewer gradients in these coordinates than in Cartesian
+ones. Everything here is in atomic units.
+"""
+
+import numpy as np
+from rdkit import Chem
+from scipy.linalg import cho_factor, cho_solve, eigh
+
+# Starting force constants: bonds, angles, torsions (total per bond), straight bends, positions.
+STRETCH, BEND, TWIST, STRAIGHT, POSITION = 0.45, 0.16, 0.021, 0.1, 0.05
+SOFTEST = 1e-3  # lowest curvature assumed for a step
+SOFTEST_START = 2e-3  # and for a starting Hessian taken from elsewhere, about that of a torsion
+CLOSE = 0.01  # accuracy of the geometry after a step, relative to the step
+
+
+class Internal:
+    """Bonds, angles and torsions of a connected molecule, with their derivatives."""
+
+    def __init__(self, mol):
+        near, straight = _neighbours(mol), _straight(mol)
+        self.atoms = len(near)
+        bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()]
+        angles = [
+            (i, j, k)
+            for j, around in enumerate(near)
+            if j not in straight
+            for n, i in enumerate(around)
+            for k in around[n + 1 :]
+        ]
+        # Each axis comes with its next atoms on the inside, which cannot define a torsion.
+        axes = [(j, k, k, j) for j, k in bonds if j not in straight and k not in straight]
+        self.bends = []  # previous atom, straight atom, next atom, end of the chain, side atom
+        for chain in straight_chains(mol):
+            first, last = chain[0], chain[-1]
+            axes.append((first, last, chain[1], chain[-2]))  # around the whole straight part
+            side = [(first, a) for a in near[first] if a != chain[1]]
+            side += [(last, a) for a in near[last] if a != chain[-2]]
+            if side:
+                self.bends += [(*c, *side[0]) for c in zip(chain, chain[1:], chain[2:])]
+        torsions, twist = [], []
+        for j, k, after, before in axes:
+            left, right = set(near[j]) - {after}, set(near[k]) - {before}
+            new = [(i, j, k, m) for i in left for m in right if len({i, j, k, m}) == 4]
+            torsions += new
+            twist += [TWIST / len(new) for _ in new]
+        self.bonds = np.array(bonds, dtype=int).reshape(-1, 2)
+        self.angles = np.array(angles, dtype=int).reshape(-1, 3)
+        self.torsions = np.array(torsions, dtype=int).reshape(-1, 4)
+        self.constants = np.r_[
+            np.full(len(bonds), STRETCH),
+            np.full(len(angles), BEND),
+            twist,
+            np.full(2 * len(self.bends), STRAIGHT),
+        ]
+        n = len(bonds) + len(angles)
+        self.turns = slice(n, n + len(torsions))
+        # Without torsions nothing moves an atom out of a plane, for example in formaldehyde.
+        self.whole = not torsions
+        if self.whole:
+            self.constants = np.r_[self.constants, np.full(3 * self.atoms, POSITION)]
+
+    def __call__(self, x):
+        """Values and derivatives of all coordinates."""
+        return self.values(x), self.derivatives(x)
+
+    def values(self, x):
+        """Lengths, angles, torsions and the deviations of straight parts."""
+        i, j = self.bonds.T
+        lengths = _unit(x[i] - x[j])[1]
+        i, j, k = self.angles.T
+        cosine = (_unit(x[i] - x[j])[0] * _unit(x[k] - x[j])[0]).sum(1)
+        i, j, k, m = self.torsions.T
+        axis = x[k] - x[j]
+        p, q = _cross(x[j] - x[i], axis), _cross(axis, x[m] - x[k])
+        turn = np.arctan2((_cross(p, q) * _unit(axis)[0]).sum(1), (p * q).sum(1))
+        parts = [lengths, np.arccos(np.clip(cosine, -1, 1)), turn]
+        parts += [_straight_bend(x[list(bend)]) for bend in self.bends]
+        return np.concatenate([*parts, x.ravel()] if self.whole else parts)
+
+    def derivatives(self, x):
+        """One row per coordinate, one column per Cartesian component."""
+        out, start = np.zeros((len(self.constants), self.atoms, 3)), 0
+
+        def add(atoms, *parts):
+            nonlocal start
+            rows = np.arange(start, start + len(atoms))
+            for column, part in zip(atoms.T, parts, strict=True):
+                out[rows, column] += part
+            start += len(atoms)
+
+        i, j = self.bonds.T
+        u, _ = _unit(x[i] - x[j])
+        add(self.bonds, u, -u)
+        i, j, k = self.angles.T
+        (u, a), (v, b) = _unit(x[i] - x[j]), _unit(x[k] - x[j])
+        cosine = np.clip((u * v).sum(1), -1, 1)
+        sine = np.sqrt(np.maximum(1 - cosine**2, 1e-12))
+        di = (cosine[:, None] * u - v) / (a * sine)[:, None]
+        dk = (cosine[:, None] * v - u) / (b * sine)[:, None]
+        add(self.angles, di, -di - dk, dk)
+        i, j, k, m = self.torsions.T
+        first, axis, last = x[j] - x[i], x[k] - x[j], x[m] - x[k]
+        p, q, length = _cross(first, axis), _cross(axis, last), _unit(axis)[1]
+        di = -(length / np.maximum((p * p).sum(1), 1e-9))[:, None] * p
+        dm = (length / np.maximum((q * q).sum(1), 1e-9))[:, None] * q
+        s = ((first * axis).sum(1) / length**2)[:, None]
+        t = ((last * axis).sum(1) / length**2)[:, None]
+        add(self.torsions, di, -(1 + s) * di + t * dm, s * di - (1 + t) * dm, dm)
+        h = 1e-4
+        shifts = h * np.eye(15).reshape(15, 5, 3)
+        for bend in self.bends:
+            y = x[list(bend)]
+            slope = (_straight_bend(y + shifts) - _straight_bend(y - shifts)) / (2 * h)
+            for column, atom in enumerate(bend):  # an atom can have two roles
+                out[start : start + 2, atom] += slope.reshape(2, 5, 3)[:, column]
+            start += 2
+        out = out.reshape(len(out), 3 * self.atoms)
+        if self.whole:
+            out[start:] = np.eye(x.size)
+        return out
+
+    def difference(self, a, b):
+        """a - b, with the shorter way around for torsions."""
+        d = a - b
+        d[self.turns] = (d[self.turns] + np.pi) % (2 * np.pi) - np.pi
+        return d
+
+
+def _rigid(x):
+    """Unit vectors for the overall translations and three rotations."""
+    n, (a, b, c) = len(x), (x - x.mean(0)).T
+    rows = np.zeros((6, n, 3))
+    rows[[0, 1, 2], :, [0, 1, 2]] = 1 / np.sqrt(n)
+    rows[3, :, 1], rows[3, :, 2] = c, -b
+    rows[4, :, 0], rows[4, :, 2] = -c, a
+    rows[5, :, 0], rows[5, :, 1] = b, -a
+    rows[3:] /= np.sqrt(a @ a + b @ b + c @ c)
+    return rows.reshape(6, -1)
+
+
+def _unit(v):
+    length = np.sqrt((v * v).sum(1))
+    return v / length[:, None], length
+
+
+def _cross(a, b):
+    """np.cross for rows of three numbers, without its overhead."""
+    (a, b, c), (d, e, f) = a.T, b.T
+    return np.stack([b * f - c * e, c * d - a * f, a * e - b * d], axis=1)
+
+
+def _neighbours(mol):
+    return [[n.GetIdx() for n in a.GetNeighbors()] for a in mol.GetAtoms()]
+
+
+def _straight(mol):
+    """Atoms with two neighbours on opposite sides."""
+    return {
+        a.GetIdx()
+        for a in mol.GetAtoms()
+        if a.GetHybridization() == Chem.HybridizationType.SP and a.GetDegree() == 2
+    }
+
+
+def straight_chains(mol):
+    """Maximal chains of such atoms, each with the atoms at both ends."""
+    near, straight = _neighbours(mol), _straight(mol)
+    chains, seen = [], set()
+    for start in sorted(straight):
+        if start in seen:
+            continue
+        chain = [start]
+        for _ in range(2):  # extend one side, then the other
+            chain.reverse()
+            while chain[-1] in straight:
+                seen.add(chain[-1])
+                following = [n for n in near[chain[-1]] if n not in chain]
+                if not following:
+                    break
+                chain.append(following[0])
+        chains.append(chain)
+    return chains
+
+
+def _straight_bend(x):
+    """Deviation of three atoms from a line in two directions, fixed by a side atom."""
+    before, centre, after, end, side = np.moveaxis(x, -2, 0)
+    axis = after - before
+    axis = axis / np.linalg.norm(axis, axis=-1, keepdims=True)
+    across = side - end
+    across = across - (across * axis).sum(-1, keepdims=True) * axis
+    across = across / np.linalg.norm(across, axis=-1, keepdims=True)
+    u, v = before - centre, after - centre
+    both = u / np.linalg.norm(u, axis=-1, keepdims=True)
+    both = both + v / np.linalg.norm(v, axis=-1, keepdims=True)
+    return np.stack([(both * across).sum(-1), (both * np.cross(axis, across)).sum(-1)])
+
+
+class Model:
+    """Quadratic model of the energy around one geometry."""
+
+    def __init__(self, internal, x, energy, gradient):
+        self.internal, self.x, self.energy, self.gradient = internal, x, energy, gradient.ravel()
+        self.q, self.b = internal(x)
+        rigid = _rigid(x)
+        # Without the overall motions the metric would not be invertible.
+        self.overall = rigid.T @ rigid + 1e-10 * np.eye(x.size)
+        self.metric = self.b.T @ self.b + self.overall
+        self.factor = cho_factor(self.metric)
+        self.force = self.b @ cho_solve(self.factor, self.gradient)
+
+    def step(self, hessian, trust):
+        """Newton step within the trust radius. Returns it, the predicted energy change and its size.
+
+        The size is measured in internal coordinates.
+        """
+        curvature = self.b.T @ hessian @ self.b
+        try:
+            s = -cho_solve(cho_factor(curvature + self.overall), self.gradient)
+            size = np.sqrt(s @ self.metric @ s)
+            if size <= trust:
+                return self.b @ s, 0.5 * self.gradient @ s, size
+        except np.linalg.LinAlgError:
+            pass
+        # Modes with unit length in internal coordinates
+        curvature, modes = eigh(curvature, self.metric)
+        stiffness = np.maximum(np.abs(curvature), SOFTEST)
+        slope, shift = modes.T @ self.gradient, 0.0
+        for _ in range(50):
+            s = -slope / (stiffness + shift)
+            size = np.linalg.norm(s)
+            if size <= trust * 1.001 and (not shift or size > trust * 0.999):
+                break
+            shift += (size / trust - 1) * size**2 / (s**2 / (stiffness + shift)).sum()
+            shift = max(shift, 0.0)
+        return self.b @ (modes @ s), slope @ s + 0.5 * (curvature * s**2).sum(), size
+
+    def moved(self, step):
+        """Geometry whose internal coordinates come closest to the present ones plus a step."""
+        x, difference, first, smallest = self.x, step, None, np.inf
+        for _ in range(50):  # with constant derivatives, which is cheap and good enough
+            shift = cho_solve(self.factor, self.b.T @ difference)
+            size = np.abs(shift).max()
+            first = first or size
+            if size > 2 * smallest:  # the targets contradict each other; keep the last geometry
+                break
+            smallest = min(size, smallest)
+            x = x + (shift * min(1.0, 0.5 / max(size, 1e-9))).reshape(-1, 3)
+            if size < max(CLOSE * first, 1e-6):
+                break
+            difference = self.internal.difference(self.q + step, self.internal.values(x))
+        return x
+
+
+def starting_hessian(internal, x, cartesian):
+    """Express an approximate Cartesian Hessian, such as that of a force field, in internal ones.
+
+    The coordinates are redundant. Combinations that no motion of the atoms can produce at this
+    geometry keep the simple starting constants.
+    """
+    b, rigid = internal.derivatives(x), _rigid(x)
+    curvature, modes = eigh(cartesian, b.T @ b + rigid.T @ rigid + 1e-10 * np.eye(x.size))
+    moves = b @ modes
+    inside = np.linalg.norm(moves, axis=0) > 0.5  # not the overall translations and rotations
+    moves, curvature = moves[:, inside], np.maximum(np.abs(curvature[inside]), SOFTEST_START)
+    rest = np.eye(len(b)) - moves @ moves.T
+    return (moves * curvature) @ moves.T + (rest * internal.constants) @ rest
+
+
+def first_gain(internal, x, energy, gradient, hessian=None, trust=1.0):
+    """Energy change that the starting model predicts for the first step.
+
+    It forecasts how much energy a structure will lose in its optimization.
+    """
+    hessian = np.diag(internal.constants) if hessian is None else hessian
+    return Model(internal, x, energy, gradient).step(hessian, trust)[1]
+
+
+def minimize(
+    internal, surface, x, first=None, hessian=None, *, gradient=5e-4, energy=1e-6, limit=100
+):
+    """Minimize an energy surface. Returns geometry, energy and whether it converged.
+
+    `surface(x)` returns energy and gradient, and `first` are those of the first geometry if they
+    are known. `hessian` is an optional starting Hessian in internal coordinates. The convergence
+    limits lie between the levels "tight" and "vtight" of xTB. On flexible molecules 95% of the
+    energies end within 0.015 kcal/mol of the minimum.
+    """
+    hessian = np.diag(internal.constants) if hessian is None else hessian
+    here, trust = Model(internal, x, *(first or surface(x))), 1.0
+    for _ in range(limit - 1):
+        step, predicted, size = here.step(hessian, trust)
+        y = here.moved(step)
+        there = Model(internal, y, *surface(y))
+        # Damped BFGS update, which keeps the Hessian positive
+        d, change = internal.difference(there.q, here.q), there.force - here.force
+        hd = hessian @ d
+        dhd, dc = d @ hd, d @ change
+        if dhd > 1e-14:
+            weight = 1.0 if dc >= 0.2 * dhd else 0.8 * dhd / (dhd - dc)
+            change = weight * change + (1 - weight) * hd
+            hessian = hessian - np.outer(hd, hd) / dhd + np.outer(change, change) / (d @ change)
+        rise = there.energy - here.energy
+        quality = rise / predicted if predicted < 0 else 1.0
+        if rise > 1e-6 or quality < 0.25:
+            trust = max(0.02, 0.4 * size)
+        elif quality > 0.7 and size > 0.8 * trust:
+            trust = min(2.0, 2 * trust)
+        if rise < 1e-4:  # otherwise try a shorter step from the same place
+            here = there
+            if abs(rise) < energy and np.linalg.norm(here.gradient) < gradient:
+                return here.x, here.energy, True
+    return here.x, here.energy, False

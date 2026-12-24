@@ -2,7 +2,46 @@
 
 Run from the checkout with PYTHONPATH set to src, or install the wheel. The module command accepts a method, a JSON file whose keys are the corresponding Python function arguments except output, and --output DIRECTORY. Use fresh output directories after changing code, input, mapping or environment.
 
-## Explicit solvent
+## Populations in explicit solvent
+
+How often does each conformer occur in solution? This stage answers that with a simulation. The search calls it with `--explicit NS` ([example](ensemble.md#populations-in-explicit-solvent)). For an SDF file of conformers you already have, save
+
+```json
+{
+  "sdf": "runs/glycol/search.sdf",
+  "solvent": "water",
+  "nanoseconds": 8,
+  "workers": 16,
+  "python": "/path/to/python-with-openmm"
+}
+```
+
+as glycol.json and run `python -m PyConSolv.refinement populations glycol.json --output runs/glycol-water`. The other arguments are `groups` (default 3), `temperature` (298.15 K), `hottest` (900 K), `seed` and `platform`. The conformers of the file are first optimized with GFN2 in the implicit form of the solvent, to compare them with those of the simulation. `xtb` gives the path of the executable and `timeout` the limit for one xTB process (600 s). `"method": null` skips this and the optimization of frames described below.
+
+You need AmberTools (`antechamber`, `parmchk2`, `tleap`) on `PATH`, OpenMM 8 and xTB. OpenMM may live in another environment, which `python` or `--openmm-python` names. Use a GPU. On an RTX 5080, triethylene glycol in water (37,000 atoms) runs at about 500 ns per day, so that 8 ns take 25 minutes. A chain with 12 torsions (71,000 atoms) runs at 300 ns per day.
+
+**Method.** The solute gets GAFF2 parameters with AM1-BCC charges averaged over five conformers. Water is TIP3P, the other solvents use GAFF2 as well. One periodic box holds 27 copies of the solute. A weak restraint keeps each copy in its own cell. The cells are large enough to leave 1 nm between fully extended neighbours. The copies form three independent groups. In each group, three copies are normal and six have their torsions, charges and Lennard-Jones terms scaled down in steps, to the equivalent of 900 K. Every picosecond half of the neighbouring steps try to exchange their structures (REST2), so that a normal copy regularly receives a structure that has crossed high barriers. Double bonds are never softened, and the analysis stops if the configuration differs from that of the conformers. The first group starts from the lowest conformers of the search, the other two from random structures.
+
+**Conformers.** The simulation and the search use different energy models. A conformer that is common in solution can lie above the energy window of the search, and the torsion angles of its minimum can differ. Therefore, 2,000 frames of the normal copies are optimized with the method of the search. Each frame counts for the minimum that it reaches. Minima with the same arrangement of the heavy atoms are one conformer, whatever the directions of their O–H, N–H and S–H bonds. Mirror images are one conformer, too. FRAME_COST
+
+**Results.** `explicit.sdf` lists the conformers from most to least populated, with `population`, `error`, the energy in the model of the search (`relative_kcal_mol`) and the weight that this model gave them (`implicit_weight`). `geometry` says where a conformer comes from: `search`, or `simulation` if the search did not have it. In `explicit.json`, `covered` is the population that the search already had, and `unseen` lists its conformers that no frame reached.
+
+If the search used ORCA without GFN2, the frames are not optimized. Then every state (see below) with at least 0.1% counts as a conformer. If the search had none in this state, the geometry is a typical frame with bonds and angles relaxed.
+
+**Convergence.** Look at these numbers in `explicit.json`. The search repeats them in `summary.json`. They refer to states, which are combinations of torsion wells of the heavy atoms and rings. The wells come from the simulation itself. A well that holds less than 0.5% of a torsion is not resolved and belongs to its neighbour. Symmetry-equivalent and mirror-image combinations count as one.
+
+- `largest_group_difference` compares the groups, which started from different structures. It is the largest difference in the population of one state.
+- `group_distance` is the population that would have to move to make two groups equal. With hundreds of states, statistical noise makes up a large part of it.
+- `round_trips` counts the returns from the hottest to a normal level and should be well above 100.
+- `closest_copies` is the smallest distance in Å between two copies, or a lower limit for it above 10 Å. Below 4 Å they touched, and the result should not be used.
+
+To continue a run, repeat the command with a longer time. The first 20% of the simulation are not used.
+
+**Limits.** The populations are those of GAFF2 in this solvent. At 298 K, GAFF2 gives a density within 3% of experiment for seven of the ten organic solvents, but 8 to 9% too low for methanol, dichloromethane and acetonitrile. A flexible molecule can have hundreds of conformers, so that each one has a small population with a large relative error. The optimized frames do not contain all of the rare ones. Neutral molecules with H, C, N, O, F, P, S, Cl, Br and I only.
+
+**Checks.** Ethylene glycol in water is 65.3 ± 1.1% gauche after 8 ns of this simulation. In 27 ordinary simulations of 6 ns each, it is 65.3 ± 2.6%. For triethylene glycol in water, two independent runs of 8 ns found 461 states, whose populations differ by at most 0.8 percentage points. The correlation is 0.95 for those above 0.5%.
+
+## Short trajectories from packed boxes
 
 ```bash
 module load xtb
@@ -27,9 +66,9 @@ With OpenMM installed, the first example searches explicit-H ethanol with MMFF, 
 }
 ```
 
-Save as ethanol.json and run `python -m PyConSolv.refinement solvate ethanol.json --output runs/packed`. This requires a compatible neutral single-residue force field template with atom names in SDF order. Inspect the assigned template, net charge, box and contacts. Other force fields require validation. Automatic parameterization of unknown ligands and coarse-grained solvent mapping remain outside this path.
+Save as ethanol.json and run `python -m PyConSolv.refinement solvate ethanol.json --output runs/packed`. This requires a compatible neutral single-residue force field template with atom names in SDF order. Inspect the assigned template, net charge, box and contacts. Other force fields require validation. An interrupted run resumes from its stored box. This path needs a template for each molecule and its short trajectories cannot measure populations. Use the stage above for that.
 
-For already parameterized periodic systems use `python -m PyConSolv.refinement swarm box.json --output runs/replicas`. Supply system_xml (OpenMM XML path), positions_nm (all particles in simulation order) and solute (zero-based indices). The second example uses solvated villin from OpenMM. Supply a complete fixed-volume system without preexisting biases or thermostats. Each replica minimizes under solute restraints, draws independent velocities and runs Langevin dynamics at 1 fs per step. Restraints decrease from 1000 to 100 to 10 kJ/mol/nm², each for release steps, then go to zero for equilibration and production. Completed replica records store unwrapped solute coordinates in nm and full potential energy in kJ/mol every stride steps. Interruption restarts an incomplete replica. These smoke tests do not establish equilibration, sampling efficiency or populations.
+For already parameterized periodic systems use `python -m PyConSolv.refinement swarm box.json --output runs/replicas`. Supply system_xml (OpenMM XML path), positions_nm (all particles in simulation order) and solute (zero-based indices). The second example uses solvated villin from OpenMM. Supply a complete fixed-volume system without preexisting biases or thermostats. Each replica minimizes under solute restraints, draws independent velocities and runs Langevin dynamics at 1 fs per step. Restraints decrease from 1000 to 100 to 10 kJ/mol/nm², each for release steps, then go to zero for equilibration and production. The friction is 10/ps until production starts and 1/ps from then on. Completed replica records store unwrapped solute coordinates in nm and full potential energy in kJ/mol every stride steps. Each frame has the instantaneous temperature. Interruption restarts an incomplete replica. An unstable replica is recorded as an error and does not affect the others. These smoke tests do not establish equilibration, sampling efficiency or populations.
 
 ## Metals
 

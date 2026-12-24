@@ -15,7 +15,29 @@ import sys
 import numpy as np
 
 HARTREE = 627.509474
-SOLVENTS = {"water": "water", "chloroform": "chcl3"}
+# Implicit solvents by their name in ORCA, with the name in xTB.
+SOLVENTS = {
+    "water": "water",
+    "methanol": "methanol",
+    "acetonitrile": "acetonitrile",
+    "dmso": "dmso",
+    "dmf": "dmf",
+    "acetone": "acetone",
+    "thf": "thf",
+    "dichloromethane": "ch2cl2",
+    "chloroform": "chcl3",
+    "toluene": "toluene",
+    "hexane": "hexane",
+}
+_running = set()  # optimizers started by this process
+
+
+class SaddlePoint(ValueError):
+    """A converged structure with a nonpositive mode, kept so that the search can leave it."""
+
+    def __init__(self, lowest, x, mode):
+        super().__init__(f"Nonpositive vibrational frequency {lowest} cm^-1")
+        self.lowest, self.x, self.mode = lowest, x, mode
 
 
 def digest(path):
@@ -32,7 +54,8 @@ def executable(name):
         raise ValueError(
             f"Missing executable {name}. Supply its path or load the appropriate module."
         )
-    return str(Path(path).resolve())
+    # Keep symbolic links. A virtual environment's bin/python loses its packages when resolved.
+    return os.path.abspath(path)
 
 
 def describe(method, options, elements):
@@ -73,12 +96,75 @@ def describe(method, options, elements):
     return info
 
 
-def _read_xyz(path, elements):
+def fingerprint(value):
+    """Checksum of JSON data."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def write_xyz(path, elements, x):
+    lines = [f"{e} {a:.12f} {b:.12f} {c:.12f}" for e, (a, b, c) in zip(elements, x, strict=True)]
+    path.write_text("\n".join([str(len(elements)), "", *lines, ""]))
+
+
+def single_thread():
+    return dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+
+
+def xtb_command(info):
+    """xTB call on input.xyz with method and solvent, to be completed by the kind of job."""
+    cmd = [info["executable"], "input.xyz"]
+    cmd += ["--gxtb"] if info["method"] == "gxtb" else ["--gfn", "2"]
+    if info["solvent"] != "gas":
+        cmd += ["--alpb", SOLVENTS[info["solvent"]]]
+    return cmd
+
+
+def read_xyz(path, elements):
     lines = path.read_text().splitlines()
     atoms = [a.split() for a in lines[2:] if a.strip()]
     if int(lines[0]) != len(elements) or [a[0] for a in atoms] != elements:
         raise ValueError("Atom order or count changed")
     return np.array([a[1:4] for a in atoms], dtype=float)
+
+
+def _is_number(word):
+    try:
+        float(word)
+    except ValueError:
+        return False
+    return True
+
+
+def _wavenumbers(path):
+    """Wavenumbers in cm^-1: the first number after the mode index and optional symmetry label.
+
+    The columns behind them depend on the xTB version, so do not count from the end of the line.
+    """
+    rows = [line.split() for line in path.read_text().splitlines()]
+    return [
+        float(next(w for w in row[1:] if _is_number(w))) for row in rows if row and row[0].isdigit()
+    ]
+
+
+def _lowest_mode(path, atoms):
+    """Displacements of the lowest vibration from xTB's Gaussian-style output, or None."""
+    if not path.exists():
+        return None
+    lines = path.read_text(errors="replace").splitlines()
+    start = next((i for i, a in enumerate(lines) if a.split()[:2] == ["Atom", "AN"]), None)
+    if start is None:
+        return None
+    mode = np.array([a.split()[2:5] for a in lines[start + 1 : start + 1 + atoms]], dtype=float)
+    return mode if mode.shape == (atoms, 3) and np.abs(mode).max() > 0 else None
+
+
+def stop_all():
+    """Kill the running optimizers, which have their own process groups."""
+    for process in list(_running):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def parse(folder, info, elements, log):
@@ -89,7 +175,7 @@ def parse(folder, info, elements, log):
             raise ValueError("ORCA convergence or termination failure")
         if info["solvent"] != "gas" and "CPCM Dielectric" not in log:
             raise ValueError("Missing CPCM confirmation")
-        x = _read_xyz(folder / "job.xyz", elements)
+        x = read_xyz(folder / "job.xyz", elements)
         energy = float(re.findall(r"FINAL SINGLE POINT ENERGY\s+([-\d.]+)", log)[-1]) * HARTREE
         modes = [float(f) for f in re.findall(r"^\s*\d+:\s+([-\d.]+) cm\*\*-1", log, re.M)]
     elif method == "mace":
@@ -99,17 +185,15 @@ def parse(folder, info, elements, log):
         energy = data["energy_ev"] * 23.060548
         x = np.asarray(data["x"], dtype=float)
     else:
-        if "GEOMETRY OPTIMIZATION CONVERGED" not in log or "normal termination of xtb" not in log:
+        if "GEOMETRY OPTIMIZATION CONVERGED" not in log or not re.search(
+            r"(?<!ab)normal termination of xtb", log
+        ):
             raise ValueError("xTB convergence or termination failure")
         path = folder / "xtbopt.xyz"
-        x = _read_xyz(path, elements)
+        x = read_xyz(path, elements)
         energy = float(path.read_text().splitlines()[1].split()[1]) * HARTREE
         if info["frequencies"]:
-            modes = [
-                float(line.split()[-3])
-                for line in (folder / "vibspectrum").read_text().splitlines()
-                if line.strip() and line.split()[0].isdigit()
-            ]
+            modes = _wavenumbers(folder / "vibspectrum")
     if not np.isfinite(energy) or x.shape != (len(elements), 3) or not np.isfinite(x).all():
         raise ValueError("Nonfinite energy or invalid geometry")
     lowest = None
@@ -119,19 +203,17 @@ def parse(folder, info, elements, log):
         rigid = 5 if np.linalg.matrix_rank(x - x.mean(axis=0), tol=1e-4) < 2 else 6
         lowest = min(sorted(modes, key=abs)[rigid:])
         if lowest <= 0:
-            raise ValueError(f"Nonpositive vibrational frequency {lowest} cm^-1")
+            raise SaddlePoint(lowest, x, _lowest_mode(folder / "g98.out", len(elements)))
     return dict(energy=energy, x=x.tolist(), lowest_cm=lowest)
 
 
 def optimize(folder, info, elements, x, timeout):
     method, solvent = info["method"], info["solvent"]
-    coord = "".join(
-        f"{e} {a:.12f} {b:.12f} {c:.12f}\n" for e, (a, b, c) in zip(elements, x, strict=True)
-    )
-    (folder / "input.xyz").write_text(f"{len(elements)}\n\n" + coord)
+    write_xyz(folder / "input.xyz", elements, x)
     cmd = [info["executable"]]
     if method == "orca":
         medium = "" if solvent == "gas" else f" CPCM({solvent})"
+        coord = "".join((folder / "input.xyz").read_text().splitlines(keepends=True)[2:])
         (folder / "job.inp").write_text(
             f"! {info['theory']}{medium}\n%maxcore 900\n* xyz 0 1\n{coord}*\n"
         )
@@ -139,11 +221,8 @@ def optimize(folder, info, elements, x, timeout):
     elif method == "mace":
         cmd += [str(Path(__file__).with_name("mace_worker.py")), info["model"]]
     else:
-        cmd += ["input.xyz"] + (["--gxtb"] if method == "gxtb" else ["--gfn", "2"])
-        cmd += ["--ohess" if info["frequencies"] else "--opt", "vtight"]
-        if solvent != "gas":
-            cmd += ["--alpb", SOLVENTS[solvent]]
-    env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+        cmd = xtb_command(info) + ["--ohess" if info["frequencies"] else "--opt", "vtight"]
+    env = single_thread()
     log = folder / "output.log"
     (folder / "command.json").write_text(json.dumps(cmd))
     with log.open("wb") as stream:
@@ -155,6 +234,7 @@ def optimize(folder, info, elements, x, timeout):
             env=env,
             start_new_session=True,
         )
+        _running.add(process)
         try:
             code = process.wait(timeout=timeout)
         except BaseException:
@@ -164,6 +244,8 @@ def optimize(folder, info, elements, x, timeout):
                 pass
             process.wait()
             raise
+        finally:
+            _running.discard(process)
     if code:
         raise RuntimeError(f"{method} exited {code}. See {log}")
     return parse(folder, info, elements, log.read_text(errors="replace"))

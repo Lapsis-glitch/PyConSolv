@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from contextlib import contextmanager
 import fcntl
@@ -20,6 +20,9 @@ from PyConSolv.sampling import molecule
 from . import backends
 from .identity import Identity
 from .search import Organic, direct_grid, grouped, load_molecule, promote, proposals
+from .surface import engine
+
+KT = 0.592484  # kcal/mol at 298.15 K
 
 
 @dataclass(frozen=True)
@@ -32,10 +35,12 @@ class Options:
     policy: str = "energy"
     embed_fraction: float | None = None
     rmsd: float = 0.25
-    merge_mirrors: bool = False
+    merge_mirrors: bool = True
     refine: str = "none"
     solvent: str = "gas"
-    limit: int = 20
+    limit: int | None = None
+    explore: int = 0
+    window: float = 3.0
     adaptive: bool = False
     diversity: float = 0.2
     rescue: int = 0
@@ -51,13 +56,25 @@ class Options:
     orca: str = "orca"
     mace_python: str | None = None
     mace_model: str | None = None
+    explicit: float = 0.0
+    groups: int = 3
+    platform: str = "auto"
+    openmm_python: str | None = None
+
+    def slots(self):
+        """Structures passed to the first refinement, 0 for all."""
+        if self.limit is not None:
+            return self.limit
+        return 0 if self.explore else 20
 
     def validate(self):
+        if self.limit is not None and (type(self.limit) is not int or self.limit < 0):
+            raise ValueError("limit must be an integer >= 0")
         for key in (
             "seed",
             "retries",
             "attempts",
-            "limit",
+            "explore",
             "rescue",
             "direct_grid",
             "dft",
@@ -106,6 +123,33 @@ class Options:
             raise ValueError(
                 "--frequencies applies to xTB stages. ORCA always includes frequencies."
             )
+        if not (np.isfinite(self.window) and 0 < self.window <= 10):
+            raise ValueError("The energy window must be between 0 and 10 kcal/mol")
+        if self.explore:
+            if self.refine not in ("gfn2", "gxtb"):
+                raise ValueError("--explore searches on an xTB surface. Add --refine gfn2 or gxtb.")
+            if self.policy != "energy" or self.embed_fraction is not None:
+                raise ValueError(
+                    "--explore has its own proposals. Drop --policy and --embed-fraction."
+                )
+            if self.adaptive or self.rescue or self.direct_grid or self.proposals_sdf:
+                raise ValueError(
+                    "--explore cannot be combined with adaptive promotion, rescue, a direct grid "
+                    "or external proposals"
+                )
+            if self.limit is not None and not self.frequencies:
+                raise ValueError("--limit has no effect with --explore, except with --frequencies")
+            if self.dft_start == "source":
+                raise ValueError("--explore only passes on refined structures")
+            if self.attempts != Options.attempts:
+                raise ValueError("--attempts has no effect with --explore")
+        if self.explicit:
+            if not np.isfinite(self.explicit) or self.explicit < 0:
+                raise ValueError("The explicit-solvent simulation needs a positive time in ns")
+            if self.solvent == "gas" or (self.refine == "none" and not self.dft):
+                raise ValueError("--explicit needs a solvent and a refinement stage")
+            if type(self.groups) is not int or not 1 <= self.groups <= 8:
+                raise ValueError("Choose one to eight groups of copies")
         if self.refine == "none" and self.dft and self.rescue >= self.dft:
             raise ValueError("Direct DFT rescue must leave at least one regular DFT slot")
 
@@ -129,6 +173,7 @@ def _lock(root):
 
 def _fingerprint(options, stages):
     config = json.loads(json.dumps(asdict(options), default=str))
+    config["explicit"] = bool(options.explicit)  # a longer simulation continues the shorter one
     if options.sdf:
         config["sdf_sha256"] = backends.digest(options.sdf)
     if options.proposals_sdf:
@@ -156,7 +201,10 @@ def _checksum(row):
 def _checkpoint(root, tag, meta, calculate):
     dest = root / "records" / (tag + ".json")
     if dest.exists():
-        row = json.loads(dest.read_text())
+        try:
+            row = json.loads(dest.read_text())
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Damaged checkpoint for {tag}") from e
         recorded = row.pop("checksum", None)
         if recorded != _checksum(row):
             raise ValueError(f"Damaged checkpoint for {tag}")
@@ -165,9 +213,23 @@ def _checkpoint(root, tag, meta, calculate):
         return row
     t = time.perf_counter()
     result = calculate()
+    # A crash or timeout says nothing about the structure. Leave it for the next resume.
+    transient = result.pop("transient", False)
     row = dict(id=tag, **meta, **result, seconds=time.perf_counter() - t)
-    _atomic(dest, dict(row, checksum=_checksum(row)))
+    if not transient:
+        _atomic(dest, dict(row, checksum=_checksum(row)))
     return row
+
+
+def _displaced(system, saddle):
+    """Starts 0.4 angstrom (largest atomic shift) to either side of a saddle point."""
+    if saddle.mode is None:
+        return
+    step = 0.4 * saddle.mode / np.linalg.norm(saddle.mode, axis=1).max()
+    for sign in (1, -1):
+        x = saddle.x + sign * step
+        if not system.validated(x):
+            yield sign, x
 
 
 def _refine(root, info, system, source, tag, raw, options, start=None):
@@ -182,24 +244,48 @@ def _refine(root, info, system, source, tag, raw, options, start=None):
         work = root / "jobs" / tag
         work.mkdir(parents=True, exist_ok=True)
         attempts = []
-        for _ in range(options.retries + 1):
+
+        def optimize(begin_at, **note):
+            """One optimizer call in a fresh directory, noted in attempts whatever happens."""
             folder = Path(tempfile.mkdtemp(dir=work, prefix="attempt-"))
-            entry = dict(folder=folder.name)
+            entry = dict(folder=folder.name, **note)
             attempts.append(entry)
             begin = time.perf_counter()
             try:
-                result = backends.optimize(folder, info, system.elements, x, options.timeout)
+                return backends.optimize(folder, info, system.elements, begin_at, options.timeout)
+            except backends.SaddlePoint as e:
+                entry["saddle_cm"] = e.lowest
+                raise
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+                entry["error"] = f"{type(e).__name__}: {e}"
+                raise
+            finally:
+                entry["seconds"] = time.perf_counter() - begin
+
+        def settle(saddle):
+            """Leave a saddle point along its lowest mode. Re-raise it if neither side works."""
+            for sign, start_x in _displaced(system, saddle):
+                try:
+                    return optimize(start_x, displaced=sign)
+                except backends.SaddlePoint:
+                    continue
+            raise saddle
+
+        for _ in range(options.retries + 1):
+            try:
+                try:
+                    result = optimize(x)
+                except backends.SaddlePoint as e:
+                    result = settle(e)
                 reason = system.validated(result["x"])
                 if reason:
                     return dict(error=reason, rejected=result, attempts=attempts)
                 return dict(**result, attempts=attempts)
             except (ValueError, IndexError) as e:
                 return dict(error=f"{type(e).__name__}: {e}", attempts=attempts)
-            except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
-                entry["error"] = f"{type(e).__name__}: {e}"
-            finally:
-                entry["seconds"] = time.perf_counter() - begin
-        return dict(error=attempts[-1]["error"], attempts=attempts)
+            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                continue
+        return dict(error=attempts[-1]["error"], attempts=attempts, transient=True)
 
     return _checkpoint(
         root,
@@ -216,9 +302,92 @@ def _refine(root, info, system, source, tag, raw, options, start=None):
     )
 
 
-def _export(root, system, method, groups, records):
+def _explore(root, system, identity, info, options):
+    """Search on the refinement surface. Returns classes in the window and a stage summary."""
+    from .explore import explore
+
+    def record(tag, meta, calculate):
+        meta = dict(meta, method=info["method"], solvent=info["solvent"])
+        return _checkpoint(root, tag, meta, calculate)
+
+    state = explore(
+        system,
+        identity,
+        info,
+        seed=options.seed,
+        window=options.window,
+        budget=options.explore,
+        attempts=0,
+        workers=options.workers,
+        timeout=options.timeout,
+        record=record,
+    )
+    if not state.minima.rows:
+        raise RuntimeError(
+            f"The search found no valid minimum with {state.relaxations} proposals and "
+            f"{state.evaluations} evaluations"
+        )
+    rows = [state.minima.rows[i] for i in state.low()]
+    # Two classes can still turn out to be one after one of them has got a lower structure.
+    groups = [
+        dict(
+            id=f"search-{k:06}",
+            members=[f"search-{k:06}"],
+            energy=row["energy"],
+            x=np.asarray(row["x"]).tolist(),
+            solvent=info["solvent"],
+            proposal=row["origin"],
+            seen=row["seen"],
+            found_at=row["cost"],
+            seconds=0.0,
+        )
+        for k, row in enumerate(rows)
+    ]
+    groups = grouped(groups, identity)
+    stage = _export(root, system, identity, "search", groups, groups)
+    del stage["summed_seconds"]  # known only for separate jobs
+    stage.update(
+        surface=info["method"],
+        engine=info.get("engine"),
+        evaluations=state.evaluations,
+        force_field_relaxations=state.relaxations,
+        operators=state.operators,
+        lost=state.lost,
+        waiting=sum(map(len, state.queue.values())),
+        history=state.history,
+        found_in_second_half=state.late(),
+    )
+    return groups, stage
+
+
+def _all(pool, function, items):
+    """Results in order. An error or interrupt stops the running optimizers at once."""
+    futures = [pool.submit(function, item) for item in items]
+    try:
+        for f in wait(futures, return_when=FIRST_EXCEPTION).done:
+            f.result()
+        return [f.result() for f in futures]
+    except BaseException:
+        for f in futures:
+            f.cancel()
+        while wait(futures, timeout=0.2).not_done:
+            backends.stop_all()
+        raise
+
+
+def _weigh(groups, identity):
+    """Add degeneracy and Boltzmann weight at 298.15 K from the energies of this stage."""
+    relative = np.array([g["energy"] for g in groups]) - min(g["energy"] for g in groups)
+    copies = np.array([identity.degeneracy(np.asarray(g["x"])) for g in groups])
+    weight = copies * np.exp(-relative / KT)
+    for g, n, w in zip(groups, copies, weight / weight.sum()):
+        g.update(degeneracy=int(n), weight=float(w))
+
+
+def _export(root, system, identity, method, groups, records):
     path = root / (method + ".sdf")
     if groups:
+        _weigh(groups, identity)
         temp = path.with_suffix(".sdf.tmp")
         with Chem.SDWriter(str(temp)) as writer:
             for rank, row in enumerate(groups, 1):
@@ -230,6 +399,8 @@ def _export(root, system, method, groups, records):
                     rank=rank,
                     energy_kcal_mol=row["energy"],
                     relative_kcal_mol=row["energy"] - groups[0]["energy"],
+                    degeneracy=row["degeneracy"],
+                    weight=round(row["weight"], 6),
                     parent=row.get("parent"),
                     rescue=row.get("rescue", False),
                     lowest_cm=row.get("lowest_cm"),
@@ -270,6 +441,8 @@ def run(output: str | Path, options: Options) -> dict:
     if options.dft:
         levels.append("orca")
     stages = [backends.describe(a, options, system.elements) for a in levels]
+    if options.explore:
+        stages[0]["engine"] = engine(options.refine)
     root = Path(output).resolve()
     signature = _fingerprint(options, stages)
     with _lock(root):
@@ -302,9 +475,17 @@ def run(output: str | Path, options: Options) -> dict:
         def checkpoint(tag, meta, fn):
             return _checkpoint(root, tag, dict(method="mmff", solvent="gas", **meta), fn)
 
-        initial = list(proposals(system, identity, options, checkpoint))
-        groups = grouped(initial, identity)
-        summary["stages"].append(_export(root, system, "mmff", groups, initial))
+        broad = None  # classes of the first external stage. A later one may only refine a few.
+        if options.explore:
+            initial, stage = _explore(root, system, identity, stages[0], options)
+            groups = initial
+            if not options.frequencies:  # nothing is left to do on the surface of the search
+                broad, stages = groups, stages[1:]
+        else:
+            initial = list(proposals(system, identity, options, checkpoint))
+            groups = grouped(initial, identity)
+            stage = _export(root, system, identity, "mmff", groups, initial)
+        summary["stages"].append(stage)
         if options.policy in ("flow", "mixture", "shuffled", "harmonic", "marginal", "resample"):
             models = [
                 json.loads(path.read_text())
@@ -323,9 +504,11 @@ def run(output: str | Path, options: Options) -> dict:
         for index, info in enumerate(stages):
             method = info["method"]
             reserve = options.rescue if index == 0 else 0
-            limit = options.dft - reserve if method == "orca" else options.limit
+            limit = options.dft - reserve if method == "orca" else options.slots()
             adaptive = options.adaptive and index == 0
-            selected = [] if adaptive else promote(groups, limit, options.diversity, system)
+            # A search on the same surface leaves no reason to keep slots for diversity.
+            diversity = 0 if options.explore and method != "orca" else options.diversity
+            selected = [] if adaptive else promote(groups, limit, diversity, system)
             tasks = [(r, False) for r in selected]
             if reserve:
                 # A pre-relaxation candidate can survive even if MMFF failed.
@@ -367,16 +550,40 @@ def run(output: str | Path, options: Options) -> dict:
                     def evaluate(batch):
                         first = len(tasks)
                         tasks.extend((r, False) for r in batch)
-                        return list(pool.map(work, enumerate(tasks[first:], first)))
+                        return _all(pool, work, enumerate(tasks[first:], first))
 
-                    results = batches(groups, system, limit, evaluate)
+                    def chosen(k, choose):
+                        # Later batches depend on earlier results, which a resume may improve.
+                        meta = dict(method=method)
+                        return _checkpoint(
+                            root, f"{method}-batch-{k:06}", meta, lambda: dict(ids=choose())
+                        )["ids"]
+
+                    results = batches(groups, system, limit, evaluate, chosen)
                 else:
-                    results = list(pool.map(work, enumerate(tasks)))
+                    results = _all(pool, work, enumerate(tasks))
             groups = grouped(results, identity)
-            summary["stages"].append(_export(root, system, method, groups, results))
+            summary["stages"].append(_export(root, system, identity, method, groups, results))
             _atomic(root / "summary.json", summary)
             if not groups:
                 raise RuntimeError(f"No valid {method} conformer. See summary.json")
+            broad = broad or groups
+        if options.explicit:
+            from PyConSolv.refinement.explicit import weigh
+
+            stage = weigh(
+                root,
+                system,
+                identity,
+                broad,
+                solvent=options.solvent,
+                nanoseconds=options.explicit,
+                groups=options.groups,
+                seed=options.seed,
+                platform=options.platform,
+                python=options.openmm_python,
+            )
+            summary["stages"].append(stage)
         summary.update(complete=True, final_sdf=summary["stages"][-1]["method"] + ".sdf")
         _atomic(root / "summary.json", summary)
         return summary

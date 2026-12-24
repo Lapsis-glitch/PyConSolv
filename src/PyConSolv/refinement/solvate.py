@@ -1,11 +1,28 @@
 """Pack a fresh TIP3P box around a selected mapped conformer before restrained release."""
 
+import json
 from pathlib import Path
 import numpy as np
 from rdkit import Chem
 from PyConSolv.ensemble.workflow import _atomic, _lock
 from PyConSolv.ensemble.backends import digest
 from .swarm import swarm
+
+DENSITY = 0.997  # g/mL
+
+
+def _close_gaps(system, topology, x, box_nm):
+    """Shrink the box to the density of water, moving whole molecules.
+
+    OpenMM cuts its water tile at the faces of the box. The gaps leave the density up to 11% low.
+    """
+    mass = sum(system.getParticleMass(i)._value for i in range(system.getNumParticles()))
+    edge = min(box_nm, (mass * 1.66053907e-3 / DENSITY) ** (1 / 3))
+    for residue in topology.residues():
+        atoms = [a.index for a in residue.atoms()]
+        x[atoms] += x[atoms].mean(axis=0) * (edge / box_nm - 1)
+    system.setDefaultPeriodicBoxVectors(*np.diag([edge] * 3))
+    return edge
 
 
 def solvate(
@@ -76,29 +93,36 @@ def solvate(
     )
     root = Path(output).resolve()
     with _lock(root):
-        import json
-
-        meta = root / "packing.json"
-        xml = root / "system.xml"
-        if not meta.exists() and any(p.name != ".lock" for p in root.iterdir()):
+        meta, xml, stored = root / "packing.json", root / "system.xml", root / "positions.npy"
+        partial = {".lock", "system.xml", "positions.npy", "box.pdb", "packing.tmp"}
+        if not meta.exists() and any(p.name not in partial for p in root.iterdir()):
             raise ValueError("Choose an empty packing directory")
-
         source = dict(
-            sdf=digest(sdf), rank=rank, residue=residue, names=list(atom_names), box_nm=box_nm
+            sdf=digest(sdf),
+            rank=rank,
+            residue=residue,
+            names=list(atom_names),
+            box_nm=box_nm,
+            forcefields=[digest(f) if Path(f).is_file() else str(f) for f in forcefields],
         )
-        if meta.exists() and json.loads(meta.read_text()) != source:
-            raise ValueError("Changed source or packing")
-        content = XmlSerializer.serialize(system)
-        if xml.exists() and xml.read_text() != content:
-            raise ValueError("System changed")
-        _atomic(meta, source)
-        xml.write_text(content)
-        with (root / "box.pdb").open("w") as stream:
-            app.PDBFile.writeFile(modeller.topology, modeller.positions, stream)
+        if meta.exists():
+            # OpenMM numbers CHARMM atom types differently in each process. Keep the first system.
+            if json.loads(meta.read_text()) != source:
+                raise ValueError("Changed source or packing")
+            x = np.load(stored)
+        else:
+            x = np.array(modeller.positions.value_in_unit(unit.nanometer))
+            edge = _close_gaps(system, modeller.topology, x, box_nm)
+            modeller.topology.setUnitCellDimensions(Vec3(edge, edge, edge) * unit.nanometer)
+            np.save(stored, x)
+            xml.write_text(XmlSerializer.serialize(system))
+            with (root / "box.pdb").open("w") as stream:
+                app.PDBFile.writeFile(modeller.topology, x * unit.nanometer, stream)
+            _atomic(meta, source)  # written last, so that its presence means a complete packing
         return swarm(
             root / "swarm",
             xml,
-            modeller.positions.value_in_unit(unit.nanometer),
+            x,
             list(range(n)),
             **settings,
         )

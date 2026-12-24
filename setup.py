@@ -34,7 +34,7 @@ setup(
     author_email="radu.talmazan@tuwien.ac.at",
     python_requires='>={}'.format('.'.join(str(n) for n in min_version)),
     install_requires=requirements,
-    extras_require={"openmm": ["openmm>=8"], "pyscf": ["pyscf>=2.12"]},
+    extras_require={"openmm": ["openmm>=8"], "pyscf": ["pyscf>=2.12"], "tblite": ["tblite>=0.4"]},
     zip_safe=False,
     license="GPLv3",
     classifiers=[

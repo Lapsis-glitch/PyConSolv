@@ -21,11 +21,15 @@ class Identity:
     """Decide whether two geometries of one molecule are the same conformer.
 
     mol must be sanitized, with explicit H and its stereo assigned. Energies are the caller's concern.
-    Rotations of H on atoms other than O, N, S are ignored by design. Stereo that RDKit cannot
-    encode (e.g. allene axes) is not detected, so do not use merge_mirrors for such molecules.
+    Rotations of H on atoms other than O, N, S are ignored by design.
+
+    With merge_mirrors a conformer and its mirror image count as one, provided that the molecule is
+    achiral. The mirror image of a chiral molecule is a different compound and never merged. Stereo
+    that RDKit cannot encode (e.g. allene axes) is not detected, so do not use merge_mirrors for such
+    molecules.
     """
 
-    def __init__(self, mol, rmsd=0.25, merge_mirrors=False, max_maps=512):
+    def __init__(self, mol, rmsd=0.25, merge_mirrors=False, max_maps=2048):
         if not (np.isfinite(rmsd) and rmsd > 0):
             raise ValueError("rmsd must be positive and finite")
         if max_maps < 1:
@@ -39,9 +43,6 @@ class Identity:
         # Drops spurious tags; unlike a forced AssignStereochemistry it needs no bond directions for E/Z.
         Chem.FindPotentialStereo(work, cleanIt=True)
         self._read_stereo(work)
-        if merge_mirrors and self._centres:
-            raise ValueError("merge_mirrors is invalid with specified stereogenic atoms")
-        self._signs = (1.0, -1.0) if merge_mirrors else (1.0,)
 
         self._keep, self._dropped = [], {}  # _dropped: heavy atom -> its non-polar H
         for atom in work.GetAtoms():
@@ -50,7 +51,11 @@ class Identity:
                 self._keep.append(atom.GetIdx())
             else:
                 self._dropped.setdefault(parent.GetIdx(), []).append(atom.GetIdx())
-        self._maps = self._automorphisms(work, max_maps)
+        # Improper maps invert every stereocentre, so they relate a geometry to a reflected one.
+        self._proper, self._improper = self._automorphisms(self._delocalized(work), max_maps)
+        if not merge_mirrors:
+            self._improper = self._improper[:0]
+        self._maps = np.unique(np.concatenate([self._proper, self._improper]), axis=0)
 
         pos = {a: i for i, a in enumerate(self._keep)}
         xh, pyramids = [], []
@@ -105,8 +110,31 @@ class Identity:
                 self._double[a, b] = (stereo in CIS, refs[0], refs[1])
                 self._double[b, a] = (stereo in CIS, refs[1], refs[0])
 
+    @staticmethod
+    def _delocalized(mol):
+        """Give atoms that differ only by resonance, such as both nitro oxygens, the same type."""
+        mol, alike = Chem.RWMol(mol), set()
+        for bond in mol.GetBonds():
+            if bond.GetBondType() != Chem.BondType.DOUBLE:
+                continue
+            ends = bond.GetBeginAtom(), bond.GetEndAtom()
+            for centre, x in (ends, ends[::-1]):
+                for other in centre.GetBonds():
+                    y = other.GetOtherAtom(centre)
+                    if (
+                        other.GetBondType() == Chem.BondType.SINGLE
+                        and x.GetAtomicNum() == y.GetAtomicNum()
+                        and x.GetDegree() == y.GetDegree()
+                        and x.GetFormalCharge() - y.GetFormalCharge() == 1
+                    ):
+                        alike.update((centre.GetIdx(), a.GetIdx()) for a in (x, y))
+        for centre, a in alike:
+            mol.GetAtomWithIdx(a).SetFormalCharge(0)
+            mol.GetBondBetweenAtoms(centre, a).SetBondType(Chem.BondType.ONEANDAHALF)
+        return mol
+
     def _automorphisms(self, mol, max_maps):
-        """Preserve formal charges, bond orders and assigned stereochemistry."""
+        """Symmetry maps that keep, and maps that invert, the assigned stereochemistry."""
         graph, pos, labels = Chem.RWMol(), {a: i for i, a in enumerate(self._keep)}, {}
         for a in self._keep:
             atom = mol.GetAtomWithIdx(a)
@@ -128,18 +156,22 @@ class Identity:
         maps = graph.GetSubstructMatches(graph, uniquify=False, maxMatches=max_maps + 1)
         if len(maps) > max_maps:
             raise RuntimeError(f"more than max_maps={max_maps} symmetry maps")
-        maps = [m for m in maps if self._keeps_stereo(m)]
-        if not maps:
+        proper = [m for m in maps if self._keeps_stereo(m)]
+        improper = [m for m in maps if self._keeps_stereo(m, inverted=True)]
+        if not proper:
             raise RuntimeError("symmetry enumeration did not return the identity map")
-        return np.array(maps, dtype=int)
+        return tuple(np.array(m, dtype=int).reshape(-1, len(self._keep)) for m in (proper, improper))
 
-    def _keeps_stereo(self, match):
+    def _keeps_stereo(self, match, inverted=False):
+        """Does the map keep every tetrahedral centre, or invert every one? E/Z is always kept."""
         full = {a: self._keep[j] for a, j in zip(self._keep, match)}
         for a, hydrogens in self._dropped.items():
             full.update(zip(hydrogens, self._dropped[full[a]]))
         for a, (clockwise, near) in self._centres.items():
             image = self._centres.get(full[a])
-            if image is None or (clockwise ^ image[0]) != _odd([full[n] for n in near], image[1]):
+            if image is None:
+                return False
+            if (clockwise ^ image[0] ^ inverted) != _odd([full[n] for n in near], image[1]):
                 return False
         for (a, b), (cis, s, t) in self._double.items():
             image = self._double.get((full[a], full[b]))
@@ -160,10 +192,51 @@ class Identity:
             bonds / np.maximum(np.linalg.norm(bonds, axis=-1, keepdims=True), 1e-9)
         )
 
+    @property
+    def merges_mirrors(self):
+        return len(self._improper) > 0
+
+    @property
+    def reflectable(self):
+        """Is the plain reflection of a geometry a valid, equivalent geometry of the molecule?"""
+        return self.merges_mirrors and not self._centres
+
     def equivalent(self, x, y):
         """True if one symmetry map satisfies the RMSD, X-H direction and pyramid checks together."""
-        x, ys = self._coords(x), self._coords(y)[self._maps]
-        return any(self._matches(sign * x, ys) for sign in self._signs)
+        x, y = self._coords(x), self._coords(y)
+        if self._matches(x, y[self._proper]).any():
+            return True
+        return self.merges_mirrors and bool(self._matches(-x, y[self._improper]).any())
+
+    def degeneracy(self, x):
+        """Number of distinguishable geometries, with atoms labelled, that this class stands for.
+
+        A chiral conformer of an achiral molecule counts twice, and an asymmetric arrangement of a
+        symmetric molecule counts once per symmetry map. Boltzmann weights need this factor.
+        """
+        x = self._coords(x)
+        same = self._matches(x, x[self._proper]).sum()
+        if self.merges_mirrors:
+            same += self._matches(-x, x[self._improper]).sum()
+        return round((len(self._proper) + len(self._improper)) / same)
+
+    def orders(self, atoms):
+        """Atom orders that turn a geometry into an equivalent one, each with a sign.
+
+        The sign is -1 if the geometry must also be reflected. Orders that differ only for other
+        than the given atoms are listed once.
+        """
+        keep, out = np.array(self._keep), {}
+        if not set(atoms) <= set(self._keep):  # maps say nothing about hydrogens on carbon
+            return [(np.arange(self.natoms), 1)]
+        for maps, sign in ((self._proper, 1), (self._improper, -1)):
+            for m in maps:
+                order = np.arange(self.natoms)
+                order[keep] = keep[m]
+                for a, hydrogens in self._dropped.items():
+                    order[hydrogens] = self._dropped[order[a]]
+                out.setdefault((sign, *order[list(atoms)]), (order, sign))
+        return list(out.values())
 
     def _matches(self, x, ys):
         u, _, vt = np.linalg.svd(np.einsum("ni,mnj->mij", x, ys))
@@ -179,7 +252,7 @@ class Identity:
         # Likewise an inverted centre (amine N, or stereo left unspecified in the graph).
         hx, hy = self._handedness(x), self._handedness(ys)
         inverted = (hx * hy < 0) & (np.minimum(abs(hx), abs(hy)) > MIN_PYRAMID)
-        return bool((ok & ~inverted.any(axis=1)).any())
+        return ok & ~inverted.any(axis=1)
 
 
 class DistanceIndex:
@@ -197,24 +270,27 @@ class DistanceIndex:
         self.threshold = (n * identity.rmsd) ** 2
         self.i, self.j = np.triu_indices(n, 1)
         self.enabled = len(identity._maps) * len(self.i) <= 16384
-        self.reference = []
+        self.reference, self.size = np.zeros((64, len(self.i))), 0
 
     def add(self, x, index=None):
         if not self.enabled:
             return
-        coords = self.identity._coords(x)
-        distances = np.linalg.norm(coords[self.i] - coords[self.j], axis=1)
         if index is None:
-            self.reference.append(distances)
-        else:
-            self.reference[index] = distances
+            index = self.size
+            self.size += 1
+            if self.size > len(self.reference):
+                self.reference = np.concatenate([self.reference, np.zeros_like(self.reference)])
+        coords = self.identity._coords(x)
+        self.reference[index] = np.linalg.norm(coords[self.i] - coords[self.j], axis=1)
 
-    def candidates(self, x, size):
-        if not self.enabled or not size:
-            return range(size)
+    def candidates(self, x, size, among=None):
+        """Indices below size, or among the given ones, that may be equivalent to x."""
+        among = np.arange(size) if among is None else among
+        if not self.enabled or not len(among):
+            return among
         from scipy.spatial.distance import cdist
 
         coords = self.identity._coords(x)[self.identity._maps]
         probe = np.linalg.norm(coords[:, self.i] - coords[:, self.j], axis=2)
-        least = cdist(self.reference, probe, "sqeuclidean").min(axis=1)
-        return np.flatnonzero(least <= self.threshold + 1e-9)
+        least = cdist(self.reference[among], probe, "sqeuclidean").min(axis=1)
+        return among[least <= self.threshold + 1e-9]
