@@ -140,7 +140,7 @@ def _settle(job, limit=np.inf):
         return None
     if drift is not FREE:
         return x, None, system.strain(x)
-    result = system.relax(x, steps=2000)
+    result = system.relax(x, steps=system.settling)
     if result.reason or system.validated(result.x):
         return None
     return result.x, result.energy, system.strain(result.x)
@@ -1300,10 +1300,12 @@ def explore(
     ) as pool:
         state = Explorer(system, identity, seed, window, pool, record, operators)
         flexible = system.ring_freedom + system.sphere_freedom + len(system.q)
+        # A quarter of the budget, but fewer starts if each of them may take more steps
+        share = budget // 4 * Organic.settling // system.settling
         if first:
             state.begin(first)
         try:
-            state.prepare(attempts or min(100 * max(1, flexible), max(16, budget // 4)))
+            state.prepare(attempts or min(100 * max(1, flexible), max(16, share)))
             state.search(budget, quiet)
         except BaseException:
             pool.shutdown(wait=False, cancel_futures=True)

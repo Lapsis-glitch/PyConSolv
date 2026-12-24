@@ -629,6 +629,16 @@ def test_search_finds_other_conformers(surface):
     assert all(system.validated(np.asarray(x)) == "" for _, x in rows)
 
 
+def test_large_complexes_get_more_steps_and_fewer_starts(surface):
+    system, identity = setup("HEKHUA")
+    options = dict(seed=5, window=2.0, budget=400, workers=2, timeout=60)
+    attempts = lambda: explore.explore(system, identity, dict(method="gfn2"), **options).seeded["attempts"]
+    assert system.settling == Organic.settling and attempts() == 100
+    surface.setattr(Organic, "settling", 200)
+    system = Complex(load_complex(path("HEKHUA")))
+    assert len(system.elements) == 25 and system.settling == 625 and attempts() == 100 * 200 // 625
+
+
 def test_similar_force_field_minima_get_another_chance():
     """They are set aside until starts may lie closer to each other."""
     system, identity = setup("HEKHUA")

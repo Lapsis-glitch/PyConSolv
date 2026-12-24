@@ -396,6 +396,8 @@ class Complex(Organic):
 
     def __init__(self, mol):
         self.reference = self.given = x = mol.GetConformer().GetPositions()
+        # The edges of the restraints slow the minimizer down. With 250 atoms it needs up to 6000 steps.
+        self.settling = max(Organic.settling, 25 * mol.GetNumAtoms())
         self._places_of = {}  # see _arrangements
         mol = Chem.Mol(mol)
         near = [[n.GetIdx() for n in a.GetNeighbors()] for a in mol.GetAtoms()]
