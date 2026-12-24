@@ -233,6 +233,15 @@ class TestLongBonds(unittest.TestCase):
                 warn_unbound(work)
             show.assert_not_called()
 
+    def test_neighbours_of_a_donor_are_not_bound(self):
+        """The largest radii of these metals in the table would reach the second carbon atom of an alkyl ligand."""
+        angle = np.radians(105)
+        for metal, length in (('Au', 2.05), ('Ag', 2.12), ('Cd', 2.15)):
+            second = length - 1.5 * np.cos(angle), 1.5 * np.sin(angle), 0
+            xyz = perceived((metal, 0, 0, 0), ('Cl', -2.3, 0, 0), ('C', length, 0, 0), ('C', *second))
+            self.assertLess(xyz.Dmat[0, 3], 2.95)
+            self.assertEqual(xyz.metalBonds, ['0 @Cl1 1', '0 @C2 2'], metal)
+
     def test_boron_has_bonds(self):
         """Its radius was missing in the table, so that every ligand with boron fell to pieces."""
         corner = np.array([[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]) / np.sqrt(3)

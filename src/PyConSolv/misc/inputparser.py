@@ -88,6 +88,9 @@ class XYZ:
         df['Ion'] = df['Ion'].apply(str.upper)
         df = df.groupby(['Ion']).max()
         self.metalRadius = df.to_dict().get('Ionic Radius')
+        # The largest radii of these ions are for 6 to 12 neighbours. In a complex, they would reach atoms
+        # that are not bound, such as the ortho carbon atoms of a phenyl ligand at gold.
+        self.metalRadius.update(AU=0.85, AG=1.05, CD=1.05)
 
         self.metalList = ['LI', 'BE', 'NA', 'MG', 'AL', 'SI', 'K', 'CA', 'SC', 'TI', 'V', 'CR', 'MN', 'FE',
                           'CO', 'NI', 'CU', 'ZN',
