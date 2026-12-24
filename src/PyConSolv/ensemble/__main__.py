@@ -35,6 +35,12 @@ def main(argv=None):
     inp.add_argument("--sdf", help="One 3D molecule")
     inp.add_argument("--xyz", help="One closed-shell metal complex, for --explore")
     p.add_argument("--charge", type=int, default=0, help="Total charge of the complex")
+    p.add_argument(
+        "--no-new-bonds",
+        dest="new_bonds",
+        action="store_false",
+        help="Drop structures in which a free donor atom of --xyz has bound to a metal",
+    )
     p.add_argument("--output", required=True, help="New directory, or an identical run to resume")
     p.add_argument(
         "--proposals-sdf",
@@ -202,8 +208,14 @@ def main(argv=None):
             print(f"Warning: the input itself has no minimum with this method ({stage['input_problem']})")
         if stage.get("changed"):
             print(_other_compounds(stage))
+        if stage.get("lost", {}).get("new_bond"):
+            print(
+                f"{stage['lost']['new_bond']} of {stage['optimizations']} optimizations were dropped "
+                "because a free donor atom had bound to a metal"
+            )
         if stage.get("also_bound"):
-            check = "" if stage["method"] == "orca" else ". Check with DFT whether they are real"
+            check = ". Check with DFT whether they are real. --no-new-bonds leaves such structures out"
+            check = "" if stage["method"] == "orca" else check
             print(
                 f"In {stage['also_bound']} of {stage['distinct']} conformers, a free donor atom has bound "
                 f"to a metal. {stage['method']}.xyz names these bonds{check}"

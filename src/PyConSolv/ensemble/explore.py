@@ -253,6 +253,8 @@ def _relax(job, watch=None):
     def stop(x, energy, change):
         if system.collapsed(x * BOHR):
             return dict(stopped="collapse")
+        if system.overbound(x * BOHR):
+            return dict(stopped="new_bond")
         return watch and watch(x, energy, change)
     try:
         x, energy, converged = minimize(
@@ -895,7 +897,8 @@ class Explorer:
             if self.system.vague:  # starts like this one end like it
                 self.basins.add(self.numberings.fingerprints(start["x"]))
             if "x" not in row or "issue" in row:
-                self.lost["failed"] += 1
+                reason = "new_bond" if row.get("stopped") == "new_bond" else "failed"
+                self.lost[reason] = self.lost.get(reason, 0) + 1
                 if "issue" in row and "stopped" not in row:
                     self.note_change(row)
                 continue

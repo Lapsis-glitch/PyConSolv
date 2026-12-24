@@ -32,6 +32,7 @@ class Options:
     sdf: str | None = None
     xyz: str | None = None
     charge: int = 0
+    new_bonds: bool = True
     proposals_sdf: str | None = None
     seed: int = 41
     attempts: int = 100
@@ -170,6 +171,8 @@ class Options:
             raise ValueError("Direct DFT rescue must leave at least one regular DFT slot")
         if type(self.charge) is not int or (self.charge and not self.xyz):
             raise ValueError("The charge is an integer and only applies to complexes from --xyz")
+        if not self.new_bonds and not self.xyz:
+            raise ValueError("--no-new-bonds only applies to complexes from --xyz")
         if self.xyz and not (self.explore and self.refine in ("gfn2", "gxtb")):
             raise ValueError("Metal complexes need --explore and --refine gfn2 or gxtb")
 
@@ -485,7 +488,7 @@ def setup(options):
     if options.xyz:
         if options.smiles or options.sdf:
             raise ValueError("Choose exactly one of smiles, sdf or xyz")
-        system = Complex(load_complex(options.xyz, options.charge))
+        system = Complex(load_complex(options.xyz, options.charge), options.new_bonds)
         return system, ComplexIdentity(system, options.rmsd, options.merge_mirrors)
     mol = load_molecule(options)
     return Organic(mol), Identity(mol, options.rmsd, options.merge_mirrors)

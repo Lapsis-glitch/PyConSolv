@@ -793,6 +793,39 @@ def test_bonds_that_the_input_does_not_have_are_named(monkeypatch):
     assert system.also_bound(x) == []
 
 
+def test_new_bonds_to_a_metal_can_be_excluded(monkeypatch):
+    """GFN2 binds free donor atoms that DFT leaves free. The search can drop such structures."""
+    system, _ = setup("AQAHUY")
+    strict = Complex(load_complex(path("AQAHUY")), new_bonds=False)
+    assert system.arms and not strict.arms and strict.validated(strict.reference) == ""
+    contacts, rng = explore.Contacts(system), np.random.default_rng(1)
+    made = (system.tidy(x) for x in (contacts.propose(rng) for _ in range(100)) if x is not None)
+    bound = next(x for x in made if x is not None and not system.validated(x) and system.also_bound(x))
+    assert strict.validated(bound) == "new_bond"
+
+    # The free donor atom is on its way to the metal.
+    (name, _), start = system.also_bound(bound)[0].split(), bound.copy()
+    metal, free = (int("".join(c for c in atom if c.isdigit())) - 1 for atom in name.split("-"))
+    start[free] += 0.8 * (bound[free] - bound[metal]) / np.linalg.norm(bound[free] - bound[metal])
+    assert not system.also_bound(start)
+
+    class Spring:
+        evaluations = 0
+
+        def __call__(self, y):
+            self.evaluations += 1
+            slope = 0.3 * (y - bound / BOHR)
+            return (slope**2).sum() / 0.6, slope
+
+    rows = []
+    for each in (system, strict):
+        monkeypatch.setattr(explore, "_worker", dict(system=each, surface=lambda: Spring()))
+        rows.append(explore._minimum(start.tolist()))
+    free_to_bind, dropped = rows
+    assert "stopped" not in free_to_bind and "issue" not in free_to_bind
+    assert dropped["stopped"] == "new_bond" and dropped["evaluations"] < free_to_bind["evaluations"]
+
+
 def test_other_compounds_are_reported(surface, tmp_path, capsys):
     """Minima with another coordination do not count, but the user hears of them."""
     describe = lambda m, o, e: dict(method=m, solvent=o.solvent, executable="")
@@ -829,12 +862,13 @@ def test_charge_and_options():
     assert info["charge"] == -1
     assert "charge" not in backends.describe("gfn2", Options(smiles="CO"), ["C"])
     good = dict(xyz="a.xyz", explore=100, refine="gfn2")
-    Options(**good, charge=1).validate()
+    Options(**good, charge=1, new_bonds=False).validate()
     Options(**dict(good, refine="gxtb")).validate()
     for bad in (
         dict(xyz="a.xyz", refine="gfn2"),
         dict(good, refine="mace"),
         dict(smiles="CO", explore=100, refine="gfn2", charge=1),
+        dict(smiles="CO", explore=100, refine="gfn2", new_bonds=False),
         dict(good, solvent="water", explicit=1.0),
         dict(good, solvent="water", explicit=1.0, topology="a.prmtop", charge=1),
         dict(good, solvent="water", explicit=1.0, topology="a.prmtop", frames=-1),

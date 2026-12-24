@@ -406,8 +406,9 @@ class Complex(Organic):
     persistence = 4  # small complexes have few conformers, some of which are hard to reach
     steps = 1000
 
-    def __init__(self, mol):
+    def __init__(self, mol, new_bonds=True):
         self.reference = self.given = x = mol.GetConformer().GetPositions()
+        self.new_bonds = new_bonds  # may free donor atoms bind to a metal?
         # The edges of the restraints slow the minimizer down. With 250 atoms it needs up to 6000 steps.
         self.settling = max(Organic.settling, 25 * mol.GetNumAtoms())
         self._places_of = {}  # see _arrangements
@@ -448,7 +449,7 @@ class Complex(Organic):
         self.arms = [
             (int(i), int(m), float(radii[i] + radii[m] - 0.1), float(radii[i] + radii[m] + 0.4))
             for m, i in self.loose
-            if i in free and path[m, i] >= 4 and len(self.metals[m]) < 6
+            if new_bonds and i in free and path[m, i] >= 4 and len(self.metals[m]) < 6
         ]
         # UFF has no parameters for some metals. The restraints make the differences unimportant.
         self.typed = Chem.RWMol(mol)
@@ -849,6 +850,10 @@ class Complex(Organic):
             if (m, i) not in known and not set(self._near(int(i))) & set(self.metals[int(m)])
         ]
 
+    def overbound(self, x):
+        """Has a free donor atom bound to a metal although this is not wanted?"""
+        return not self.new_bonds and bool(self.also_bound(x))
+
     def tidy(self, x, drift=5.0, force=200.0, steps=60):
         """Remove clashes while no torsion moves more than drift degrees.
 
@@ -907,7 +912,8 @@ class Complex(Organic):
     # Checks ---------------------------------------------------------------------------------------
 
     def check(self, x):
-        return super().check(x) or self._changed(np.asarray(x, dtype=float))
+        x = np.asarray(x, dtype=float)
+        return super().check(x) or self._changed(x) or ("new_bond" if self.overbound(x) else "")
 
     def collapsed(self, x):
         """Has a donor fallen into its metal? GFN2-xTB has such holes, and nothing returns from them."""
