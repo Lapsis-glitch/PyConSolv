@@ -10,6 +10,7 @@ from .fftk import FFTKBondedInterface, parseOrcaHessian, metalTypes
 from .packmol import PackmolInterface
 from .charmm_builder import CharmmBuilder
 from ..misc import charmm_formats
+from ..misc.inputparser import missing_bonds
 from ..utils.colorgen import Color
 
 
@@ -105,6 +106,11 @@ class CharmmInterface:
         types = metalTypes(xyz.atoms, metals)
         atoms = {i: (types[i], 0.0) for i in metals}
         bonds = {tuple(sorted(pair)) for pair in metal_bonds}
+        missing = missing_bonds(xyz.atoms, xyz.coords, bonds)
+        if missing:
+            contacts = ', '.join(f'{names[m]}-{names[i]} ({length:.2f} A)' for (m, i), (length, _) in missing.items())
+            print(Color.RED + f'The topology has no bond for {contacts}, because PyConSolv does not recognize it. '
+                  'If these atoms are bound, nothing holds them in a simulation.' + Color.END)
         impropers = []
         for n, component in enumerate(xyz.connected, 1):
             if component[0] in metals:

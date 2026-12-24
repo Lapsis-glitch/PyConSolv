@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from .parmed import Parmed
+from ..misc.inputparser import missing_bonds
 from ..misc.tleapAdderInterface import TleapAdder
 from ..utils.colorgen import Color
 
@@ -18,6 +19,31 @@ def warn_unknown(frcmod):
         terms = ', '.join(re.match(r'\s*\S+(\s*-\s*\S+)*', line)[0].strip() for line in lines)
         print(Color.RED + f'parmchk2 has no parameters for {terms} and wrote zeros to {frcmod.name}, so nothing holds '
               'these terms. Add values to this file, or check the terms in every simulation.' + Color.END)
+
+
+def _linked(directory):
+    """Pairs of PDB serials between which MCPB.py has made a bond to a metal."""
+    rows = [line.split() for line in (Path(directory) / 'LIG_standard.fingerprint').read_text().splitlines()]
+    return {tuple(sorted(int(field.split('-')[0]) for field in row[1:3])) for row in rows if row[:1] == ['LINK']}
+
+
+def warn_unbound(directory):
+    """Name the atoms next to a metal to which MCPB.py has made no bond.
+
+    It only adds bonds to N, O, S and halogens to those that PyConSolv recognizes.
+    """
+    directory = Path(directory)
+    rows = [line.split() for line in (directory / 'input.xyz').read_text().splitlines()[2:] if line.strip()]
+    rows = [rows[int(i)] for i in (directory / 'Connections_old').read_text().split()]
+    elements, names = [row[0] for row in rows], [f'{row[0]}{i}' for i, row in enumerate(rows)]
+    bonds = [(a - 1, b - 1) for a, b in _linked(directory)]
+    found = missing_bonds(elements, [row[1:4] for row in rows], bonds)
+    if found:
+        contacts = ', '.join(f'{names[m]}-{names[i]} ({length:.2f} A)' for (m, i), (length, _) in found.items())
+        lines = '\n'.join(f'{m} @{names[i]} {i}' for m, i in found)
+        print(Color.RED + f'MCPB.py has made no bond for {contacts}, so nothing will hold these atoms in a '
+              f'simulation. If they are bound, append the following lines to {directory.name}/metalConnections, '
+              f'write multiwfn into pyconsolv.restart and repeat the command:\n{lines}' + Color.END)
 
 
 class amberInterface:
@@ -411,14 +437,7 @@ ion_mol2files {ion_mol2files}
         ligand. The standard fingerprint records the actual LINK pairs.
         """
         path = Path(path)
-        detected = set()
-        with (path / 'LIG_standard.fingerprint').open() as source:
-            for line in source:
-                fields = line.split()
-                if fields and fields[0] == 'LINK':
-                    a, b = (int(field.split('-')[0]) for field in fields[1:3])
-                    detected.add(tuple(sorted((a, b))))
-
+        detected = _linked(path)
         missing = []
         with (path / 'metalConnections').open() as source:
             for line in source:

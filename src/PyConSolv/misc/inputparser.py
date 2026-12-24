@@ -5,8 +5,28 @@ from string import ascii_uppercase
 
 import numpy as np
 import pandas as pd
+from scipy.sparse.csgraph import connected_components
 
 from ..utils.charge import ChargeChanger
+
+
+def missing_bonds(elements, x, bonds):
+    """What looks like a bond to a metal, but is not among these bonds: {(metal, atom): (length, usual)}.
+
+    The rule is that of the conformer search. Lengths are in angstrom. A bond is not usual if it is only
+    the closest contact of a ligand without any shorter one, such as a counterion.
+    """
+    from ..ensemble.complexes import BOUND, RULES, TABLE, connect
+
+    elements, x = [e.capitalize() for e in elements], np.asarray(x, dtype=float)
+    bonds, found = {frozenset(pair) for pair in bonds}, {}
+    for pair in connect(elements, x):
+        m, i = sorted(pair, key=lambda k: elements[k] in RULES)
+        if elements[m] not in RULES and elements[i] in RULES and frozenset(pair) not in bonds:
+            length = float(np.linalg.norm(x[m] - x[i]))
+            covalent = TABLE.GetRcovalent(elements[m]) + TABLE.GetRcovalent(elements[i])
+            found[m, i] = length, length < covalent + BOUND[0]
+    return found
 
 
 class XYZ:
@@ -40,6 +60,7 @@ class XYZ:
             - self.ligands = list of non-metal ligands detected in the xyz file and the corresponding filename
             - self.filenames = contains the names of the PDB files which are written out
             - self.metalBonds = contains the atoms bonded to the metal center
+            - self.addedBonds = those of them that are longer than the radii allow, see generateAdjacencyMatrix
             - self.metalRadius = contains the radius of the metal ion
         """
 
@@ -157,6 +178,19 @@ class XYZ:
                           else self.db[element])
                 if self.Dmat[i, j] <= self.metalRadius[self.atoms[metal].upper()] + radius:
                     self.metalBonds.append(f'{metal} @{element}{partner} {partner}')
+
+        # The table of radii is too short for some bonds, for example W-P and Re-C. MCPB.py stops if a
+        # ligand has no bond at all, so such a ligand gets those that the conformer search would see.
+        _, ligand = connected_components(self.Adjmat)
+        ends = [(int(first), int(last)) for first, _, last in map(str.split, self.metalBonds)]
+        bound = {ligand[i] for pair in ends for i in pair}
+        metals = {ligand[i] for i, atom in enumerate(self.atoms) if self.isMetal(atom)}
+        self.addedBonds = {}
+        if metals and not bound | metals >= {*ligand}:
+            self.addedBonds = {pair: length for pair, (length, usual)
+                               in missing_bonds(self.atoms, self.coords, ends).items()
+                               if usual and ligand[pair[1]] not in bound}
+        self.metalBonds += [f'{metal} @{self.atoms[i]}{i} {i}' for metal, i in self.addedBonds]
 
     def generateLinkList(self):
         """

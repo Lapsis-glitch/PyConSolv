@@ -1,12 +1,13 @@
 """Cross-check XYZ, PDB, MCPB and RESP atom identities without external executables."""
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
-from PyConSolv.interfaces.amber import amberInterface
-from PyConSolv.misc.inputparser import XYZ
+from PyConSolv.ConfGen import PyConSolv
+from PyConSolv.interfaces.amber import amberInterface, warn_unbound
+from PyConSolv.misc.inputparser import XYZ, missing_bonds
 from tests.helpers import TempDir, radii_files
 
 
@@ -122,3 +123,131 @@ class TestMultipleMetals(unittest.TestCase):
         with patch('subprocess.run') as run:
             run.return_value.returncode = 1
             self.assertEqual(self.amber.runMCPB('1'), 0)
+
+
+# The table of radii ends at 2.46 A for W-P. MCPB.py adds no bonds to P either.
+PHOSPHINE = """15
+[W(CO)5(PH3)]
+W 0 0 0
+P 0 0 -2.52
+H 1.17 0 -3.31
+H -0.585 1.013 -3.31
+H -0.585 -1.013 -3.31
+C 0 0 2.02
+O 0 0 3.17
+C 2.04 0 0
+O 3.19 0 0
+C -2.04 0 0
+O -3.19 0 0
+C 0 2.04 0
+O 0 3.19 0
+C 0 -2.04 0
+O 0 -3.19 0
+"""
+
+
+def perceived(*rows):
+    """The bonds that the pipeline sees between these atoms, each given as element, x, y and z."""
+    with TempDir() as tmp:
+        path = Path(tmp, 'input.xyz')
+        path.write_text(f'{len(rows)}\n\n' + ''.join('%s %.6f %.6f %.6f\n' % tuple(row) for row in rows))
+        xyz = XYZ(*radii_files())
+        xyz.prepareInput(str(path))
+        return xyz
+
+
+class TestLongBonds(unittest.TestCase):
+    def test_ligand_without_any_bond_gets_the_likely_one(self):
+        with TempDir() as tmp:
+            work = Path(tmp) / 'MCPB_setup'
+            work.mkdir()
+            (work / 'input.xyz').write_text(PHOSPHINE)
+            xyz, amber = XYZ(*radii_files()), amberInterface(str(work))
+            xyz.prepareMCPB(str(work / 'input.xyz'))
+            self.assertEqual({pair: round(length, 2) for pair, length in xyz.addedBonds.items()}, {(0, 1): 2.52})
+            xyz.writeConnections(str(work))
+            xyz.writeMetalConnections(str(work))
+            pairs = [line.split() for line in (work / 'metalConnections').read_text().splitlines()]
+            self.assertEqual(sorted(name[:2] for _, name, _ in pairs), ['@C'] * 5 + ['@P'])
+            # MCPB.py does not find these bonds itself and is asked for them.
+            (work / 'LIG_standard.fingerprint').write_text('')
+            (work / 'input.in').write_text('')
+            self.assertFalse(amber.checkMCPBBonds(work))
+            self.assertEqual((work / 'input.in').read_text().split(),
+                             [word for i in (6, 8, 10, 12, 14, 2) for word in ('add_bonded_pairs', f'1-{i}')])
+
+            conf = PyConSolv.__new__(PyConSolv)
+            conf.xyz = xyz
+            with patch('builtins.print') as show:
+                conf._nameAddedBonds()
+            (message,), _ = show.call_args
+            self.assertIn('W1 and P2 of input.xyz are 2.52 A apart and treated as bonded', message)
+
+    def test_counterion_stays_free(self):
+        xyz = perceived(('Zn', 0, 0, 0), ('Cl', 2.2, 0, 0), ('Cl', -2.2, 0, 0), ('I', 0, 0, 3.4))
+        self.assertEqual(xyz.metalBonds, ['0 @Cl1 1', '0 @Cl2 2'])
+        self.assertEqual(xyz.addedBonds, {})
+        bonds = missing_bonds(xyz.atoms, xyz.coords, [(0, 1), (0, 2)])
+        self.assertEqual({pair: usual for pair, (_, usual) in bonds.items()}, {(0, 3): False})
+
+    def test_other_missing_bonds_are_named_with_their_remedy(self):
+        """Some carbon atoms of a slightly tilted cyclopentadienyl ligand are closer than others."""
+        angle, tilt = 2 * np.pi * np.arange(5) / 5, np.radians(5)
+        ring = np.c_[np.cos(angle), np.sin(angle), 0 * angle]
+        turn = np.array([[np.cos(tilt), 0, np.sin(tilt)], [0, 1, 0], [-np.sin(tilt), 0, np.cos(tilt)]])
+        table = XYZ(*radii_files())
+        height = [0, 0, np.sqrt((table.metalRadius['ZR'] + table.db['C'])**2 - 1.21**2)]  # at the limit
+        carbon, hydrogen = 1.21 * ring @ turn.T + height, 2.29 * ring @ turn.T + height
+        rows = [('Zr', 0, 0, 0), *(('C', *x) for x in carbon), *(('H', *x) for x in hydrogen)]
+        rows += [('Cl', 2 * np.cos(a), 2 * np.sin(a), -1.4) for a in (0, 2.1, 4.2)]
+        with TempDir() as tmp:
+            work = Path(tmp)
+            (work / 'input.xyz').write_text(f'{len(rows)}\n\n' + ''.join('%s %f %f %f\n' % row for row in rows))
+            xyz, amber = XYZ(*radii_files()), amberInterface(str(work))
+            xyz.prepareMCPB(str(work / 'input.xyz'))
+            self.assertEqual(xyz.addedBonds, {})
+            xyz.writeConnections(str(work))
+            xyz.writeMetalConnections(str(work))
+            connections, fingerprint = work / 'metalConnections', work / 'LIG_standard.fingerprint'
+            pairs = [line.split() for line in connections.read_text().splitlines()]
+            found = [name for _, name, _ in pairs if name[1] == 'C' and name[2] != 'l' and name[2] != 'L']
+            self.assertIn(len(found), range(1, 5))
+            fingerprint.write_text(''.join(f'LINK {int(a) + 1}-ZR {int(b) + 1}-{name[1:]}\n' for a, name, b in pairs))
+            (work / 'input.in').write_text('')
+            self.assertTrue(amber.checkMCPBBonds(work))
+
+            with patch('builtins.print') as show:
+                warn_unbound(work)
+            (message,), _ = show.call_args
+            lines = message.split('command:\n')[1].split('\x1b')[0].splitlines()
+            self.assertEqual(len(lines), 5 - len(found))
+
+            # The named lines make the next run of MCPB.py add the bonds.
+            connections.write_text(connections.read_text() + '\n'.join(lines) + '\n')
+            self.assertFalse(amber.checkMCPBBonds(work))
+            added = (work / 'input.in').read_text().split()[1::2]
+            self.assertEqual(added, [f'1-{int(line.split()[2]) + 1}' for line in lines])
+            fingerprint.write_text(fingerprint.read_text() + ''.join(
+                'LINK {}-ZR {}-C\n'.format(*pair.split('-')) for pair in added))
+            with patch('builtins.print') as show:
+                warn_unbound(work)
+            show.assert_not_called()
+
+    def test_boron_has_bonds(self):
+        """Its radius was missing in the table, so that every ligand with boron fell to pieces."""
+        corner = np.array([[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]) / np.sqrt(3)
+        for partner, length in (('F', 1.40), ('H', 1.24), ('C', 1.65), ('N', 1.55)):
+            xyz = perceived(('B', 0, 0, 0), *((partner, *(length * u)) for u in corner))
+            self.assertEqual([len(group) for group in xyz.connected], [5], partner)
+
+    def test_boron_is_named_before_the_qm_calculations(self):
+        for element, shown in (('B', True), ('Br', False)):
+            with self.subTest(element), TempDir() as tmp:
+                Path(tmp, 'input.xyz').write_text(f'2\n\n{element} 0 0 0\nH 0 0 1.2\n')
+                conf = PyConSolv.__new__(PyConSolv)
+                conf.inputpath, conf.restart, conf.fragment_full = tmp, 0, False
+                with patch.multiple(conf, startInfo=Mock(), checkRestart=Mock(), setup=Mock(return_value=1),
+                                    run_qm=Mock(return_value=0)), patch('builtins.print') as show:
+                    self.assertEqual(conf.run(), 0)
+                text = ' '.join(str(call.args[0]) for call in show.call_args_list)
+                self.assertEqual('GAFF has no parameters for boron' in text, shown)

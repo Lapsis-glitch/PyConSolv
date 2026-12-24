@@ -23,7 +23,7 @@ from .utils.charge import ChargeChanger
 from .misc.solvenGen import solventParametrizer
 from .misc.solvent import Solvent
 from .utils.colorgen import Color
-from .interfaces.amber import amberInterface, warn_unknown
+from .interfaces.amber import amberInterface, warn_unbound, warn_unknown
 from .interfaces.charmm import CharmmInterface
 from .misc.charmm_formats import xyzToCharmmPDB
 from .interfaces.calculate import Calculation
@@ -477,6 +477,7 @@ class PyConSolv:
         shutil.copyfile(self.inputpath + '/orca_calculations/opt/orca_opt.xyz', self.inputpath + '/MCPB_setup/input.xyz')
         self.xyz = XYZ(self.db_file, self.db_metal_file)
         self.xyz.prepareMCPB(self.inputpath + '/MCPB_setup/input.xyz')
+        self._nameAddedBonds()
         pdbs = self.xyz.filenames
 
         print('The following pdb files were created: \n {}\n'.format(' '.join(pdbs)))
@@ -683,6 +684,7 @@ class PyConSolv:
 
             if not self.amber.checkMCPBBonds(self.MCPB):
                 raise ValueError('MCPB did not generate all required metal bonds')
+        warn_unbound(self.MCPB)
 
         step = '2' if use_qm else '2b'
         self.status = self.amber.runMCPB(step)
@@ -1110,6 +1112,7 @@ class PyConSolv:
         self.xyz.calculateDistanceMatrix()
         self.xyz.generateAdjacencyMatrix()
         self.xyz.generateLinkList()
+        self._nameAddedBonds()
         ligand_pdb = os.path.join(charmm.path, 'LIG.pdb')
         xyzToCharmmPDB(opt_xyz, ligand_pdb)
         rtf, types, bonds, metals = charmm.assembleSolute(
@@ -1206,6 +1209,13 @@ class PyConSolv:
         charmm.applyRESPCharges(lig_rtf_path, list(fit.charges),
                                target_total=float(target_charge))
 
+    def _nameAddedBonds(self):
+        """Tell the user about bonds to a metal that are longer than usual for the table of radii."""
+        for (metal, atom), length in self.xyz.addedBonds.items():
+            print(Color.YELLOW + f'{self.xyz.atoms[metal]}{metal + 1} and {self.xyz.atoms[atom]}{atom + 1} of input.xyz '
+                  f'are {length:.2f} A apart and treated as bonded, because this ligand has no shorter bond to a metal.'
+                  + Color.END)
+
     def _charmmMetalBondsAsIndices(self):
         """Return metal-ligand bonds as [(i, j), ...] 0-based index tuples."""
         out = []
@@ -1255,6 +1265,10 @@ class PyConSolv:
             return 0
         if rst:
             self.checkRT()
+        atoms = Path(self.inputpath, 'input.xyz').read_text().splitlines()[2:]
+        if self.restart < 3 and any(line.split()[:1] == ['B'] for line in atoms):
+            print(Color.RED + 'GAFF has no parameters for boron. Antechamber will stop at this ligand after the QM '
+                  'calculations.' + Color.END)
 
         if not self.run_qm(opt=opt, freq=False if self.fragment_full else None):
             return 0

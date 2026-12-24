@@ -160,6 +160,16 @@ class TestCharmmAssembly(unittest.TestCase):
         self.assertEqual(len(wet.angles), 2)
         np.testing.assert_allclose(coords.box, iface.packmol.box)
 
+    def test_missing_metal_bond_is_named(self):
+        xyz = self.geometry('3\nchlorides\nPd 0 0 0\nCl 2.3 0 0\nCl -2.3 0 0\n')
+        with patch('builtins.print') as show:
+            self.iface.assembleSolute(xyz, self.pdb, [(0, 1), (0, 2)], 0)
+        show.assert_not_called()
+        with patch('builtins.print') as show:
+            self.iface.assembleSolute(xyz, self.pdb, [(0, 1)], 0)
+        (message,), _ = show.call_args
+        self.assertRegex(message, r'no bond for P[dD]1-C[lL]3 \(2.30 A\), because')
+
     def test_cgenff_reordered_atoms_and_metal_torsion(self):
         xyz = self.geometry('4\nmixed metals\nFe 0 0 0\nCu 2 0 0\nN 2 2 0\nC 2 2 1.4\n')
         def convert(command, **kwargs):
