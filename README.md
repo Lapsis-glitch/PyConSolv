@@ -45,7 +45,7 @@ pyconsolv --version
 pyconsolv --help
 ```
 
-The Python package pins NumPy below 2 for compatibility with older AmberTools environments. Keep AmberTools in a compatible environment when running other NumPy versions. Install the external programs separately. Make their executables available on `PATH`. The usual AMBER setup uses AmberTools 20 or newer, ORCA 5 or newer, Multiwfn 3.8 and AMBER MD. The interactive fragment viewer also needs Tk and a display.
+The Python package pins NumPy below 2 for compatibility with older AmberTools environments. Keep AmberTools in a compatible environment when running other NumPy versions. Install the external programs separately. Make their executables available on `PATH`. The usual AMBER setup uses AmberTools 20 or newer, ORCA 5 or newer, Multiwfn 3.8 and AMBER MD. The equilibration runs with `pmemd.cuda`, or on the CPU with `pmemd.MPI` or `pmemd` if there is no GPU version. PyConSolv says before the QM calculations if none of them is on `PATH`. The interactive fragment viewer also needs Tk and a display.
 
 ### Try PySCF and OpenMM
 
@@ -151,7 +151,7 @@ Use [`pyconsolv torsions`](docs/torsions.md) to prepare ligand scans, run or res
 
 ### Restarts and analysis
 
-Rerun the same command in the same directory after correcting a failed job. Preserve the geometry, charge, spin, force field and fragment settings. The file `pyconsolv.restart` records progress using `setup`, `orca`, `antechamber`, `frcmod`, `multiwfn`, `mcpb`, `tleap`, `equilibration` or `DONE`. The legacy `orca` and `multiwfn` keys also cover PySCF and internal RESP. A fragment job has its own checkpoint.
+Rerun the same command in the same directory after correcting a failed job. Preserve the geometry, charge, spin, force field and fragment settings. The file `pyconsolv.restart` records progress using `setup`, `orca`, `antechamber`, `frcmod`, `multiwfn`, `mcpb`, `tleap`, `equilibration` or `DONE`. The legacy `orca` and `multiwfn` keys also cover PySCF and internal RESP. A fragment job has its own checkpoint. If only the MD program was missing, load it and rerun. The job continues at the equilibration.
 
 Existing ORCA inputs are preserved on restart. To raise memory after a frequency failure, edit `%maxcore` in `orca_calculations/freq/orca_freq.inp` and rerun. A successful manual restart must leave the normal termination footer and matching wavefunction and Hessian. Multiwfn mode regenerates missing Molden input using `orca_2mkl`.
 

@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 import tests  # noqa: F401
-from PyConSolv.interfaces.amber import amberInterface
+from PyConSolv.interfaces.amber import amberInterface, md_programs, warn_md
 from PyConSolv.utils.charge import ChargeChanger
 from tests.helpers import TempDir, write
 
@@ -123,6 +123,26 @@ class TestAmberInterface(unittest.TestCase):
                                         'pmemd.cuda' + files.format(2, 1)])
             self.assertEqual(script[:3], ['pmemd.cuda' + files.format(2, 1), program + files.format(3, 2),
                                           'pmemd.cuda' + files.format(4, 3)])
+
+    def test_programs_for_the_equilibration(self):
+        def programs(cpus, *installed):
+            with mock.patch('shutil.which', lambda name: '/bin/' + name if name in installed else None):
+                return md_programs(cpus)
+
+        # The GPU code does what it can. Without it, the CPU code does all steps.
+        self.assertEqual(programs(4, 'pmemd.cuda', 'pmemd', 'pmemd.MPI'), ('pmemd.cuda', 'mpirun -np 4 pmemd.MPI'))
+        self.assertEqual(programs(4, 'pmemd', 'pmemd.MPI'), ('mpirun -np 4 pmemd.MPI',) * 2)
+        self.assertEqual(programs(1, 'pmemd', 'pmemd.MPI'), ('pmemd', 'pmemd'))
+        self.assertEqual(programs(4, 'pmemd.MPI'), ('mpirun -np 4 pmemd.MPI',) * 2)
+        self.assertEqual(programs(4), ('pmemd.cuda', 'pmemd'))
+
+    def test_missing_md_program_is_reported_before_the_qm(self):
+        for engine, installed, missing in (('amber', (), True), ('amber', ('pmemd',), False), ('gromacs', (), True),
+                                           ('gromacs', ('gmx_mpi',), False), ('openmm', (), False)):
+            text = StringIO()
+            with mock.patch('shutil.which', lambda name: name if name in installed else None), redirect_stdout(text):
+                warn_md(engine)
+            self.assertEqual('No MD program of ' + engine.upper() in text.getvalue(), missing)
 
     def test_missing_ligand_parameters_are_reported(self):
         # parmchk2 output for an alkylidene ligand without its metal, with a dihedral added

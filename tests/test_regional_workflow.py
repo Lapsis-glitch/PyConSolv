@@ -280,9 +280,11 @@ else:
         self.amber_tools()
         with (patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH']),
               patch.object(PyConSolv, 'warnEarly') as warn,
+              patch('PyConSolv.misc.regional_workflow.warn_md') as program,
               patch('PyConSolv.misc.regional_workflow.run_jobs', side_effect=RuntimeError('jobs started'))):
             self.fail_with(self.run_args, 'jobs started')
         warn.assert_called_once_with(self.source)
+        program.assert_called_once_with('amber')
 
     def test_amber_workers_to_final_mol2(self):
         self.amber_tools()
@@ -305,6 +307,19 @@ else:
             equil.assert_not_called()
             self.assertEqual(post.call_count, 2)
             self.assertTrue(post.call_args_list[0].kwargs['preflight'])
+
+            # Loading Amber for the equilibration changes AMBERHOME. This only matters until the topology is written.
+            args = self.run_args + ['--regional-resp', '--engine', 'openmm']
+            stage, log = self.root / 'pyconsolv.restart', StringIO()
+            with patch.dict(os.environ, AMBERHOME='/another/amber'):
+                self.assertEqual(stage.read_text(), 'mcpb')
+                self.fail_with(args, 'Changed or unrelated regional restart (programs or AMBERHOME)')
+                stage.write_text('tleap')
+                self.fail_with(args + ['--method', 'B3LYP'], 'regional restart (options, sites)')
+                with redirect_stdout(log):
+                    main(args)
+            self.assertEqual([f'site-00{i}: resumed' in log.getvalue() for i in (1, 2)], [True, True])
+            tleap.assert_called_once()
         folder = self.root / 'MCPB_setup'
         self.assertIn('ion_ids 1 2', (folder / 'input.in').read_text())
         self.assertEqual((folder / 'C1.mol2').read_text().count('-0.120000'), 8)

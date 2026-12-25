@@ -945,6 +945,32 @@ if __name__ == "__main__":
             pass
 
 
+def test_two_threads_may_close_the_queue_of_a_pool():
+    """After an error, the search and the pool do so at the same time. Python waited forever in the end."""
+    code = """
+import multiprocessing, multiprocessing.connection as connection, os, signal, threading, time
+from PyConSolv.ensemble import Options
+from PyConSolv.ensemble.explore import started
+from PyConSolv.ensemble.search import load_molecule
+close = connection.Connection._close
+def slowly(one):  # so that the other thread comes here as well
+    time.sleep(0.3)
+    close(one)
+if __name__ == "__main__":
+    mol = load_molecule(Options(smiles="OCCO"))
+    connection.Connection._close = slowly
+    with started(1, mol, {}, 1) as pool:
+        pool.submit(int).result()
+        worker = multiprocessing.active_children()[0].pid
+        os.kill(worker, signal.SIGSTOP)  # it does not see yet that it has to stop
+        threading.Timer(1.5, os.kill, (worker, signal.SIGCONT)).start()
+        raise KeyError("this one")
+"""
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=25)
+    assert done.returncode == 1 and "KeyError: 'this one'" in done.stderr
+    assert done.stderr.count("Traceback") == 1
+
+
 @pytest.mark.parametrize("number, code", [(signal.SIGINT, -signal.SIGINT), (signal.SIGTERM, 143)])
 def test_an_interrupt_while_the_workers_start(number, code):
     """It has to wait until all of them have started. Python would lose it or forget some workers."""

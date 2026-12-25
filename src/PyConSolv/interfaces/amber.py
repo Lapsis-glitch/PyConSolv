@@ -23,6 +23,26 @@ def warn_unknown(frcmod):
               'holds these terms. Add values to this file, or check the terms in every simulation.' + Color.END)
 
 
+def md_programs(cpus):
+    """The program for the equilibration, and the one for steps that the GPU code refuses.
+
+    Without the GPU code, the CPU code does all steps. If both are missing, the first stays pmemd.cuda.
+    """
+    # Only pmemd.MPI shares the work. mpirun with pmemd starts copies that all write the same files.
+    parallel = cpus > 1 and shutil.which('pmemd.MPI')
+    cpu = f'mpirun -np {cpus} pmemd.MPI' if parallel else 'pmemd'
+    return cpu if (parallel or shutil.which('pmemd')) and not shutil.which('pmemd.cuda') else 'pmemd.cuda', cpu
+
+
+def warn_md(engine):
+    """Say before the QM calculations if the MD program is missing. The equilibration needs it after them."""
+    names = {'amber': ('pmemd.cuda', 'pmemd', 'pmemd.MPI'), 'gromacs': ('gmx', 'gmx_mpi')}.get(engine, ())
+    if names and not any(map(shutil.which, names)):
+        print(Color.RED + f'No MD program of {engine.upper()} is on PATH ({", ".join(names)}). The parameters do not '
+              'need it, but the equilibration after them will fail. You can then make it available and run the same '
+              'command again, which continues at this step.' + Color.END)
+
+
 def _linked(directory):
     """Pairs of PDB serials between which MCPB.py has made a bond to a metal."""
     rows = [line.split() for line in (Path(directory) / 'LIG_standard.fingerprint').read_text().splitlines()]
@@ -409,12 +429,10 @@ METAL_PDB.update({{(residue, atom): known[atom] for residue, atom in {names}}})
 
         os.chdir(self.path + '/../equilibration')
         arguments = ' -O -i {:02d}.in -o {:02d}.out -p LIG_solv.prmtop -c {:02d}.rst7 -r {:02d}.rst7 -ref {:02d}.rst7'
-        # Only pmemd.MPI shares the work. mpirun with pmemd starts copies that all write the same files.
-        parallel = cpus > 1 and shutil.which('pmemd.MPI')
-        equilibrateCommand = [
-            'pmemd.cuda' + arguments,
-            (f'mpirun -np {cpus} pmemd.MPI' if parallel else 'pmemd') + arguments,
-            ]
+        programs = md_programs(cpus)
+        if programs[0] == programs[1]:
+            print('pmemd.cuda is not on PATH. The equilibration runs on the CPU, which takes much longer.\n')
+        equilibrateCommand = [program + arguments for program in programs]
         gpucodeerror = ' Periodic box dimensions have changed too much from their initial values'
         boxsizeerror = ' Small box detected'
         topologyerror = 'Error: Bad topology file'

@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 
 from .. import __version__
 from ..ConfGen import PyConSolv
+from ..interfaces.amber import warn_md
 from ..interfaces.fftk import parseOrcaHessian
 from .frcmod_merge import check_region_frcmod
 from .headless import write_charges
@@ -18,6 +19,7 @@ from .inputparser import XYZ
 from .regional_charges import assemble_charges, validate_charge_budget, write_embedding
 from .regional_jobs import executable_key, file_digest, run_jobs, write_job_inputs
 from .regions import plan_regions, SETTING_KEYS
+from .restart import RestartFile
 from .Task import hydrogen_opt
 
 
@@ -216,6 +218,7 @@ def _assemble(path, root, job, args, options, md):
         for n, (site, spec) in enumerate(zip(plan['regions'], settings), 1):
             _check_residues(site['residues'], spec['fragment_charges'], spec['qm']['charge'], f'Site {n}')
         conf.warnEarly(source)
+        warn_md(md['engine'])
 
     # Freeze chemistry on full-system restart. Concurrency and scheduler settings may change.
     key = dict(version=__version__, executables=executable_key(tools), amberhome=os.getenv('AMBERHOME'))
@@ -226,13 +229,21 @@ def _assemble(path, root, job, args, options, md):
                      sites=settings, config={k: v for k, v in job.items() if k not in
                                              ('cache', 'workers', 'scheduler', 'slurm', 'validation', 'openmm')})
     marker = root / 'assembly.json'
-    encoded = json.dumps(signature, sort_keys=True, indent=2, allow_nan=False)
     if (path.parent / 'pyconsolv.restart').exists():
-        if not marker.is_file() or marker.read_text() != encoded:
-            raise ValueError('Changed or unrelated regional restart. Use a fresh calculation directory.')
+        recorded = json.loads(marker.read_text()) if marker.is_file() else {}
+        if recorded and RestartFile(str(path.parent)).getstate() >= 7:
+            # The topology is written, so the programs that made it no longer matter. Loading the MD program for
+            # the equilibration often changes them.
+            key = signature['key'] = recorded['key']
+        present = json.loads(json.dumps(signature, allow_nan=False))
+        changed = sorted(name for name in {*recorded, *present} if recorded.get(name) != present.get(name))
+        if changed:
+            changed = ', '.join('programs or AMBERHOME' if name == 'key' else name for name in changed)
+            raise ValueError(f'Changed or unrelated regional restart ({changed}). Use a fresh calculation directory.')
         if (file_digest(path.parent / 'input.xyz.original') != original_hash
                 or file_digest(path.parent / 'input.xyz') != plan['reordered_sha256']):
             raise ValueError('Full structure changed after setup. Use a fresh calculation directory.')
+    encoded = json.dumps(signature, sort_keys=True, indent=2, allow_nan=False)
     directories = {root / f'site-{i:03d}' for i in range(1, len(regions) + 1)}
     for pending in root.glob('site-*/.pyconsolv-pending.json'):
         if pending.parent not in directories:

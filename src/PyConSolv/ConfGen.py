@@ -23,7 +23,7 @@ from .utils.charge import ChargeChanger
 from .misc.solvenGen import solventParametrizer
 from .misc.solvent import Solvent
 from .utils.colorgen import Color
-from .interfaces.amber import amberInterface, make_room, warn_early, warn_unbound, warn_unknown
+from .interfaces.amber import amberInterface, make_room, warn_early, warn_md, warn_unbound, warn_unknown
 from .interfaces.charmm import CharmmInterface
 from .misc.charmm_formats import xyzToCharmmPDB
 from .interfaces.calculate import Calculation
@@ -1285,6 +1285,7 @@ class PyConSolv:
             self.checkRT()
         if self.restart < 3 and not self.regional_models:
             self.warnEarly(Path(self.inputpath, 'input.xyz'))
+            warn_md(engine)
 
         if not self.run_qm(opt=opt, freq=False if self.fragment_full else None):
             return 0

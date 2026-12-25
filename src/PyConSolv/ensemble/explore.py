@@ -181,6 +181,7 @@ def _undisturbed():
 def started(workers, *start):
     """A pool of workers that have called _start. All of them end at once if anything goes wrong."""
     pool = ProcessPoolExecutor(workers, initializer=_start, initargs=start)
+    _one_after_the_other(pool._call_queue._reader)
     try:
         with _undisturbed():
             pool.submit(int)  # starts all workers
@@ -189,6 +190,21 @@ def started(workers, *start):
         _end(pool)
         raise
     pool.shutdown()
+
+
+def _one_after_the_other(connection):
+    """Let two threads close a connection at the same time.
+
+    _end does so while the pool closes it as well. The second one would fail then, and the thread that
+    feeds the pool would forget that it has to stop. Python would wait for it forever in the end.
+    """
+    lock, close = threading.Lock(), connection.close
+
+    def guarded():
+        with lock:
+            close()
+
+    connection.close = guarded
 
 
 def _end(pool):
