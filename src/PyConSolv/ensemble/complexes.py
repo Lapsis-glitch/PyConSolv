@@ -18,7 +18,7 @@ energy of a proposal would say little about the minimum it leads to.
 
 from copy import copy
 from functools import partial
-from itertools import combinations, permutations
+from itertools import combinations, permutations, zip_longest
 from pathlib import Path
 import warnings
 
@@ -65,6 +65,7 @@ WEAK = 0.25  # the first limit for carbon, and for halogen atoms on carbon, whos
 HALOGENS = "F", "Cl", "Br", "I"
 EXPANSION, MISFIT = 0.2, 0.3  # costs of an expanded octet and of a bond that is 0.1 angstrom off
 ACROSS = np.array([-0.5, 0.5]) * np.pi
+FLAT_ANGLES = np.array([0.0, 1.0]) * np.pi
 STRAIGHT = 165.0  # degrees, atoms with two neighbours at a larger angle are linear
 RIGID = 4, 6  # numbers of donors that keep their places, except around these metals:
 LABILE = set(
@@ -76,6 +77,20 @@ LONE = "N", "P", "As", "O", "S", "Se", *HALOGENS  # atoms that can bind to a met
 ARM = "[N,P,As,O,S,Se;!+;!X4;!$(N*=[O,S,Se])]", "[n;X2]"
 REACH = 0.6  # angstrom beyond the sum of covalent radii up to which such a contact is kept
 TURNED = 0.9  # mean cosine between the bonds of two equal arrangements around a metal, at least
+# Regular arrangements of the donors: square and tetrahedron, octahedron and trigonal prism.
+REGULAR = {
+    4: [
+        [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]],
+        [[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]],
+    ],
+    6: [
+        [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]],
+        [[x, y, z] for x, y in ((2, 0), (-1, 3**0.5), (-1, -(3**0.5))) for z in (3**0.5, -(3**0.5))],
+    ],
+}
+# Four donors are a square if one square fits them better than all others by this mean cosine. That is so
+# if opposite donors are more than 120 degrees apart.
+SQUARE = 0.08
 TWIST = 60.0  # degrees by which fixed torsions at these metals may change
 APART = 65.0  # degrees, least angle between ligands in new places around the other metals
 SMALL = 7  # atoms, larger chelate rings do not hold the angle at the metal
@@ -90,6 +105,7 @@ TOUCH = 0.62, 0.82  # contacts that need the soft repulsion and those it aims at
 # pulled to the third beyond the sum of covalent radii, to find minima with agostic bonds. In angstrom.
 PULL = 4.0, 6, 0.2
 SHIFT = 1.2  # angstrom, no atom of two equal conformers is further apart
+MARGIN = 0.3  # angstrom by which bonds to a metal may be longer and other contacts shorter than in the input
 # UFF has no hydrogen bonds and pushes them open. The clean-up therefore closes a contact between a
 # hydrogen atom on N or O and one of these atoms to the length given here, in angstrom. The contact may be
 # longer by the first number below, and the angle at the hydrogen atom has to be above the second. The
@@ -313,11 +329,32 @@ def perceive(elements, x, charge=0, pairs=None):
     for atom in mol.GetAtoms():  # RDKit also labels square and octahedral centres
         if atom.GetChiralTag() not in (Chem.CHI_TETRAHEDRAL_CW, Chem.CHI_TETRAHEDRAL_CCW):
             atom.SetChiralTag(Chem.CHI_UNSPECIFIED)
+    alike, twisted = _equal_bonds(mol), set()
     for bond in mol.GetBonds():
         ends = bond.GetBeginAtom(), bond.GetEndAtom()
         if any(a.GetIdx() in metals or _turning_donor(a) or _straight(a, x) for a in ends):
             bond.SetStereo(Chem.BondStereo.STEREONONE)
+        elif bond.GetStereo() != Chem.BondStereo.STEREONONE:
+            # The label of a twisted bond changes easily. Those of donors are also held as torsions.
+            first, last = bond.GetStereoAtoms()
+            quartet = first, *(a.GetIdx() for a in ends), last
+            held = not bond.IsInRing() and any(n.GetIdx() in metals for a in ends for n in a.GetNeighbors())
+            most = np.radians(TWIST / 2 if held else TWIST)
+            if abs(np.cos(rdMolTransforms.GetDihedralRad(conformer, *quartet))) < np.cos(most):
+                twisted.add(alike[bond.GetIdx()])
+    for bond in mol.GetBonds():
+        if alike[bond.GetIdx()] in twisted:
+            bond.SetStereo(Chem.BondStereo.STEREONONE)
     return mol
+
+
+def _equal_bonds(mol):
+    """A name for each bond that it shares with all equivalent bonds, whether they are cis or trans."""
+    plain = Chem.Mol(mol)
+    for bond in plain.GetBonds():
+        bond.SetStereo(Chem.BondStereo.STEREONONE)
+    rank = list(Chem.CanonicalRankAtoms(plain, breakTies=False))
+    return [frozenset((rank[b.GetBeginAtomIdx()], rank[b.GetEndAtomIdx()])) for b in mol.GetBonds()]
 
 
 def _turning_donor(atom):
@@ -459,6 +496,8 @@ class Complex(Organic):
             elif i in self.metals:
                 a.SetHybridization(Chem.HybridizationType.SP3D2)
         self.rank = list(Chem.CanonicalRankAtoms(mol, breakTies=False))
+        # The same with equal oxygen atoms in groups such as nitrate, whose Lewis structure tells them apart.
+        self.kind = list(Chem.CanonicalRankAtoms(Identity._delocalized(mol), breakTies=False))
         self.caps = self._find_caps(mol, near)
         symbols = [a.GetSymbol() for a in mol.GetAtoms()]
         self.fixed = {m for m, donors in self.metals.items() if len(donors) in RIGID} - {
@@ -491,6 +530,9 @@ class Complex(Organic):
             if atom.GetSymbol() in HALOGENS and atom.GetDegree() > 1:
                 atom.SetAtomicNum(atom.GetAtomicNum() - 1)
                 atom.SetFormalCharge(atom.GetFormalCharge() - 1)
+            # UFF knows selenium and arsenic only with four pairs of electrons, not in C=Se, for example.
+            if AllChem.GetUFFVdWParams(self.typed, atom.GetIdx(), atom.GetIdx()) is None:
+                atom.SetHybridization(Chem.HybridizationType.SP3)
         self.typed = self.typed.GetMol()
         if not AllChem.UFFHasAllMoleculeParams(self.typed):
             raise ValueError("UFF has no parameters for a ligand of this complex")
@@ -513,7 +555,7 @@ class Complex(Organic):
         given = np.linalg.norm(self.reference[self.i] - self.reference[self.j], axis=1)
         self.touched = self._alike_pairs(given < 1.15 * self.length)  # contacts of the input are not new
         bound = self.bond & (np.isin(self.i, list(self.metals)) | np.isin(self.j, list(self.metals)))
-        self.longest[bound] = np.maximum(self.longest, given + 0.3)[bound]
+        self.longest[bound] = np.maximum(self.longest, given + MARGIN)[bound]
         self._bound_pairs = self.i[bound], self.j[bound], 0.65 * self.length[bound]
         self.hands = {
             c: around for c, around in self.hands.items() if c not in self.metals and c not in self.caps
@@ -702,7 +744,7 @@ class Complex(Organic):
         self.mol, self.heavy = mol, np.array([a.GetAtomicNum() > 1 for a in mol.GetAtoms()])
         self.lengths, self.angles_held, self.torsions_held = {}, [], []
         same = lambda atoms: len({self.rank[a] for a in atoms}) < len(atoms)
-        fold = []  # 2 if half a turn exchanges equivalent atoms
+        found = []  # torsions, whether half a turn exchanges equivalent atoms, and ideal angles or None
         for metal, donors in self.metals.items():
             multiple = [d for d in donors if mol.GetBondBetweenAtoms(metal, d).GetBondType() != SINGLE]
             for d in donors:
@@ -718,37 +760,62 @@ class Complex(Organic):
                     first = square[0] if square else self._beside(metal, d)
                     others.sort(key=lambda k: not self.heavy[k])
                     if first is not None:
-                        self.torsions_held.append((first, metal, d, others[0]))
-                        fold.append(1 + same(others))
+                        found.append(((first, metal, d, others[0]), same(others), None))
                 # Double bonds of a donor, for example in imines
                 for bond in mol.GetAtomWithIdx(d).GetBonds():
                     k = bond.GetOtherAtomIdx(d)
                     ends = [n for n in self._near(k) if n != d]
                     turning = bond.GetBondType() != DOUBLE or _turning_donor(mol.GetAtomWithIdx(d))
+                    turning |= len(ends) > 2  # at phosphorus, for example in M-N=PR3
                     linear = LINEAR in (mol.GetAtomWithIdx(a).GetHybridization() for a in (d, k))
                     if k != metal and ends and not (turning or linear or bond.IsInRing()):
-                        self.torsions_held.append((metal, d, k, ends[0]))
-                        fold.append(1 + same(ends))
-        # Axes of crowded biaryls are stereo elements that RDKit does not see. A small ring keeps them flat.
+                        found.append(((metal, d, k, ends[0]), same(ends), FLAT_ANGLES))
+        # Axes of crowded biaryls are stereo elements that RDKit does not see. A chelate ring of five atoms
+        # keeps them almost flat, and in one of six atoms only four substituents stop them, as in QUINAP.
         for i, j in mol.GetSubstructMatches(Chem.MolFromSmarts("[a]-[a]")):
             around = [[n for n in self._near(a) if n != b] for a, b in ((i, j), (j, i))]
             crowded = sum(sum(self.heavy[self._near(n)]) > 2 for side in around for n in side)
             bond = mol.GetBondBetweenAtoms(i, j)
-            flat = bond.GetIsAromatic() or bond.IsInRingSize(5) or bond.IsInRingSize(6)
-            if crowded > 2 and not flat and all(len(side) == 2 for side in around):
-                self.torsions_held.append((around[0][0], i, j, around[1][0]))
-                fold.append(1 + any(map(same, around)))
-        self.torsions_wanted, self.fold = self._dihedrals(x, self.torsions_held), np.array(fold)
+            turning = bond.GetIsAromatic() or bond.IsInRingSize(5) or bond.IsInRingSize(6) and crowded < 4
+            if crowded > 2 and not turning and all(len(side) == 2 for side in around):
+                found.append(((around[0][0], i, j, around[1][0]), any(map(same, around)), ACROSS))
+        alike = _equal_bonds(mol)
+        self._limit_torsions(found, alike)
+        self.turning = self._turning_doubles(alike)
+
+    def _limit_torsions(self, found, alike):
+        """Which torsions are held, and how far they can turn.
+
+        They are held at their angle in the input, or at the ideal one if they differ much. Then the twist
+        can also have the other sign, and be larger than in the input. If they differ too much, the bond can
+        turn. With equal atoms at one end, no angle makes another compound. Equal bonds are treated alike.
+        """
+        off, best = {}, []
+        angles = self._dihedrals(self.reference, [quartet for quartet, *_ in found])
+        kinds = [alike[self.mol.GetBondBetweenAtoms(*quartet[1:3]).GetIdx()] for quartet, *_ in found]
+        for angle, kind, (*_, ideal) in zip(angles, kinds, found):
+            best.append(angle if ideal is None else min(ideal, key=lambda a: abs(wrap(angle - a))))
+            off[kind] = max(off.get(kind, 0.0), np.degrees(abs(wrap(angle - best[-1]))))
+        held = [k for k, kind in enumerate(kinds) if off[kind] <= TWIST]
+        off = np.array([off[kinds[k]] for k in held])
+        self.torsions_held = [found[k][0] for k in held]
+        self.fold = np.array([1 + found[k][1] for k in held])  # 2 if half a turn exchanges equivalent atoms
+        self.torsions_wanted = np.where(off > TWIST / 2, np.array(best)[held], angles[held])
+        # By how many degrees they can change before the force field holds them, and before the structure is
+        # another compound.
+        self.room = np.maximum(TWIST / 2, off)
+        self.most = np.where(self.fold == 2, 90.0, np.where(off > TWIST / 2, off + TWIST / 2, TWIST))
 
     def orientations(self, room=0.0):
         """Torsions that a simulation has to hold, their angles and free widths in radians.
 
         AMBER topologies have no torsion terms at the metal. Other torsions only need a barrier, and
-        none if half a turn leads to an equivalent structure.
+        none if half a turn leads to an equivalent structure. Those that the input twists by more than
+        room degrees have more room.
         """
         return [
-            (quartet, float(angle), 0.0 if metal else float(np.radians(room)))
-            for quartet, angle, fold in zip(self.torsions_held, self.torsions_wanted, self.fold)
+            (quartet, float(angle), 0.0 if metal else float(np.radians(max(room, own))))
+            for quartet, angle, fold, own in zip(self.torsions_held, self.torsions_wanted, self.fold, self.room)
             for metal in [bool(set(quartet[1:3]) & set(self.metals))]
             if metal or fold == 1
         ]
@@ -861,12 +928,31 @@ class Complex(Organic):
             linear = LINEAR in (a.GetHybridization() for a in ends)
             turns = bond.GetBondType() == SINGLE or any(map(_turning_donor, ends))
             turns |= bool({i, j} & set(self.metals)) and any(map(_swinging_donor, ends))
+            turns |= frozenset((i, j)) in self.turning
             if not turns or bond.IsInRing() or linear or {i, j} in fixed:
                 continue
             first, last = self._beside(i, j), self._beside(j, i)
             if first is not None and last is not None:
                 out.append((first, i, j, last))
         return out
+
+    def _turning_doubles(self, alike):
+        """Double bonds that can turn, because they end at phosphorus or because the input is not flat."""
+        held = {frozenset(q[1:3]) for q in self.torsions_held}
+        doubles, turning = {}, set()
+        for bond in self.mol.GetBonds():
+            ends, kind = (bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()), alike[bond.GetIdx()]
+            if bond.GetBondType() != DOUBLE or set(ends) & set(self.metals):
+                continue
+            doubles[frozenset(ends)] = kind
+            around = [[n for n in self._near(a) if n != b] for a, b in (ends, ends[::-1])]
+            turns = max(map(len, around)) > 2
+            if bond.GetStereo() == Chem.BondStereo.STEREONONE and frozenset(ends) not in held:
+                angles = self._dihedrals(self.reference, [(a, *ends, b) for a in around[0] for b in around[1]])
+                turns |= bool((np.abs(np.cos(angles)) < np.cos(np.radians(TWIST))).any())
+            if turns:
+                turning.add(kind)
+        return {bond for bond, kind in doubles.items() if kind in turning}
 
     def _ideal(self, rotor):
         if set(rotor[1:3]) & set(self.metals):
@@ -920,8 +1006,8 @@ class Complex(Organic):
             for bend in self.shape[1]:
                 field.UFFAddAngleConstraint(*bend)
             now = self._dihedrals(x, self.torsions_held)
-            for quartet, angle in zip(self.torsions_held, np.degrees(now - self._turned(now))):
-                low, high = float(angle) - TWIST / 2, float(angle) + TWIST / 2
+            for quartet, angle, room in zip(self.torsions_held, np.degrees(now - self._turned(now)), self.room):
+                low, high = float(angle - room), float(angle + room)
                 field.UFFAddTorsionConstraint(*quartet, False, low, high, 10.0)
         return field
 
@@ -948,7 +1034,8 @@ class Complex(Organic):
         longest ones that count.
 
         The input can have such a contact, and equivalent atoms can make it in other conformers. There
-        are new ones only if a structure has more contacts of this kind than the input.
+        are new ones only if a structure has more contacts of this kind than the input. Those just
+        beyond the limit in the input only count if they have become shorter by MARGIN.
         """
 
         def bound(x, clear=0.0):
@@ -958,16 +1045,23 @@ class Complex(Organic):
                 m, i = int(m), int(i)
                 if not set(self._near(i)) & set(self.metals[m]):
                     atom = i if self.heavy[i] else self._near(i)[0]
-                    kind = kinds.setdefault((self.rank[m], self.rank[atom]), {})
+                    kind = kinds.setdefault((self.kind[m], self.kind[atom]), {})
                     kind.setdefault((m, atom), (m, i, length))
             return {kind: list(contacts.values()) for kind, contacts in kinds.items()}
 
-        known = {}  # how many contacts of each kind one of the accepted structures has
+        known = {}  # lengths below which the first, second and so on contact of each kind is new
         for given in self.accepted:
-            for kind, contacts in bound(given).items():
-                known[kind] = max(known.get(kind, 0), len(contacts))
-        found = bound(np.asarray(x, dtype=float), clear).items()
-        new = sorted(contact for kind, contacts in found for contact in contacts[known.get(kind, 0) :])
+            bonds = {kind: len(contacts) for kind, contacts in bound(given).items()}
+            for kind, contacts in bound(given, -MARGIN).items():
+                limits = [length - MARGIN for *_, length in contacts]
+                limits[: bonds.get(kind, 0)] = [0.0] * bonds.get(kind, 0)
+                pairs = zip_longest(known.get(kind, []), limits, fillvalue=np.inf)
+                known[kind] = [min(pair) for pair in pairs]
+        new = []
+        for kind, contacts in bound(np.asarray(x, dtype=float), clear).items():
+            limits = known.get(kind, [])
+            new += [c for k, c in enumerate(contacts) if k >= len(limits) or c[2] < limits[k]]
+        new.sort()
         return [f"{self.elements[m]}{m + 1}-{self.elements[i]}{i + 1} {length:.2f}" for m, i, length in new]
 
     def overbound(self, x, clear=0.0):
@@ -1096,7 +1190,7 @@ class Complex(Organic):
     def _alike_pairs(self, chosen):
         """These pairs of atoms and all equivalent ones, because conformers can have other atom numbers."""
         path = Chem.GetDistanceMatrix(self.mol)[self.i, self.j].astype(int)
-        ranks = np.sort(np.array(self.rank)[np.stack([self.i, self.j], axis=1)], axis=1)
+        ranks = np.sort(np.array(self.kind)[np.stack([self.i, self.j], axis=1)], axis=1)
         kinds = [tuple(kind) for kind in np.column_stack([ranks, path]).tolist()]
         alike = {kinds[p] for p in np.flatnonzero(chosen & ~self.bond)}
         return chosen | np.array([kind in alike for kind in kinds])
@@ -1114,12 +1208,39 @@ class Complex(Organic):
         return super()._unbonded() & ~self.touched & ~(metal & ((path < 4) | weak))
 
     def _arrangements(self, metal):
-        """Bonds to a metal in the input, and in all other arrangements of the donors at their places."""
+        """Bonds to a metal after all exchanges of the donors that keep the arrangement of the input, and
+        after all others.
+
+        If the input is distorted, its places differ even after some exchanges that change nothing in
+        the nearest regular arrangement, such as that of two opposite donors in a square. The result
+        still counts as the arrangement of the input. A metal with eight d electrons prefers a square,
+        so cis and trans differ there even if the input is closer to a tetrahedron.
+        """
         if metal not in self._places_of:
             old = _unit(self.given[self.metals[metal]] - self.given[metal])
-            swapped = old[np.array(list(permutations(range(len(old)))))]
-            self._places_of[metal] = old, swapped[_alike(old[None], swapped) < TURNED]
+            orders = np.array(list(permutations(range(len(old)))))
+            shapes = [_unit(np.array(each, float))[orders] for each in REGULAR[len(old)]]
+            fits = [_alike(old[None], shape) for shape in shapes]
+            best = int(np.argmax([fit.max() for fit in fits]))
+            moved = _alike(old[None], old[orders]) < TURNED
+            if len(old) == 4 and self._d_electrons(metal) == 8:
+                first, *_, second = np.sort(fits[0])[-9:][::-1]  # eight orders make the same square
+                if first - second > SQUARE:
+                    best, moved = 0, np.ones(len(orders), dtype=bool)
+            nearest = shapes[best][fits[best].argmax()]
+            other = moved & (_alike(nearest[None], nearest[orders]) < TURNED)
+            self._places_of[metal] = old[orders[~other]], old[orders[other]]
         return self._places_of[metal]
+
+    def _d_electrons(self, metal):
+        """Of a metal in the Lewis structure, in which CO, isocyanides and carbenes are neutral ligands."""
+        atom = self.mol.GetAtomWithIdx(int(metal))
+        shared = 0.0
+        for bond in atom.GetBonds():
+            if bond.GetBondType() != DOUBLE or bond.GetOtherAtom(atom).GetSymbol() != "C":
+                shared += bond.GetBondTypeAsDouble()
+        core = max((n for n in (18, 36, 68) if n < atom.GetAtomicNum()), default=0)
+        return round(atom.GetAtomicNum() - core - atom.GetFormalCharge() - shared)
 
     def _changed(self, x):
         """Has a donor left its place, or a ligand with a fixed orientation turned?
@@ -1130,11 +1251,11 @@ class Complex(Organic):
         """
         for metal in self.fixed:
             new = _unit(x[self.metals[metal]] - x[metal])
-            old, others = self._arrangements(metal)
-            if len(others) and _alike(new[None], others).max() > _alike(new, old):
+            same, others = self._arrangements(metal)
+            if len(others) and _alike(new[None], others).max() > _alike(new[None], same).max():
                 return "coordination"
         turn = np.abs(self._turned(self._dihedrals(x, self.torsions_held)))
-        return "orientation" if (np.degrees(turn) > TWIST).any() else ""
+        return "orientation" if (np.degrees(turn) > self.most).any() else ""
 
     def _turned(self, angles):
         """Distance of the held torsions from their nearest wanted value."""
@@ -1244,6 +1365,13 @@ class Complex(Organic):
             if x is not None:
                 return x
         return None
+
+    def usable(self, orders, canonical):
+        """Equivalent numberings that keep the input valid, for example with an axis or a bidentate ligand."""
+        x = canonical(self.reference)
+        if self.validated(x):
+            return orders
+        return [(order, sign) for order, sign in orders if not self.validated(x[order] * [1.0, 1.0, sign])]
 
     def oriented(self, x):
         """The structure or its mirror image, whichever has the stereochemistry of the input.
@@ -1465,9 +1593,11 @@ class ComplexIdentity(Identity):
 
     def oriented(self, x):
         def off(y):
-            return np.abs(self.system._turned(self.system._dihedrals(y, self.system.torsions_held))).max()
+            """Radians by which the held torsions leave the range in which Complex.field lets them turn."""
+            turn = np.abs(self.system._turned(self.system._dihedrals(y, self.system.torsions_held)))
+            return (turn - np.radians(self.system.room)).max()
 
-        if not self.system.torsions_held or off(x) <= np.radians(TWIST / 2):  # as in Complex.field
+        if not self.system.torsions_held or off(x) <= 0:
             return x
         if self._images is None:
             self._images = self.orders(self._bound)

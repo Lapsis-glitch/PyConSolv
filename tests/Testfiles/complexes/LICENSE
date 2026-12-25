@@ -5,6 +5,8 @@ R. A. Talmazan, J. R. Monroy, F. del Río-Portilla, I. Castillo and M. Podewitz
 (https://creativecommons.org/licenses/by/4.0/). Only the comment line was changed. calixarene.prmtop is
 an AMBER topology that was made from this structure with PyConSolv.
 
+quinap-model.xyz and binap-model.xyz were made for the tests with RDKit and GFN2-xTB.
+
 The other XYZ files in this directory are entries of the tmQM dataset
 (https://github.com/uiocompcat/tmQM), which is distributed under the following licence.
 

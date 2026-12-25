@@ -288,6 +288,10 @@ class Organic(System):
                 rdMolTransforms.SetDihedralRad(conformer, *quartet, angle)
         return conformer.GetPositions()
 
+    def usable(self, orders, canonical):
+        """Equivalent numberings of a structure that keep it valid."""
+        return orders
+
     def embed(self, seed, tries=10):
         """Random structure, or None."""
         return embed(self.mol, seed, tries=tries)
@@ -569,6 +573,7 @@ class Numberings:
             chosen = [same.index(True), *sorted(others[: system.most_orders - 1])]
             self.orders = [self.orders[i] for i in chosen]
         self.flips, self.images = np.array(flips, bool), np.array(images, int)
+        self.orders = system.usable(self.orders, self.canonical)
         # A numbering and its mirror image share their angles, except for the sign.
         distinct = {order.tobytes(): order for order, _ in self.orders}
         self.distinct, place = list(distinct.values()), {key: k for k, key in enumerate(distinct)}

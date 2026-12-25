@@ -1,7 +1,7 @@
 """Metal complexes in the conformer search. UFF stands in for GFN2, as in test_explore.py."""
 
 from functools import lru_cache, partial
-from itertools import combinations
+from itertools import combinations, permutations
 import json
 import multiprocessing
 from pathlib import Path
@@ -311,6 +311,83 @@ def test_places_at_the_metal_are_kept():
     trans = swapped(system, system.reference, 0, n[0], cl[0])
     assert system.check(system.reference) == ""
     assert system.check(trans) == "coordination"
+
+
+def accepted(metal, given, places, chlorine):
+    """Is a complex MCl2(NH3)n with its chlorine atoms in these two places a conformer of the input?
+
+    The input has them in the first two of the given places. The other ligands can have any numbers.
+    """
+
+    def ligands(places):
+        elements, x = [metal], [np.zeros(3)]
+        for k, place in enumerate(places):
+            axis = place / np.linalg.norm(place)
+            elements.append("Cl" if k < 2 else "N")
+            x.append((2.3 if k < 2 else 2.05) * axis)
+            side = np.cross(axis, [0.3, 0.5, 0.8])
+            side /= np.linalg.norm(side)
+            for turn in (0, 120, 240) if k > 1 else ():
+                elements.append("H")
+                x.append(2.38 * axis + 0.96 * Rotation.from_rotvec(np.radians(turn) * axis).apply(side))
+        return elements, np.array(x)
+
+    system = Complex(perceive(*ligands(given)))
+    rest = [k for k in range(len(places)) if k not in chlorine]
+    return any(not system.validated(ligands(places[[*chlorine, *order]])[1]) for order in permutations(rest))
+
+
+def test_isomers_with_six_donors():
+    """An octahedron may twist as far as a prism, which has three isomers of its own."""
+
+    def triangles(twist):
+        """Two triangles above each other. They form a prism at 0 degrees and an octahedron at 60."""
+        turns = np.radians([0, 120, 240])
+        rows = [[np.cos(t), np.sin(t), 0.75] for t in turns]
+        return np.array(rows + [[np.cos(t), np.sin(t), -0.75] for t in turns + np.radians(twist)])
+
+    beside, above, across = (0, 1), (0, 3), (0, 4)  # in an octahedron the first two are cis and the last trans
+    for given, twist, found in (
+        (60, 60, {beside, above}),
+        (60, 25, {beside, above}),
+        (35, 60, {beside, above}),
+        (26, 26, {beside, above}),  # closer to a prism, but an exchange hardly moves the donors
+        (0, 1, {beside}),
+        (0, 25, {beside}),
+        (20, 60, {beside}),
+    ):
+        pairs = {p for p in (beside, above, across) if accepted("Mo", triangles(given), triangles(twist), p)}
+        assert pairs == found, (given, twist)
+
+
+def test_isomers_with_four_donors():
+    """At a metal with eight d electrons, cis and trans also differ if the input is closer to a tetrahedron."""
+
+    def flattened(degrees):
+        """Two pairs of opposite places with this angle: 109.5 degrees in a tetrahedron, 180 in a square."""
+        s, c = np.sin(np.radians(degrees / 2)), np.cos(np.radians(degrees / 2))
+        return np.array([[s, 0, c], [-s, 0, c], [0, s, -c], [0, -s, -c]])
+
+    opposite, beside = (0, 1), (0, 2)
+    for metal, given, found in (
+        ("Ni", 175, {opposite}),
+        ("Ni", 140, {opposite}),
+        ("Ni", 125, {opposite}),
+        ("Ni", 112, {opposite, beside}),  # almost a tetrahedron
+        ("Ti", 160, {opposite}),
+        ("Ti", 140, {opposite, beside}),
+    ):
+        for degrees in (112, 140, 175):
+            pairs = {p for p in (opposite, beside) if accepted(metal, flattened(given), flattened(degrees), p)}
+            assert pairs == found, (metal, given, degrees)
+
+
+def test_metals_with_eight_d_electrons():
+    """CO, isocyanides and carbenes are neutral ligands, although their Lewis structure has a double bond."""
+    number = {"cisplatin": 8, "DEMCEH": 8, "XIYHIX": 8, "KABKOO": 6, "JOMNUW": 6, "LEYCUN": 0, "KESTOU": 10}
+    for name, electrons in number.items():
+        system, _ = setup(name)
+        assert [system._d_electrons(metal) for metal in system.metals] == [electrons], name
 
 
 @pytest.mark.parametrize("name", ["HEKHUA", "HUJMUU", "JOMNUW"])
@@ -654,6 +731,54 @@ def test_biaryl_in_a_chelate_ring_is_no_axis():
     found = [system.embed(seed, tries=2) for seed in range(8)]
     assert all(x is not None for x in found)
     assert [system.validated(system.tidy(x)) for x in found] == [""] * 8
+    # Its two halves can turn past each other, even if the input is far from flat.
+    ((i, j),) = system.mol.GetSubstructMatches(Chem.MolFromSmarts("[a]-[a]"))
+    ligand, x, axis = Chem.RWMol(system.mol), system.reference, system.reference[j] - system.reference[i]
+    ((metal, donors),) = system.metals.items()
+    for donor in donors:
+        ligand.RemoveBond(metal, donor)
+
+    def twisted(degrees):
+        y = x.copy()
+        for atoms, sign in ((side(ligand, i, j), 0.5), (side(ligand, j, i), -0.5)):
+            turn = Rotation.from_rotvec(np.radians(sign * degrees) * axis / np.linalg.norm(axis))
+            y[atoms] = turn.apply(x[atoms] - x[i]) + x[i]
+        return y
+
+    system = Complex(perceive(system.elements, twisted(36)))
+    assert not system.torsions_held and not system.validated(twisted(-36))
+
+
+def test_metal_holds_ligands_in_an_unusual_form():
+    """Here it is an ester in a chelate ring. RDKit prefers the usual form, so no structure was found."""
+    system, _ = setup("HOBSEA")
+    found = [system.embed(seed, tries=2) for seed in range(4)]
+    assert all(x is not None for x in found)
+    assert [system.validated(system.tidy(x)) for x in found] == [""] * 4
+
+
+def test_axis_of_a_biaryl_ligand():
+    """In a chelate ring of six atoms only four substituents stop it, as in QUINAP, in a larger one also three."""
+
+    def without_methyl(system):
+        """The complex after its last methyl group has become a hydrogen atom."""
+        x, elements = system.reference.copy(), [*system.elements]
+        hydrogens = lambda i: [n for n in system._near(i) if elements[n] == "H"]
+        carbon = max(i for i, e in enumerate(elements) if e == "C" and len(hydrogens(i)) == 3)
+        (ring,) = (n for n in system._near(carbon) if elements[n] != "H")
+        bond, gone = x[carbon] - x[ring], hydrogens(carbon)
+        x[carbon] = x[ring] + 1.08 * bond / np.linalg.norm(bond)
+        elements[carbon] = "H"
+        kept = [i for i in range(len(x)) if i not in gone]
+        return Complex(perceive([elements[i] for i in kept], x[kept]))
+
+    for name, three in (("quinap-model", ""), ("binap-model", "orientation")):
+        system, _ = setup(name)
+        for complex_, mirrored in ((system, "orientation"), (without_methyl(system), three)):
+            assert complex_.validated(complex_.reference * [1, 1, -1]) == mirrored
+            assert bool(complex_.torsions_held) == bool(mirrored)
+            found = [complex_.embed(seed) for seed in range(4)]
+            assert [complex_.validated(complex_.tidy(x)) for x in found] == [""] * 4
 
 
 @pytest.mark.parametrize("bridge, length", [("F", 2.0), ("Cl", 2.35), ("Br", 2.5), ("I", 2.7)])
@@ -668,6 +793,188 @@ def test_halogen_atoms_with_two_neighbours(bridge, length):
     assert system.strain(system.reference) < 1000
     found = [system.reference, *(system.embed(seed) for seed in range(4))]
     assert [system.validated(system.tidy(x)) for x in found] == [""] * 5
+
+
+def test_selenium_with_a_double_bond():
+    """UFF has no type for it, so complexes of selenocyanate and selenophene, for example, were refused."""
+    x = [[0.0, 0.0, 0.0], [1.95, 0.0, 0.0], [3.12, 0.0, 0.0], [4.86, 0.0, 0.0]]
+    x += [[-0.75, 2.12 * np.cos(turn), 2.12 * np.sin(turn)] for turn in np.radians([0, 120, 240])]
+    system = Complex(perceive(["Zn", "N", "C", "Se", "Cl", "Cl", "Cl"], np.array(x), -2))
+    assert system.mol.GetBondBetweenAtoms(2, 3).GetBondType() == Chem.BondType.DOUBLE
+    found = [system.reference, *(system.embed(seed) for seed in range(4))]
+    assert [system.validated(system.tidy(y)) for y in found] == [""] * 5
+    assert np.linalg.norm(system.tidy(system.reference) - system.reference, axis=1).max() < 0.1
+
+
+def test_distorted_input_does_not_exclude_the_regular_arrangement():
+    """One donor is 60 degrees out of the plane. The search discarded square minima of such a complex."""
+    regular, _ = setup("cisplatin")
+    x, elements = regular.reference, regular.elements
+    ((metal, donors),) = regular.metals.items()
+    angle = lambda a, b: np.degrees(np.arccos(np.dot(*(_ / np.linalg.norm(_) for _ in (x[a] - x[metal], x[b] - x[metal])))))
+    moved = next(d for d in donors if elements[d] == "N")
+    opposite = max((d for d in donors if d != moved), key=lambda d: angle(moved, d))
+    beside, other = (d for d in donors if d not in (moved, opposite))
+    axis, atoms = x[beside] - x[metal], side(regular.mol, metal, moved)
+
+    def bent(degrees):
+        z = x.copy()
+        turn = Rotation.from_rotvec(np.radians(degrees) * axis / np.linalg.norm(axis))
+        z[atoms] = turn.apply(x[atoms] - x[metal]) + x[metal]
+        return z
+
+    y = bent(60)
+    distorted = Complex(perceive(elements, y, 0))
+    assert distorted.fixed
+    assert {distorted.validated(bent(degrees)) for degrees in (60, 40, 20, 0, -10, -20, -40, -60, -70)} == {""}
+    for a, b in ((moved, beside), (moved, other)):
+        if elements[a] != elements[b]:  # from cis to trans
+            assert distorted.validated(swapped(regular, x, metal, a, b)) == "coordination"
+            assert distorted.validated(swapped(distorted, y, metal, a, b)) == "coordination"
+
+
+@pytest.mark.parametrize("name", ["LAVSOR", "KESTOU", "LEYCUN", "LIVJUZ", "HUJMUU", "KABKOO"])
+def test_equivalent_numberings_of_the_input_are_valid(name, monkeypatch):
+    """Also with the equal oxygen atoms of a nitrate or a double bond that is not flat."""
+    monkeypatch.setattr(Complex, "usable", lambda self, orders, canonical: orders)  # leaves out the others
+    system = Complex(load_complex(path(name)), new_bonds=False)
+    numberings = Numberings(system, ComplexIdentity(system))
+    x = numberings.canonical(system.reference)
+    copies = [numberings.copy(x, k) for k in range(len(numberings.orders))]
+    assert len(copies) > 1 and {system.validated(y) for y in copies} == {""}
+
+
+def test_numberings_that_make_the_input_invalid_are_left_out(monkeypatch):
+    """RDKit labels a carbon atom with two equal arms, which are not equal any more for this label."""
+    system, identity = setup("JEBXEX")
+    numberings = Numberings(system, identity)
+    x = numberings.canonical(system.reference)
+    copies = [numberings.copy(x, k) for k in range(len(numberings.orders))]
+    assert {system.validated(y) for y in copies} == {""}
+    assert len(numberings.which) == len(numberings.signs) == len(copies)
+    monkeypatch.setattr(Complex, "usable", lambda self, orders, canonical: orders)
+    assert len(Numberings(system, identity).orders) == 2 * len(copies)
+
+
+@pytest.mark.parametrize("name, number", [("LEYCUN", 2), ("LIVJUZ", 1)])
+def test_double_bonds_that_can_turn(name, number):
+    """M-N=PR3 has no E and Z form. In the other complex, the double bond is twisted by 67 degrees."""
+    system, _ = setup(name)
+    bonds = sorted(map(sorted, system.turning))
+    assert len(bonds) == number and not system.torsions_held and not system.ez
+    rotors = {frozenset(q[1:3]): k for k, q in enumerate(system.q)}
+    for bond in bonds:
+        turned = np.eye(len(system.q))[rotors[frozenset(bond)]] * np.radians(100)
+        assert system.validated(system.rotate(system.reference, turned)) in ("", "clash")
+
+
+def test_equal_double_bonds_are_treated_alike():
+    """Only one of the two is twisted beyond the limit. The ligands were not equal any more."""
+    system, _ = setup("KIQDAT")
+    first, second = system.torsions_held
+    off = lambda x: np.degrees(np.arcsin(np.abs(np.sin(system._dihedrals(x, [first, second])))))
+    assert off(system.reference) == pytest.approx([36, 20], abs=1)
+    further = turned(system, system.reference, *first[1:3], -30)
+    assert off(further) == pytest.approx([66, 20], abs=1)
+    for x, held, turning in ((system.reference, 2, 0), (further, 0, 2)):
+        other = Complex(perceive(system.elements, x))
+        assert (len(other.torsions_held), len(other.turning), len(other.ez)) == (held, turning, 0)
+        numberings = Numberings(other, ComplexIdentity(other))
+        y = numberings.canonical(x)
+        copies = [numberings.copy(y, k) for k in range(len(numberings.orders))]
+        assert len(copies) == 16 and {other.validated(z) for z in copies} == {""}
+
+
+def test_double_bond_at_a_straight_donor_has_no_label():
+    """The bend at the nitrogen atom of M-N=CHF is 10 degrees and can turn to the other side."""
+
+    def bent(degrees):
+        turn = np.radians(degrees)
+        along, across = np.array([np.cos(turn), np.sin(turn), 0]), np.array([-np.sin(turn), np.cos(turn), 0])
+        carbon = [1.9, 0, 0] + 1.26 * along
+        x = [[0, 0, 0], [1.9, 0, 0], carbon, carbon + 0.55 * along + 0.95 * across, carbon + 0.68 * along - 1.17 * across]
+        return np.array(x + [[-0.75, 2.12 * np.cos(t), 2.12 * np.sin(t)] for t in np.radians([10, 130, 250])])
+
+    system = Complex(perceive(["Zn", "N", "C", "H", "F", "Cl", "Cl", "Cl"], bent(10), -2))
+    assert system.mol.GetBondBetweenAtoms(1, 2).GetBondType() == Chem.BondType.DOUBLE
+    assert not system.ez and not system.torsions_held
+    assert {system.validated(bent(degrees)) for degrees in (10, 5, -5, -10)} == {""}
+
+
+def test_contacts_are_alike_if_only_the_lewis_structure_tells_their_atoms_apart():
+    """Such as those of the oxygen atoms of a nitrate."""
+    system, _ = setup("LAVSOR")
+    (metal,) = system.metals
+    pairs = {frozenset(pair): p for p, pair in enumerate(zip(system.i.tolist(), system.j.tolist()))}
+    group = next(g for g in system.mol.GetSubstructMatches(Chem.MolFromSmarts("[O;X1]=,-[N,C;X3]=,-[O;X1]")))
+    one, two = (pairs[frozenset((metal, oxygen))] for oxygen in (group[0], group[2]))
+    assert system.rank[group[0]] != system.rank[group[2]]
+    alike = system._alike_pairs(np.arange(len(system.i)) == one)
+    assert alike[one] and alike[two]
+
+
+def test_double_bond_to_phosphorus_can_turn_at_any_angle():
+    """Here its angles are those of a flat double bond, or closer to them than to a right angle."""
+    along, x = np.array([0.6, 0.8, 0]), [np.zeros(3), np.array([1.95, 0, 0])]
+    first, second = np.array([0.8, -0.6, 0]), np.array([0, 0, 1.0])
+    x.append(x[1] + 1.55 * along)
+    x += [
+        x[2] + 0.47 * along + 1.33 * (np.cos(turn) * first + np.sin(turn) * second)
+        for turn in np.radians([0, 125, 235])
+    ]
+    x += [[-0.75, 2.12 * np.cos(turn), 2.12 * np.sin(turn)] for turn in np.radians([10, 130, 250])]
+    system = Complex(perceive(["Zn", "N", "P", "H", "H", "H", "Cl", "Cl", "Cl"], np.array(x), -2))
+    assert system.mol.GetBondBetweenAtoms(1, 2).GetBondType() == Chem.BondType.DOUBLE
+    assert system.turning == {frozenset((1, 2))} and not system.torsions_held
+
+
+def twisting():
+    """KESTOU, its structure with the C=N bond of a donor twisted by any angle, and other elements.
+
+    With the latter the carbon atom has two different groups.
+    """
+    system, _ = setup("KESTOU")
+    ((_, donor, carbon, _),) = quartets = system.torsions_held
+    given = np.degrees(system._dihedrals(system.reference, quartets)[0])
+    atoms = side(system.mol, donor, carbon)
+    axis = system.reference[carbon] - system.reference[donor]
+
+    def twisted(degrees):
+        turn = Rotation.from_rotvec(np.radians(180 + degrees - given) * axis / np.linalg.norm(axis))
+        x = system.reference.copy()
+        x[atoms] = turn.apply(x[atoms] - x[donor]) + x[donor]
+        assert wrap(system._dihedrals(x, quartets)[0] - np.radians(180 + degrees)) == pytest.approx(0, abs=1e-6)
+        return x
+
+    group = next(n for n in system._near(carbon) if n != donor)
+    hydrogen = next(a for a in side(system.mol, carbon, group) if system.elements[a] == "H")
+    elements = [*system.elements]
+    elements[hydrogen] = "F"
+    return system, twisted, elements
+
+
+def test_twisted_double_bond_can_turn_to_either_side():
+    """The input is 34 degrees from flat. Only one of the two directions was valid."""
+    system, twisted, elements = twisting()
+    (angle,) = np.degrees(system.torsions_wanted)
+    given = np.degrees(system._dihedrals(system.reference, system.torsions_held)[0])
+    assert abs(angle) == 180 and 30 < 180 - abs(given) < 40
+    # The two groups at the carbon atom are equal, so no angle makes another isomer.
+    angles = -80, -50, -20, 0, 20, 50, 80
+    assert "orientation" not in {system.validated(twisted(k)) for k in angles}
+    assert not system.orientations(40.0)
+    # The force field does not flatten the input.
+    assert system.strain(system.reference) == pytest.approx(system.strain(system.reference * [1, 1, -1]))
+    # With different groups, there is a limit, and a simulation has to hold the bond as well.
+    for degrees, room, most in ((35, 40, 65), (52, 52, 82)):
+        other = Complex(perceive(elements, twisted(degrees), 0))
+        found = {k: other.validated(twisted(k)) for k in angles}
+        assert found == {k: "orientation" if abs(k) > most else "" for k in angles}
+        x = twisted(2 - degrees)
+        assert ComplexIdentity(other).oriented(x) is x  # the force field does not turn it back
+        ((_, middle, free),) = other.orientations(40.0)
+        assert np.degrees(free) == pytest.approx(room, abs=1)
+        assert abs(np.cos(middle)) == pytest.approx(1)
 
 
 def test_alkoxides_turn_and_symmetric_groups_do_not_count():
@@ -1131,15 +1438,20 @@ def test_optimizations_that_find_nothing_new_end_early():
 
 def test_stopped_optimizations_change_no_result(surface):
     system, identity = setup("KESTOU")
-    options = dict(seed=3, window=2.0, budget=300, workers=3, timeout=60, attempts=20)
-    found = []
-    for relax in (uff_relax, stopped_when_known):
-        surface.setattr(explore, "_relax", relax)
-        found.append(explore.explore(system, identity, dict(method="gfn2"), **options))
-    full, stopped = found
-    low = [[r["energy"] for r in s.minima.rows if r["energy"] < s.minima.floor + 6] for s in found]
-    assert np.allclose(*low) and len(low[0]) > 1 and len(full.minima.rows) > 9
-    assert full.high.rows == [] and "high" not in full.lost
+    options = dict(window=2.0, budget=300, workers=3, timeout=60, attempts=20)
+    for seed in range(3, 12):  # until a search has several low minima
+        found = []
+        for relax in (uff_relax, stopped_when_known):
+            surface.setattr(explore, "_relax", relax)
+            found.append(explore.explore(system, identity, dict(method="gfn2"), seed=seed, **options))
+        full, stopped = found
+        low = [[r["energy"] for r in s.minima.rows if r["energy"] < s.minima.floor + 6] for s in found]
+        assert np.allclose(*low) and len(full.minima.rows) > 9
+        assert full.high.rows == [] and "high" not in full.lost
+        if len(low[0]) > 2 and stopped.high.rows:
+            break
+    else:
+        raise AssertionError("No search has several low minima")
     assert stopped.lost["high"] >= len(stopped.high.rows) > 0
     assert len(stopped.minima.rows) + len(stopped.high.rows) == len(full.minima.rows)
     # A search that comes back to a known minimum counts the visit.
@@ -1194,6 +1506,26 @@ def test_bonds_that_the_input_does_not_have_are_named(monkeypatch):
     assert system.also_bound(x.tolist()) == ["Pt1-O4 2.40"]
     monkeypatch.setattr(system, "accepted", [system.reference, x])
     assert system.also_bound(x) == []
+
+
+def test_contacts_just_beyond_the_limit_are_not_new_if_they_become_a_little_shorter(monkeypatch):
+    """The limit is sharp. The lowest conformer of some complexes was dropped for 0.01 angstrom."""
+    system, _ = setup("HEKHUA")
+    (limit,) = (w for (m, i), w in zip(system.loose, system.within) if i == 3)
+
+    def at(length):
+        x = system.reference.copy()
+        x[3] = x[0] + length * (x[3] - x[0]) / np.linalg.norm(x[3] - x[0])
+        return x
+
+    assert system.also_bound(at(limit + 0.05)) == [] != system.also_bound(at(limit - 0.05))
+    monkeypatch.setattr(system, "accepted", [at(limit + 0.05)])
+    assert system.also_bound(at(limit - 0.05)) == system.also_bound(at(limit - 0.2)) == []
+    assert len(system.also_bound(at(limit - 0.3))) == 1
+    monkeypatch.setattr(system, "accepted", [at(limit + 0.35)])  # too far away to be a contact
+    assert len(system.also_bound(at(limit - 0.05))) == 1
+    monkeypatch.setattr(system, "accepted", [system.reference, at(limit - 0.05), at(limit + 0.05)])
+    assert system.also_bound(at(limit - 0.6)) == []  # a contact of one of them
 
 
 def test_new_bonds_to_a_metal_can_be_excluded(monkeypatch):
@@ -1874,6 +2206,19 @@ def test_conformers_of_a_complex_from_a_file(tmp_path):
     other = turned(system, system.reference, *quartet[1:3], 180)
     write_structures(file, system.elements, [system.reference, other], ["", ""])
     with pytest.raises(ValueError, match="2 is no conformer of structure 1: orientation"):
+        explicit._read(None, file, 0)
+
+
+def test_file_with_a_double_bond_that_can_turn(tmp_path):
+    """It is twisted by 70 degrees in one structure, which all others would take for another isomer."""
+    _, twisted, elements = twisting()
+    file = tmp_path / "all.xyz"
+    for degrees in ((70, 10, 0), (0, 70, 10), (10, 5, 0, 70)):
+        write_structures(file, elements, [twisted(k) for k in degrees], [""] * len(degrees))
+        system, _, conformers = explicit._read(None, file, 0)
+        assert len(conformers) == len(degrees) and not system.torsions_held and len(system.turning) == 1
+    write_structures(file, elements, [twisted(k) for k in (0, 10, 170)], [""] * 3)
+    with pytest.raises(ValueError, match="Structure 3 is no conformer of structure 2: double_bond_stereo"):
         explicit._read(None, file, 0)
 
 

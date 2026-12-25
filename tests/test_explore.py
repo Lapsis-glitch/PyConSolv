@@ -1003,7 +1003,13 @@ def test_a_timeout_ends_what_a_program_has_started(tmp_path):
         backends.launch(command, tmp_path, subprocess.DEVNULL, 1)
     child = Path("/proc") / (tmp_path / "child").read_text().strip()
     deadline = time.monotonic() + 10
-    running = lambda: child.exists() and ") Z " not in (child / "stat").read_text()
+
+    def running():
+        try:
+            return ") Z " not in (child / "stat").read_text()
+        except OSError:  # it has ended
+            return False
+
     while running() and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not running()

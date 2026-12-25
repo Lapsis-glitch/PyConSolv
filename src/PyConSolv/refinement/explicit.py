@@ -788,21 +788,28 @@ def _read(sdf, xyz, charge, new_bonds=True):
     """Molecule, identity rule and conformers of an SDF or, for a metal complex, an XYZ file."""
     if xyz:
         elements, geometries, comments = read_xyz(xyz, every=True)
-        bonds = lasting(elements, geometries)
-        system, conformers = Complex(perceive(elements, geometries[0], charge, bonds), new_bonds), []
-        middle = _middle(system, geometries)
-        if middle:
-            system = Complex(perceive(elements, geometries[middle], charge, bonds), new_bonds)
-        system.accepted = geometries
+        bonds, conformers = lasting(elements, geometries), []
         for i, (x, text) in enumerate(zip(geometries, comments), 1):
             own = re.fullmatch(r"(-?[\d.]+) kcal/mol ([^\s,]+)(, .*)?", text)  # written by the search
             name, energy = (f"{i}-{own[2]}", float(own[1])) if own else (str(i), 0.0)
             conformers.append(dict(id=name, energy=energy, x=x))
-        for c in conformers:
-            issue = system.validated(c["x"])
-            if issue:
-                other = conformers[middle]["id"]
-                raise ValueError(f"Structure {c['id']} is no conformer of structure {other}: {issue}")
+        first = Complex(perceive(elements, geometries[0], charge, bonds), new_bonds)
+
+        def judged_by(k):
+            """The complex with this structure as its input, and what it says about all others."""
+            system = Complex(perceive(elements, geometries[k], charge, bonds), new_bonds) if k else first
+            system.accepted = geometries
+            return system, {i: issue for i, x in enumerate(geometries) if (issue := system.validated(x))}
+
+        middle = _middle(first, geometries)
+        system, issues = judged_by(middle)
+        if issues:
+            # A double bond can turn if the input twists it, so one of these may accept all structures.
+            system = next((other for other, more in map(judged_by, issues) if not more), None)
+        if system is None:
+            k = min(issues)
+            name, other = conformers[k]["id"], conformers[middle]["id"]
+            raise ValueError(f"Structure {name} is no conformer of structure {other}: {issues[k]}")
         return system, ComplexIdentity(system), conformers
     mols = list(Chem.SDMolSupplier(str(sdf), removeHs=False))
     if not mols or any(m is None or not m.GetConformer().Is3D() for m in mols):
