@@ -901,6 +901,90 @@ def test_double_bond_at_a_straight_donor_has_no_label():
     assert {system.validated(bent(degrees)) for degrees in (10, 5, -5, -10)} == {""}
 
 
+def bent_ketimide(degrees):
+    """TiCl3(N=CHF), bent at the nitrogen atom, which also has a double bond to the metal."""
+    turn = np.radians(degrees)
+    along, across = np.array([np.cos(turn), np.sin(turn), 0]), np.array([-np.sin(turn), np.cos(turn), 0])
+    x = [np.zeros(3), np.array([1.7, 0, 0])]
+    x.append(x[1] + 1.28 * along)
+    x += [x[2] + 0.55 * along + 0.95 * across, x[2] + 0.68 * along - 1.17 * across]
+    x += [np.array([-0.7, 2.05 * np.cos(k), 2.05 * np.sin(k)]) for k in np.radians([10, 130, 250])]
+    return ["Ti", "N", "C", "H", "F", "Cl", "Cl", "Cl"], np.array(x), (1, 2)
+
+
+def bent_allene(degrees):
+    """HgCl(CH=C=CHF), bent at the atom between the two double bonds."""
+    first, on, up = np.radians(60), np.radians(60 + degrees), np.array([0, 0, 1])
+    x = [np.zeros(3), np.array([2.07, 0, 0])]
+    on = np.array([np.cos(on), np.sin(on), 0])
+    x.append(x[1] + 1.31 * np.array([np.cos(first), np.sin(first), 0]))
+    x.append(x[2] + 1.31 * on)
+    x += [x[3] + 0.55 * on + 0.94 * up, x[3] + 0.68 * on - 1.16 * up]
+    x += [x[1] + 1.09 * np.array([np.cos(first), -np.sin(first), 0]), np.array([-2.3, 0, 0])]
+    return ["Hg", "C", "C", "C", "H", "F", "H", "Cl"], np.array(x), (1, 2)
+
+
+def turned_phosphorane(degrees):
+    """HgCl(PH2=NH) with the metal at the phosphorus atom."""
+    arms = [np.array([0.5, 0.87 * np.cos(k), 0.87 * np.sin(k)]) for k in np.radians([0, 120, 240])]
+    x, turn = [np.zeros(3), np.array([2.4, 0, 0])], np.radians(degrees)
+    x.append(x[1] + 1.57 * arms[0])
+    first = np.cross(arms[0], [0, 0, 1])
+    first /= np.linalg.norm(first)
+    side = np.cos(turn) * first + np.sin(turn) * np.cross(arms[0], first)
+    x += [x[2] + 0.42 * arms[0] + 0.91 * side, *(x[1] + 1.4 * arm for arm in arms[1:]), np.array([-2.3, 0, 0])]
+    return ["Hg", "P", "N", "H", "H", "H", "Cl"], np.array(x), (1, 2)
+
+
+@pytest.mark.parametrize(
+    "model, given, others",
+    [
+        (bent_ketimide, 25, (35, -25, -35)),
+        (bent_allene, 25, (10, -10, -25)),
+        (turned_phosphorane, 10, (100, 190, 280)),
+    ],
+)
+def test_double_bonds_without_a_cis_and_a_trans_form(model, given, others):
+    """The bend of the first two can turn to any side, and a P=N bond turns freely."""
+    elements, x, (i, j) = model(given)
+    system = Complex(perceive(elements, x))
+    assert system.mol.GetBondBetweenAtoms(i, j).GetBondType() == Chem.BondType.DOUBLE
+    assert not system.torsions_held and not system.ez
+    assert [system.validated(model(degrees)[1]) for degrees in (given, *others)] == [""] * 4
+    if model is bent_ketimide:  # often such a bend is real, so the search must not mix up its two sides
+        assert np.abs(system.fingerprint(x) - system.fingerprint(model(-given)[1])).max() > 1
+
+
+def test_double_bond_of_a_bent_atom_keeps_its_form():
+    """An allene is not that bent. The search must not mix up what could be two isomers."""
+    elements, x, _ = bent_allene(40)
+    system = Complex(perceive(elements, x))
+    assert len(system.torsions_held) == 1 and not system.validated(x)
+    assert system.validated(bent_allene(-40)[1]) == "orientation"
+
+
+def test_equal_ligands_of_which_one_is_straight():
+    """Neither of the two has a cis and a trans form then, or they would not be equal any more."""
+
+    def arm(place, degrees):
+        turn, axis = np.radians(degrees), np.array(place) / np.linalg.norm(place)
+        across = np.cross(axis, [0.1, 0.2, 1.0])
+        across /= np.linalg.norm(across)
+        along, up = np.cos(turn) * axis + np.sin(turn) * across, np.cos(turn) * across - np.sin(turn) * axis
+        carbon = 1.95 * axis + 1.26 * along
+        return [1.95 * axis, carbon, carbon + 0.55 * along + 0.95 * up, carbon + 0.68 * along - 1.17 * up]
+
+    for bends in ((10, 25), (25, 10)):
+        x = [np.zeros(3), *arm([1, 1, 1], bends[0]), *arm([1, -1, -1], bends[1])]
+        x += [1.3 * np.array(place) for place in ([-1, 1, -1], [-1, -1, 1])]
+        system = Complex(perceive(["Zn", *["N", "C", "H", "F"] * 2, "Cl", "Cl"], np.array(x), -2))
+        assert system.kind[1] == system.kind[5] and not system.torsions_held and not system.ez
+        numberings = Numberings(system, ComplexIdentity(system))
+        y = numberings.canonical(np.array(x))
+        copies = [numberings.copy(y, k) for k in range(len(numberings.orders))]
+        assert len(copies) >= 4 and {system.validated(z) for z in copies} == {""}
+
+
 def test_contacts_are_alike_if_only_the_lewis_structure_tells_their_atoms_apart():
     """Such as those of the oxygen atoms of a nitrate."""
     system, _ = setup("LAVSOR")

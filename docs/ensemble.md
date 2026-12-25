@@ -96,7 +96,7 @@ The table lists the share of all known conformers within 3 kcal/mol that the cur
 
 - all bonds to the metal,
 - the arrangement of four or six donors around any other metal, so cis or trans, fac or mer, Λ or Δ. The donors may bend, for example from a square toward a tetrahedron, as long as no two of them change places,
-- the orientation of ligands with a double bond to the metal, such as a syn or anti alkylidene. A bent imido ligand has no such forms, so its bend can turn to any side,
+- the orientation of ligands with a double bond to the metal, such as a syn or anti alkylidene. A bent imido ligand has no such forms, so its bend can turn to any side. The same holds for M=N=C groups and for allenes that are bent by up to 30°,
 - stereocentres. A donor atom is one too if it carries different groups, such as the nitrogen atom of a bound secondary amine or the sulfur atom of a thioether,
 - double bonds, for example of imines, and the axes of biaryls that are too crowded to turn. Double bonds to phosphorus, and those that the input twists by more than 60°, can turn. So can axes in chelate rings of five atoms, and those in rings of six atoms with fewer than four substituents next to the axis.
 

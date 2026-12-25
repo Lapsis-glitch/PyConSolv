@@ -67,6 +67,7 @@ EXPANSION, MISFIT = 0.2, 0.3  # costs of an expanded octet and of a bond that is
 ACROSS = np.array([-0.5, 0.5]) * np.pi
 FLAT_ANGLES = np.array([0.0, 1.0]) * np.pi
 STRAIGHT = 165.0  # degrees, atoms with two neighbours at a larger angle are linear
+CUMULATED = 150.0  # the same between two double bonds of a ligand, as in an allene
 RIGID = 4, 6  # numbers of donors that keep their places, except around these metals:
 LABILE = set(
     "Li Na K Rb Cs Be Mg Ca Sr Ba Sc Y La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu "
@@ -329,11 +330,11 @@ def perceive(elements, x, charge=0, pairs=None):
     for atom in mol.GetAtoms():  # RDKit also labels square and octahedral centres
         if atom.GetChiralTag() not in (Chem.CHI_TETRAHEDRAL_CW, Chem.CHI_TETRAHEDRAL_CCW):
             atom.SetChiralTag(Chem.CHI_UNSPECIFIED)
-    alike, twisted = _equal_bonds(mol), set()
+    alike, unlabelled = _equal_bonds(mol), set()
     for bond in mol.GetBonds():
         ends = bond.GetBeginAtom(), bond.GetEndAtom()
         if any(a.GetIdx() in metals or _turning_donor(a) or _straight(a, x) for a in ends):
-            bond.SetStereo(Chem.BondStereo.STEREONONE)
+            unlabelled.add(alike[bond.GetIdx()])
         elif bond.GetStereo() != Chem.BondStereo.STEREONONE:
             # The label of a twisted bond changes easily. Those of donors are also held as torsions.
             first, last = bond.GetStereoAtoms()
@@ -341,9 +342,9 @@ def perceive(elements, x, charge=0, pairs=None):
             held = not bond.IsInRing() and any(n.GetIdx() in metals for a in ends for n in a.GetNeighbors())
             most = np.radians(TWIST / 2 if held else TWIST)
             if abs(np.cos(rdMolTransforms.GetDihedralRad(conformer, *quartet))) < np.cos(most):
-                twisted.add(alike[bond.GetIdx()])
+                unlabelled.add(alike[bond.GetIdx()])
     for bond in mol.GetBonds():
-        if alike[bond.GetIdx()] in twisted:
+        if alike[bond.GetIdx()] in unlabelled:
             bond.SetStereo(Chem.BondStereo.STEREONONE)
     return mol
 
@@ -368,8 +369,13 @@ def _turning_donor(atom):
 
 
 def _straight(atom, x):
-    near = [n.GetIdx() for n in atom.GetNeighbors()]
-    return len(near) == 2 and _angle(x, near[0], atom.GetIdx(), near[1]) > STRAIGHT
+    """Has this atom two neighbours in line, or almost?"""
+    near = atom.GetNeighbors()
+    if len(near) != 2:
+        return False
+    double = all(bond.GetBondType() == DOUBLE for bond in atom.GetBonds())
+    limit = CUMULATED if double and all(n.GetSymbol() in RULES for n in near) else STRAIGHT
+    return _angle(x, near[0].GetIdx(), atom.GetIdx(), near[1].GetIdx()) > limit
 
 
 def _swinging_donor(atom):
@@ -489,7 +495,7 @@ class Complex(Organic):
         for a in mol.GetAtoms():
             i, sp = a.GetIdx(), a.GetHybridization() == LINEAR
             if len(near[i]) == 2:
-                if _angle(x, near[i][0], i, near[i][1]) > STRAIGHT:
+                if _straight(a, x):
                     a.SetHybridization(LINEAR)
                 elif sp or i in self.metals:
                     a.SetHybridization(FLAT)
@@ -745,6 +751,8 @@ class Complex(Organic):
         self.lengths, self.angles_held, self.torsions_held = {}, [], []
         same = lambda atoms: len({self.rank[a] for a in atoms}) < len(atoms)
         found = []  # torsions, whether half a turn exchanges equivalent atoms, and ideal angles or None
+        alike = _equal_bonds(mol)
+        free = self._free_doubles(alike)
         for metal, donors in self.metals.items():
             multiple = [d for d in donors if mol.GetBondBetweenAtoms(metal, d).GetBondType() != SINGLE]
             for d in donors:
@@ -762,13 +770,11 @@ class Complex(Organic):
                     if first is not None:
                         found.append(((first, metal, d, others[0]), same(others), None))
                 # Double bonds of a donor, for example in imines
-                for bond in mol.GetAtomWithIdx(d).GetBonds():
+                for bond in atom.GetBonds():
                     k = bond.GetOtherAtomIdx(d)
                     ends = [n for n in self._near(k) if n != d]
-                    turning = bond.GetBondType() != DOUBLE or _turning_donor(mol.GetAtomWithIdx(d))
-                    turning |= len(ends) > 2  # at phosphorus, for example in M-N=PR3
-                    linear = LINEAR in (mol.GetAtomWithIdx(a).GetHybridization() for a in (d, k))
-                    if k != metal and ends and not (turning or linear or bond.IsInRing()):
+                    turning = bond.GetBondType() != DOUBLE or alike[bond.GetIdx()] in free
+                    if k != metal and ends and not (turning or bond.IsInRing()):
                         found.append(((metal, d, k, ends[0]), same(ends), FLAT_ANGLES))
         # Axes of crowded biaryls are stereo elements that RDKit does not see. A chelate ring of five atoms
         # keeps them almost flat, and in one of six atoms only four substituents stop them, as in QUINAP.
@@ -779,9 +785,8 @@ class Complex(Organic):
             turning = bond.GetIsAromatic() or bond.IsInRingSize(5) or bond.IsInRingSize(6) and crowded < 4
             if crowded > 2 and not turning and all(len(side) == 2 for side in around):
                 found.append(((around[0][0], i, j, around[1][0]), any(map(same, around)), ACROSS))
-        alike = _equal_bonds(mol)
         self._limit_torsions(found, alike)
-        self.turning = self._turning_doubles(alike)
+        self.turning = self._turning_doubles(alike, free)
 
     def _limit_torsions(self, found, alike):
         """Which torsions are held, and how far they can turn.
@@ -936,22 +941,37 @@ class Complex(Organic):
                 out.append((first, i, j, last))
         return out
 
-    def _turning_doubles(self, alike):
-        """Double bonds that can turn, because they end at phosphorus or because the input is not flat."""
-        held = {frozenset(q[1:3]) for q in self.torsions_held}
-        doubles, turning = {}, set()
+    def _free_doubles(self, alike):
+        """Kinds of double bonds without a cis and a trans form.
+
+        They have a straight end or one that can bend to any side, or they end at phosphorus with three
+        more neighbours, as in M-N=PR3 and M-PR2=NR.
+        """
+        free = set()
         for bond in self.mol.GetBonds():
-            ends, kind = (bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()), alike[bond.GetIdx()]
-            if bond.GetBondType() != DOUBLE or set(ends) & set(self.metals):
-                continue
-            doubles[frozenset(ends)] = kind
+            for a in (bond.GetBeginAtom(), bond.GetEndAtom()):
+                bends = a.GetHybridization() == LINEAR or _turning_donor(a) or _swinging_donor(a)
+                if bond.GetBondType() == DOUBLE and (bends or a.GetDegree() > 3):
+                    free.add(alike[bond.GetIdx()])
+        return free
+
+    def _turning_doubles(self, alike, free):
+        """Double bonds outside rings that can turn, because they are free or because the input is not flat."""
+        held = {frozenset(q[1:3]) for q in self.torsions_held}
+        doubles, turning = {}, set(free)
+        for bond in self.mol.GetBonds():
+            ends = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
             around = [[n for n in self._near(a) if n != b] for a, b in (ends, ends[::-1])]
-            turns = max(map(len, around)) > 2
+            rigid = LINEAR in (a.GetHybridization() for a in (bond.GetBeginAtom(), bond.GetEndAtom()))
+            rigid |= bond.IsInRing() or bool(set(ends) & set(self.metals))
+            if bond.GetBondType() != DOUBLE or rigid or not all(around):
+                continue
+            doubles[frozenset(ends)] = alike[bond.GetIdx()]
             if bond.GetStereo() == Chem.BondStereo.STEREONONE and frozenset(ends) not in held:
-                angles = self._dihedrals(self.reference, [(a, *ends, b) for a in around[0] for b in around[1]])
-                turns |= bool((np.abs(np.cos(angles)) < np.cos(np.radians(TWIST))).any())
-            if turns:
-                turning.add(kind)
+                quartets = [(a, *ends, b) for a in around[0] for b in around[1]]
+                angles = self._dihedrals(self.reference, quartets)
+                if (np.abs(np.cos(angles)) < np.cos(np.radians(TWIST))).any():
+                    turning.add(alike[bond.GetIdx()])
         return {bond for bond, kind in doubles.items() if kind in turning}
 
     def _ideal(self, rotor):
