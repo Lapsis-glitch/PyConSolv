@@ -92,6 +92,8 @@ The table lists the share of all known conformers within 3 kcal/mol that the cur
 | ESEWUU | Au | 8 | 154 | 38% | 60% | 72% | 85% | 88% | 96% |
 | PAWKOQ | Cu | 4 | 160 | 25% | 46% | 58% | 69% | 80% | 91% |
 
+The largest complex so far has 252 atoms. A search with 40,000 evaluations found 72% of its known conformers within 6 kcal/mol. The lowest one was not among them. It lies 1.0 kcal/mol below the best one of this search ([results](m9-results.md#copper-complex-of-a-calixarene)). For such a complex, compare several searches with different values of `--seed`.
+
 **What the search covers.** All ligands are as flexible as organic molecules. They also turn about their bonds to the metal, and chelate rings change their shape. A free donor atom, such as the oxygen atom of an amide, may bind to the metal as well. Labile metals and those with a number of donors other than four or six may rearrange. Labile are alkali and alkaline earth metals, Sc, Y, lanthanides, Cu, Ag, Zn, Cd, Hg, Ga, In, Tl, Sn, Pb and Bi. A few things stay as they are in the input:
 
 - all bonds to the metal,

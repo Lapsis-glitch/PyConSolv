@@ -5,7 +5,7 @@
 The search has been improved since. On the same eight complexes, it now finds 95% of the known conformers on average, compared with 78% for CREST and 72% for the tested version. This is [not a new test](#the-improved-search-on-the-same-complexes), because these complexes showed what to improve.
 
 - **Molybdenum catalyst for olefin metathesis:** the search and the simulation in explicit dichloromethane both work, but neither ranks the conformers correctly. GFN2 is wrong by 8 to 18 kcal/mol and the AMBER force field by 4 to 8. For such a complex, use the conformers as starting structures for density functional theory (DFT).
-- **Copper complex of a calixarene:** its cage stays open in explicit chloroform, as in the PyConSolv paper. GFN2 binds copper to a methoxy group of the cage, which DFT does not confirm.
+- **Copper complex of a calixarene:** its cage stays open in explicit chloroform, as in the PyConSolv paper. GFN2 binds copper to a methoxy group of the cage, which DFT does not confirm. With 252 atoms, one search is not enough to find all conformers.
 - **Parametrization:** many complexes used to stop in MCPB.py or got a wrong topology without a warning. The [problems](#problems-found-on-the-way) found here are corrected or named by the program.
 
 The rules of the comparison were fixed beforehand in the [protocol](m9-protocol.md). [The guide](ensemble.md#metal-complexes) describes how to search a complex and which ones the program accepts.
@@ -118,7 +118,11 @@ The populations also hold only for conformers in which each triflate is bound th
 
 The copper(I) iodide complex of a phenanthroline-bridged calix[8]arene has 252 atoms. In the paper, its cage collapses with CREST, GFN2 and implicit chloroform, but stays open in explicit chloroform, as catalysis requires.
 
-**Search.** With 10,000 evaluations in GFN2 and implicit chloroform, the search finds 28 conformers within 6 kcal/mol. Half of them appeared only in the second half of the budget, and a separate test found one that lies 0.13 kcal/mol below all of them, so the list is not complete. The published structure relaxes to a conformer that GFN2 puts 6.3 kcal/mol above the lowest one. In 25 of the 28, and in all below 3 kcal/mol, copper also binds a methoxy group of the cage (Cu–O 2.3 to 2.5 Å). In the published DFT structure, the shortest of these distances is 2.83 Å. DFT does not confirm this bond. In a model of 46 atoms cut from the lowest conformer, it opens from 2.36 Å in GFN2 to 3.27 Å with PBE0-D3, the method of the paper, and to 3.93 Å with r²SCAN-3c. The cage closes a little around the copper atom as well. In the lowest conformer, opposite rings come as close as 7.1 Å, compared with 8.4 Å in the DFT structure. This may be the collapse that the paper describes. The cage as a whole keeps its size: the radius of gyration of the centres of its eight rings is 5.8 to 6.0 Å, compared with 5.9 Å in the DFT structure. Cages that were squeezed to 5.2 Å with an external force open again when GFN2 optimizes them.
+**Search.** Together, four runs in GFN2 and implicit chloroform found 54 conformers within 6 kcal/mol of the lowest one. The longest run, with 40,000 evaluations, has 39 of them. Two runs of earlier versions, with 10,000 evaluations each, have 24 and 14. The fourth run used `--no-new-bonds` and 20,000 evaluations. It found 8 conformers that no other run has. One of them is the lowest of all, 1.0 kcal/mol below the lowest one of the longest run. For a complex of this size, the list of a single run is, therefore, not complete. The published structure relaxes to a conformer that GFN2 puts 7.4 kcal/mol above the lowest one. The energies of the whole complex have not been compared with DFT.
+
+In 46 of the 54 conformers, copper also binds a methoxy group of the cage (Cu–O 2.3 to 2.5 Å). In the published DFT structure, the shortest of these distances is 2.83 Å. DFT does not confirm this bond. In a model of 46 atoms cut from the lowest conformer of the first run, it opens from 2.36 Å in GFN2 to 3.27 Å with PBE0-D3, the method of the paper, and to 3.93 Å with r²SCAN-3c. In the lowest conformer of all runs, two methoxy groups are close to copper. The shorter distance is 2.51 or 2.60 Å, depending on where the optimization ends. The first one counts as a bond and the second one does not, so the number of such bonds is only approximate.
+
+The cage closes a little around the copper atom as well. In the lowest conformer, opposite rings come as close as 7.3 Å, compared with 8.4 Å in the DFT structure. This may be the collapse that the paper describes. The cage as a whole keeps its size: the radius of gyration of the centres of its eight rings is 5.7 to 6.1 Å, compared with 5.9 Å in the DFT structure. Cages that were squeezed to 5.2 Å with an external force open again when GFN2 optimizes them.
 
 **Explicit chloroform.** In 30 ns with 27 copies, the cage stays open. The radius of gyration of the centres of its eight rings is 6.1 Å on average. After the first nanosecond, it is between 5.5 and 6.5 Å in 99.8% of the frames, also in the copies that started at 5.0 to 5.2 Å. The mean lengths of the Cu–N and Cu–I bonds agree with DFT within 0.03 Å.
 
@@ -193,7 +197,11 @@ The two complexes from the literature are in these folders of `runs/m9/`. Each h
 | `examples/mo-dft` | DFT, GFN2, g-xTB and force-field energies of single structures | |
 | `explicit/mo` | Simulation of 20 ns, seed 701 | `5d308c4` |
 | `explicit/mo-repeat` | Repeat of 30 ns, seed 702 | `25003e3` |
-| `examples/calix` | Calixarene, search | `853bcb8` |
+| `examples/calix` | Calixarene, first search, 10,000 evaluations | `853bcb8` |
+| `examples/calix-2` | Second search, 10,000 evaluations | `fe3e560` |
+| `examples/calix-3` | Longest search, 40,000 evaluations | `511925a` |
+| `examples/calix-no-new-bonds-3` | Search with `--no-new-bonds`, 20,000 evaluations | `511925a` |
+| `examples/calix-pool` | Common list of the conformers of these four searches | |
 | `examples/cu-model` | DFT and GFN2 for the bond between copper and a methoxy group | |
 | `explicit/calix-30` | Simulation of 30 ns. The first 5 ns are also in `explicit/calix` | `5d308c4`, then `9759154` |
 | `parameters/mo`, `parameters/calix` | Topologies and how they were made | |
