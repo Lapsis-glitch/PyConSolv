@@ -360,9 +360,10 @@ def _explore(root, system, identity, info, options):
         record=record,
     )
     if not state.minima.rows:
+        problem = f". The input itself has none ({state.input_problem})" if state.input_problem else ""
         raise RuntimeError(
             f"The search found no valid minimum with {state.relaxations} proposals and "
-            f"{state.evaluations} evaluations"
+            f"{state.evaluations} evaluations{problem}"
         )
     rows = [state.minima.rows[i] for i in state.low()]
     # Two classes can still turn out to be one after one of them has got a lower structure. The limit for

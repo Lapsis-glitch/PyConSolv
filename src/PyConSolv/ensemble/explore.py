@@ -1352,7 +1352,7 @@ class Explorer:
             self.note_change(row)
         if "issue" in row or "x" not in row:
             self.lost["failed"] += 1
-            self.input_problem = row.get("stopped", row.get("issue", "no minimum"))
+            self.input_problem = row.get("stopped", row.get("issue", "not converged"))
             return
         self.input_energy = row["energy"]
         x = self.numberings.canonical(row["x"])

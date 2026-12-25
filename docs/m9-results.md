@@ -2,6 +2,8 @@
 
 **The goal is not met.** On eight transition-metal complexes that were not used in development, PyConSolv finds on average 1.02 times as many conformers within 3 kcal/mol as one default run of CREST 3.1.0 (95% interval 0.66 to 1.57). The lower limit had to reach 1.10. The conformers are minima of the semi-empirical method GFN2-xTB (GFN2) with the implicit solvent model ALPB for dichloromethane. PyConSolv is clearly better for three complexes, about equal for two and clearly worse for three. For one of these, it finds only 4% of the conformers. It uses 25% of the energy evaluations and about half of the CPU time.
 
+The search has been improved since. On the same eight complexes, it now finds 95% of the known conformers on average, compared with 78% for CREST and 72% for the tested version. This is [not a new test](#the-improved-search-on-the-same-complexes), because these complexes showed what to improve.
+
 - **Molybdenum catalyst for olefin metathesis:** the search and the simulation in explicit dichloromethane both work, but neither ranks the conformers correctly. GFN2 is wrong by 8 to 18 kcal/mol and the AMBER force field by 4 to 8. For such a complex, use the conformers as starting structures for density functional theory (DFT).
 - **Copper complex of a calixarene:** its cage stays open in explicit chloroform, as in the PyConSolv paper. GFN2 binds copper to a methoxy group of the cage, which DFT does not confirm.
 - **Parametrization:** many complexes used to stop in MCPB.py or got a wrong topology without a warning. The [problems](#problems-found-on-the-way) found here are corrected or named by the program.
@@ -42,9 +44,33 @@ The causes were looked for after the results were known:
 
 If the other compounds that CREST finds count as missed conformers, the ratio is 1.01 [0.64, 1.59]. After a quarter of the evaluations of CREST, it is 0.98 [0.66, 1.45]. EHAKIH is left out, because CREST refused it twice. The last search, TUXLEE, was finished with a faster filter for unlike structures. The sixth amendment of the protocol describes this. The original search ended two hours after the results had been opened and agrees with the faster one in every digit. The table gives the CPU time of the original search.
 
-The search has been changed since then. It now frees complexes from clashes without UFF, which keeps their hydrogen bonds, pulls C–H bonds to the metal and reuses a Hessian from GFN2 ([guide](ensemble.md#recommended-search)). These eight complexes cannot test the new version, because the changes were made with them in mind.
-
 The values for each complex are in [m9-coverage.csv](m9-coverage.csv).
+
+## The improved search on the same complexes
+
+**This is not a test.** The search was changed after the results above were known, and these complexes showed what to change. The current version has not been compared with CREST on new ones.
+
+It frees complexes from clashes without UFF, which keeps their hydrogen bonds. It also pulls C–H bonds to the metal and reuses a Hessian from GFN2 ([guide](ensemble.md#recommended-search)). All eight searches were repeated with the same budget. For the table, the conformers that CREST and both versions have found were put together, so the shares differ a little from those above.
+
+| Complex | Metal | Conformers | CREST | Tested version | Current version | After a quarter of its budget | Evaluations | CPU time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ESEWUU | Au | 154 | 56% | 91% | 97% | 85% | 40% | 62% |
+| TUXLEE | Cd | 151 | 93% | 4% | 98% | 79% | 40% | 77% |
+| PAWKOQ | Cu | 160 | 46% | 78% | 91% | 69% | 40% | 38% |
+| LAHYUO | Pt | 66 | 92% | 94% | 95% | 88% | 40% | 35% |
+| DATWOM | Pd | 13 | 100% | 62% | 85% | 85% | 10% | 8% |
+| EGEHII | Zn | 13 | 46% | 92% | 92% | 77% | 40% | 41% |
+| SAWGAB | Ni | 7 | 86% | 57% | 100% | 100% | 39% | 44% |
+| IBAFEY | Hg | 4 | 100% | 100% | 100% | 100% | 22% | 21% |
+| Mean | | | 78% | 72% | 95% | 85% | | |
+
+*Conformers are the estimated number of true minima within 3 kcal/mol. The last two columns are the cost of the current version relative to CREST.*
+
+The ratio to CREST is 1.28 [0.97, 1.70], with the same limits for the single ratios as above. After a quarter of the budget, which is at most 10% of the evaluations of CREST, it is 1.15 [0.92, 1.44]. The current version uses 31% of the evaluations and 34% of the CPU time (geometric means).
+
+Even on these complexes, the lower limit stays below 1.10. A search that finds everything would reach 1.33 [1.02, 1.72], because CREST finds at least 86% of the conformers of five complexes. A new test, therefore, needs new complexes, and more flexible ones.
+
+The current version lacks 46 of the conformers that the others have found. Of these, 26 are close relatives of conformers that it has: they differ from one of them by less than 30° in every angle that the search compares. The two that are missing for DATWOM and the one for EGEHII are of this kind.
 
 ## Two complexes from the literature
 
@@ -54,7 +80,7 @@ Both are the examples of the [PyConSolv paper](https://pubs.acs.org/doi/full/10.
 
 Mo(N-2,6-Me₂C₆H₃)(CH-*t*Bu)(IMes)(OTf)₂ has 97 atoms. The paper simulated it for 100 ns in dichloromethane, found the triflates to be the most flexible ligands, and compared the result with CREST. Enhanced sampling, which it names as a possible next step, is what `--explicit` adds.
 
-**Search.** With 12,000 evaluations in GFN2 and implicit dichloromethane, the search finds 44 conformers within 6 kcal/mol, or 41 with a later version of the program. Both runs agree on the lowest energy within 0.01 kcal/mol, but share only 9 of the 19 conformers below 3 kcal/mol, so this budget is too small to find all of them. In 40 of the 44 and in 37 of the 41 conformers, a triflate is bound through two oxygen atoms. In the DFT minimum, both are bound through one, and the literature describes neutral bistriflates of this kind as [five-coordinate](https://doi.org/10.1021/jacs.9b02092). The option `--no-new-bonds` leaves out structures in which GFN2 has made such a bond. With it and the same number of evaluations, the search finds 14 conformers with one bound oxygen atom per triflate instead of four. A repeat with the corrected option (see [below](#problems-found-on-the-way)) finds 14 as well, 12 of them the same.
+**Search.** With 12,000 evaluations in GFN2 and implicit dichloromethane, the search finds 58 conformers within 6 kcal/mol. Two earlier versions listed 44 and 41. The lowest energies of the three runs agree within 0.02 kcal/mol. Of the 24 conformers below 3 kcal/mol that they found together, the current version lists 21 and the earlier ones 11 and 17, so this budget is too small to find all of them. In 55 of the 58 conformers, a triflate is bound through two oxygen atoms. In the DFT minimum, both are bound through one, and the literature describes neutral bistriflates of this kind as [five-coordinate](https://doi.org/10.1021/jacs.9b02092). The option `--no-new-bonds` leaves out structures in which GFN2 has made such a bond. With it and the same number of evaluations, the search finds 14 conformers with one bound oxygen atom per triflate instead of three. Two earlier versions listed 14 as well, and all three agree on the five conformers below 3 kcal/mol.
 
 **GFN2 ranks this catalyst wrongly.** The paper had already found it less suitable here. Four structures were relaxed with DFT and with both fast methods:
 
@@ -123,6 +149,8 @@ The simulation does not tell where the copper iodide prefers to be. In the publi
 - **Long searches that waited.** A filter sorts out unlike structures before they are compared exactly. It was off for complexes with many equivalent atoms. In a search with 280,000 evaluations, the workers, therefore, waited three quarters of the time. The new filter is on for all molecules and gives the same results.
 - **Conformers missing in the output.** The search tells conformers apart by their shape and by their energy (0.5 kcal/mol). When the program wrote its list, it compared only the shapes. If two minima have almost the same heavy atoms, the higher one was, therefore, lost, such as those with another Cu–O bond in the calixarene. The lists of the blind test lack 11 of 420 conformers for this reason, but none for the three complexes for which PyConSolv is clearly worse. Those of the 23 organic molecules lack 67 of 71,112. These comparisons are not corrected, because their code was frozen. The program now lists all conformers.
 - **Interrupted searches.** After Ctrl+C, or when the system had killed a worker for lack of memory, a search waited forever. With large jobs, the process pool of Python 3.10 does so as well. The program now ends its workers itself. The same command continues the search, also with fewer workers, and gives the same result as without interruption.
+- **Contacts under another number.** In some complexes, a C–H bond touches the metal in the input already, so this is not a new bond. The search numbers equivalent atoms anew, but it compared these contacts by the numbers of the atoms. With `--no-new-bonds`, it, therefore, dropped valid conformers of 10 of 19 such complexes from the development file, for one of them also without this option. Contacts are now compared by their kind. A fourth independent review found this. It also found that a search waited forever if it was interrupted while its workers started, and that the tests overlooked 14 of 45 deliberate errors. Now the interrupt waits for the workers, and new tests notice all 14. No result on this page changes.
+- **Starting structures that never passed.** The search checks its random starting structures before it optimizes them. For 24 of 1,205 complexes from the development file, all of them failed, mostly for three reasons. UFF sets the ideal angle at halogens to 180°, and RDKit divides by the sine of this angle. The energy, therefore, exploded at every halide between two metals and at every halogen atom that binds a metal from a carbon atom. The Lewis structure of isocyanide ligands has a C=N double bond, and the search tried to keep its cis or trans form, although these ligands are nearly straight. RDKit twists biaryl ligands in chelate rings as if they were free, and the search took the result for another stereoisomer. With the corrections, 2 of the 1,205 complexes are left, and 98.6% of the random structures pass, compared with 95.6% before. Some searches had ended without any conformer, such as those of an isocyanide complex of platinum and of a zinc dimer with two chloride bridges in water. The searches on this page do not change, because none of their complexes has such a group.
 
 ## Limits
 
@@ -142,6 +170,8 @@ The scripts are in `tools/`, the raw data in `runs/m9/`, which is not part of th
 | CREST | `python tools/m9_compare.py crest runs/m9/held-out JOBS 4` |
 | Searches | `python tools/m9_compare.py search runs/m9/held-out 0.4 JOBS WORKERS` |
 | Scoring | `python tools/m9_compare.py verify runs/m9/held-out WORKERS`, then `python tools/m9_compare.py table runs/m9/held-out docs/m9-coverage.csv` |
+
+The repeated searches of the improved version and the common list of conformers are in `runs/m9/improved`. The search of commit `9018e97` gives the same results.
 
 The two complexes from the literature are in these folders of `runs/m9/`. Each has the files with the settings. The simulations used topologies whose terms at the metal were fitted by hand. To repeat one with a version from `05790d3` on, add `"correct_lengths": false`.
 

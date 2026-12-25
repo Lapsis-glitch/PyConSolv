@@ -315,18 +315,24 @@ def perceive(elements, x, charge=0, pairs=None):
             atom.SetChiralTag(Chem.CHI_UNSPECIFIED)
     for bond in mol.GetBonds():
         ends = bond.GetBeginAtom(), bond.GetEndAtom()
-        if any(a.GetIdx() in metals or _turning_donor(a) for a in ends):
+        if any(a.GetIdx() in metals or _turning_donor(a) or _straight(a, x) for a in ends):
             bond.SetStereo(Chem.BondStereo.STEREONONE)
     return mol
 
 
 def _turning_donor(atom):
-    """Is this the O or S of a carbonyl or thiocarbonyl group that is bound to one metal?
+    """Is this a donor of one metal whose double bond has no fixed E or Z form?
 
-    The metal can move from one lone pair to the other, so the double bond has no fixed E or Z form.
+    At the O or S of a carbonyl or thiocarbonyl group, the metal can move from one lone pair to the
+    other. The C of an isocyanide is nearly straight, and a bend can turn to any side.
     """
     metals = [n for n in atom.GetNeighbors() if n.GetSymbol() not in RULES]
-    return atom.GetSymbol() in ("O", "S", "Se") and atom.GetDegree() == 2 and len(metals) == 1
+    return atom.GetSymbol() in ("C", "O", "S", "Se") and atom.GetDegree() == 2 and len(metals) == 1
+
+
+def _straight(atom, x):
+    near = [n.GetIdx() for n in atom.GetNeighbors()]
+    return len(near) == 2 and _angle(x, near[0], atom.GetIdx(), near[1]) > STRAIGHT
 
 
 def _swinging_donor(atom):
@@ -478,6 +484,13 @@ class Complex(Organic):
             atom.SetAtomicNum(42)
             atom.SetFormalCharge(0)
             atom.SetHybridization(Chem.HybridizationType.SP3D2)
+        # The angle at a halogen atom is 180 degrees in UFF, and RDKit divides by its sine. With several
+        # neighbours, for example two metals, a halogen therefore becomes the element before it. This
+        # has the same electrons, almost the same size and a suitable angle.
+        for atom in self.typed.GetAtoms():
+            if atom.GetSymbol() in HALOGENS and atom.GetDegree() > 1:
+                atom.SetAtomicNum(atom.GetAtomicNum() - 1)
+                atom.SetFormalCharge(atom.GetFormalCharge() - 1)
         self.typed = self.typed.GetMol()
         if not AllChem.UFFHasAllMoleculeParams(self.typed):
             raise ValueError("UFF has no parameters for a ligand of this complex")
@@ -698,6 +711,7 @@ class Complex(Organic):
                 self.angles_held += [(metal, d, k, _angle(x, metal, d, k)) for k in others]
                 atom = mol.GetAtomWithIdx(d)
                 turning = atom.GetHybridization() == LINEAR or _swinging_donor(atom)
+                turning |= atom.GetSymbol() == "C" and _turning_donor(atom)
                 if d in multiple and others and not turning:
                     # Syn and anti refer to another ligand with a multiple bond, if there is one.
                     square = [m for m in multiple if m != d and 60 < _angle(x, m, metal, d) < 130]
@@ -715,12 +729,13 @@ class Complex(Organic):
                     if k != metal and ends and not (turning or linear or bond.IsInRing()):
                         self.torsions_held.append((metal, d, k, ends[0]))
                         fold.append(1 + same(ends))
-        # Axes of crowded biaryls are stereo elements that RDKit does not see.
+        # Axes of crowded biaryls are stereo elements that RDKit does not see. A small ring keeps them flat.
         for i, j in mol.GetSubstructMatches(Chem.MolFromSmarts("[a]-[a]")):
             around = [[n for n in self._near(a) if n != b] for a, b in ((i, j), (j, i))]
             crowded = sum(sum(self.heavy[self._near(n)]) > 2 for side in around for n in side)
-            aromatic = mol.GetBondBetweenAtoms(i, j).GetIsAromatic()
-            if crowded > 2 and not aromatic and all(len(side) == 2 for side in around):
+            bond = mol.GetBondBetweenAtoms(i, j)
+            flat = bond.GetIsAromatic() or bond.IsInRingSize(5) or bond.IsInRingSize(6)
+            if crowded > 2 and not flat and all(len(side) == 2 for side in around):
                 self.torsions_held.append((around[0][0], i, j, around[1][0]))
                 fold.append(1 + any(map(same, around)))
         self.torsions_wanted, self.fold = self._dihedrals(x, self.torsions_held), np.array(fold)
@@ -1206,7 +1221,7 @@ class Complex(Organic):
         return free, bounds
 
     def embed(self, seed, tries=10):
-        """Random structure, or None.
+        """Random structure, or None if twice this number of tries fails.
 
         With an even seed it has the coordination sphere of the input. With an odd one, the ligands
         take new places around metals that can rearrange.
@@ -1218,8 +1233,10 @@ class Complex(Organic):
         params.useRandomCoords = True
         params.embedFragmentsSeparately = False
         params.SetBoundsMat(bounds)
-        for k in range(tries):
+        for k in range(2 * tries):
             params.randomSeed = (int(seed) + 7919 * k) % (2**31 - 1)
+            # RDKit prefers the usual torsions of the free ligands, but a metal can hold others.
+            params.useExpTorsionAnglePrefs = k < tries
             trial = Chem.Mol(free)
             if rdDistGeom.EmbedMolecule(trial, params) < 0:
                 continue

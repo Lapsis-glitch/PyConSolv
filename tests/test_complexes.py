@@ -619,6 +619,57 @@ def test_bent_imido_ligand_has_no_fixed_orientation():
     assert len(seen) > 10 and min(abs(np.exp(1j * np.radians(seen)).mean()), 1) < 0.8
 
 
+def test_isocyanide_ligand_has_no_fixed_form():
+    """Its double bond in the Lewis structure has no E and Z form. A bend can turn to any side."""
+    system, _ = setup("DEMCEH")
+    ((metal, donors),) = system.metals.items()
+    (carbon,) = (d for d in donors if system.elements[d] == "C" and len(system._near(d)) == 2)
+    (nitrogen,) = (n for n in system._near(carbon) if n != metal)
+    (butyl,) = (n for n in system._near(nitrogen) if n != carbon)
+    assert system.mol.GetBondBetweenAtoms(carbon, nitrogen).GetBondType() == Chem.BondType.DOUBLE
+    assert not system.ez and not system.torsions_held
+    assert not any({carbon, nitrogen} & {*q[1:3]} for q in system.q)  # straight
+
+    def bent(x, centre, before, degrees):
+        """Turn what follows the centre of a straight chain about an axis across it."""
+        axis = np.cross(x[centre] - x[before], [0.3, 0.5, 0.8])
+        turn = Rotation.from_rotvec(np.radians(degrees) * axis / np.linalg.norm(axis))
+        y, atoms = x.copy(), side(system.mol, before, centre)
+        y[atoms] = turn.apply(x[atoms] - x[centre]) + x[centre]
+        return y
+
+    for back in (-25, 25):  # to the same side or to the other one
+        y = bent(bent(system.reference, carbon, metal, 25), nitrogen, carbon, back)
+        other = Complex(perceive(system.elements, y))
+        assert not other.ez and not other.torsions_held
+        assert {frozenset((metal, carbon)), frozenset((carbon, nitrogen))} <= {frozenset(q[1:3]) for q in other.q}
+        z = turned(other, y, carbon, nitrogen, 180)
+        assert not other.validated(y) and not other.validated(z)
+        assert np.abs(other.fingerprint(y) - other.fingerprint(z)).max() > 1  # so the search does not mix them up
+
+
+def test_biaryl_in_a_chelate_ring_is_no_axis():
+    """RDKit twists it as in the free ligand. All of these structures were discarded."""
+    system, _ = setup("DEMCEH")
+    found = [system.embed(seed, tries=2) for seed in range(8)]
+    assert all(x is not None for x in found)
+    assert [system.validated(system.tidy(x)) for x in found] == [""] * 8
+
+
+@pytest.mark.parametrize("bridge, length", [("F", 2.0), ("Cl", 2.35), ("Br", 2.5), ("I", 2.7)])
+def test_halogen_atoms_with_two_neighbours(bridge, length):
+    """Their angle is 180 degrees in UFF, for which RDKit divides by zero. No structure was accepted."""
+    a, b = length * np.cos(np.radians(43)), length * np.sin(np.radians(43))
+    x = [[a, 0, 0], [-a, 0, 0], [0, b, 0], [0, -b, 0]]
+    x += [[i * (a + 1.1), 0, j * 1.9] for i in (1, -1) for j in (1, -1)]
+    system = Complex(perceive(["Zn"] * 2 + [bridge] * 2 + ["Cl"] * 4, np.array(x), -2))
+    assert [system.mol.GetAtomWithIdx(i).GetDegree() for i in (2, 3)] == [2, 2]
+    assert [system.mol.GetAtomWithIdx(i).GetSymbol() for i in (2, 3)] == [bridge] * 2
+    assert system.strain(system.reference) < 1000
+    found = [system.reference, *(system.embed(seed) for seed in range(4))]
+    assert [system.validated(system.tidy(x)) for x in found] == [""] * 5
+
+
 def test_alkoxides_turn_and_symmetric_groups_do_not_count():
     system, identity = setup("HUJMUU")
     ((metal, donors),) = system.metals.items()
@@ -825,6 +876,10 @@ def sometimes_changed(job, watch=None):
         x = swapped(system, x, metal, a, b)
         row.update(issue="coordination", energy=row["energy"] - 500, x=x.tolist())
     return row
+
+
+def unconverged(*_, **__):
+    return dict(evaluations=200)
 
 
 @pytest.fixture
@@ -1247,6 +1302,19 @@ def test_an_unfavourable_input_is_reported(surface, tmp_path, capsys):
     assert above >= 20
     text = f"The input relaxes to a structure {above:.1f} kcal/mol above the lowest conformer. Either"
     assert text in capsys.readouterr().out
+
+
+def test_a_search_without_any_result_names_the_problem_of_the_input(surface, tmp_path, capsys):
+    describe = lambda m, o, e: dict(method=m, solvent=o.solvent, executable="")
+    surface.setattr(backends, "describe", describe)
+    surface.setattr(explore, "_input_minimum", unconverged)
+    surface.setattr(explore, "_relax", unconverged)
+    command = ["--xyz", str(path("HEKHUA")), "--refine", "gfn2", "--explore", "300", "--workers", "1"]
+    with pytest.raises(SystemExit) as end:
+        main([*command, "--output", str(tmp_path / "run")])
+    text = capsys.readouterr().err
+    assert end.value.code == 1 and "The search found no valid minimum" in text
+    assert "The input itself has none (not converged)" in text
 
 
 @pytest.mark.parametrize(

@@ -13,7 +13,7 @@ Both parts were compared with CREST 3.1.0 on molecules that were not used in dev
 
 - For [23 flexible organic molecules](docs/m8-results.md), the search found 1.49 times as many low-energy conformers as one default run of CREST (95% interval 1.33–1.67), with 37% of the energy evaluations and about 58% of the CPU time. The lead is largest for long chains. For small molecules with up to six torsions, both programs find nearly everything.
 - After the simulation in explicit water, the ensembles hold 92.5% of the population that it visits. The complete lists of CREST hold 77%. This comparison was added after the planned one, which showed no certain lead (+6.9 points, 95% interval −1.5 to 14.5).
-- For eight [metal complexes](docs/m9-results.md), the search was no better than CREST on average (1.02 times as many conformers, 95% interval 0.66–1.57). It was clearly better for three and clearly worse for three. The page explains why.
+- For eight [metal complexes](docs/m9-results.md), the search was no better than CREST on average (1.02 times as many conformers, 95% interval 0.66–1.57). It was clearly better for three and clearly worse for three. The page explains why. The improved version finds 95% of the conformers of these complexes, compared with 78% for CREST, but it has not been tested on new ones.
 
 Older experiments with flow matching, adaptive promotion and a force-field route are kept as options. The [generator benchmark](docs/m4-benchmark.md) and the [held-out results](docs/m6-results.md) record their trade-offs.
 
