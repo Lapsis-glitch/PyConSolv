@@ -43,6 +43,7 @@ class Internal:
             for n, i in enumerate(near[j])
             for k in near[j][n + 1 :]
         ] + self.contacts
+        spans = list(dict.fromkeys(spans))  # two metals can share two donors
         angles = [
             (i, j, k)
             for j, around in enumerate(near)

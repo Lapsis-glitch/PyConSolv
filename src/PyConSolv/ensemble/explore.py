@@ -67,8 +67,9 @@ LEFT = np.radians(40)  # a start with a torsion that changed by more has relaxed
 # the limit for the ends, searches missed minima that differ by the turn of a methyl group.
 SAME_END = 0.5
 # They also end if they stay too high. After a step that promises to lower the energy by p kcal/mol,
-# it fell by less than this factor times the square root of p in 99% of 4,900 recorded steps. None of
-# the 20 optimizations that this would have ended came down to the parent window.
+# it fell by less than this factor times the square root of p in 99% of 4,900 recorded steps. In a test
+# with six complexes, 369 optimizations that had ended for this reason were continued. 18 of them came
+# down to the window of 3 kcal/mol, all of them to minima that the search had found from other starts.
 DEPTH = 30.0
 # A search that finds nothing more goes on with these limits reduced by the first factor, because
 # some minima lie closer together, but not below the second.
@@ -111,6 +112,7 @@ OPERATORS = {
 MOVED = "move", "copy"
 
 _worker = {}
+STOPS = signal.SIGINT, signal.SIGTERM
 
 
 # Work done in the worker processes ----------------------------------------------------------
@@ -133,7 +135,7 @@ def _start(system, info, timeout, known=None):
         threading.Thread(target=_follow_parent, daemon=True).start()
         # An exception, such as that of the handler from __main__, would only end the present job. The
         # worker would go on, and a pool that ends because another worker has died would wait for it.
-        for number in (signal.SIGINT, signal.SIGTERM):
+        for number in STOPS:
             signal.signal(number, _exit)
     limit_threads()
     os.environ.update(backends.single_thread())  # for libraries that are loaded later
@@ -148,10 +150,40 @@ def _start(system, info, timeout, known=None):
 
 
 @contextmanager
+def _undisturbed():
+    """Let an interrupt wait until the workers have started.
+
+    Its exception would be lost in the middle of a fork, or Python would forget the workers that it has
+    already started and wait for them in the end. Blocking the signals is not enough, because another
+    thread can receive them for this one.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    here, waiting = os.getpid(), []
+
+    def wait(number, _):
+        if os.getpid() != here:  # a new worker that has not called _start yet
+            os._exit(1)
+        waiting.append(number)
+
+    before = {number: signal.signal(number, wait) for number in STOPS}
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+    if waiting:
+        signal.raise_signal(waiting[0])
+
+
+@contextmanager
 def started(workers, *start):
     """A pool of workers that have called _start. All of them end at once if anything goes wrong."""
     pool = ProcessPoolExecutor(workers, initializer=_start, initargs=start)
     try:
+        with _undisturbed():
+            pool.submit(int)  # starts all workers
         yield pool
     except BaseException:
         _end(pool)
@@ -168,14 +200,14 @@ def _end(pool):
     """
     workers, queue, thread = pool._processes, pool._call_queue, pool._executor_manager_thread
     pool.shutdown(wait=False, cancel_futures=True)
-    if thread is None:  # it never had a job
-        return
     queue._reader.close()
+    left = [thread] if thread else list(workers.values())  # no thread if not all workers could start
     for stop in ("terminate", "kill"):  # the first one also ends the programs that a worker has started
         for worker in list(workers.values()):
             getattr(worker, stop)()
-        thread.join(5)
-        if not thread.is_alive():
+        for one in left:
+            one.join(5)
+        if not any(one.is_alive() for one in left):
             return
 
 

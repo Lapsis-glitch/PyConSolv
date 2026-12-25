@@ -9,7 +9,7 @@ import pytest
 
 from PyConSolv.ensemble import Options, backends, explore, surface
 from PyConSolv.ensemble.identity import Identity
-from PyConSolv.ensemble.optimizer import SOFTEST_START, Internal, Model, first_gain, minimize
+from PyConSolv.ensemble.optimizer import SOFTEST_START, Internal, Model, Transfer, first_gain, minimize, pulled
 from PyConSolv.ensemble.search import Organic, load_molecule
 from PyConSolv.sampling.molecule import embed
 
@@ -139,6 +139,60 @@ def test_starting_hessian_improves_steps_and_forecast(monkeypatch):
     assert first_gain(internal, start, energy, gradient, explore._hessian(start)) == pytest.approx(
         loss, rel=0.1
     )
+
+
+def test_a_transferred_hessian_has_the_contacts_of_the_new_structure(monkeypatch):
+    system, x = system_and_start("OCCCCO")
+    x = system.relax(x * BOHR, 5000).x / BOHR
+    y = system.rotate(x * BOHR, np.full(len(system.q), 1.0)) / BOHR
+    internal = Internal(system.mol)
+    monkeypatch.setattr(explore, "_worker", dict(system=system))
+    b = internal.derivatives(x)
+    cartesian = b.T @ explore._hessian(x) @ b
+    ends = np.zeros(len(x))
+    ends[[0, 5]] = 1, -1
+
+    def spring(x):  # between the oxygen atoms
+        v = np.outer(ends, x[0] - x[5]).ravel() / np.linalg.norm(x[0] - x[5])
+        return 0.05 * np.outer(v, v)
+
+    without = Transfer(internal, x, cartesian, lambda x: np.zeros((x.size, x.size)))
+    known = Transfer(internal, x, cartesian + spring(x), spring)
+    assert np.abs(spring(x) - spring(y)).max() > 0.01
+    for z in (x, y):
+        b = internal.derivatives(z)
+        assert np.abs(b.T @ (known(internal, z) - without(internal, z)) @ b - spring(z)).max() < 5e-4
+
+
+def test_whoever_ends_an_optimization_sees_where_it_goes():
+    system, x = system_and_start("OCCOCCO")
+    calls, asked = [], []
+    watch = lambda x, energy, change, target: asked.append((len(calls), x, energy, change, target))
+    y, energy, converged = minimize(Internal(system.mol), force_field(system, calls), x, stop=watch)
+    assert converged is True and len(asked) == len(calls) - 1
+    assert all(target is calls[place] for place, *_, target in asked)  # the next structure
+    energies = [row[2] for row in asked]
+    assert all(b < a + 1e-4 for a, b in zip(energies, energies[1:])) and asked[0][1] is x
+    calls.clear()
+    y, _, answer = minimize(Internal(system.mol), force_field(system, calls), x, stop=lambda *_: "enough")
+    assert answer == "enough" and y is x and len(calls) == 1
+
+
+def test_a_spring_leaves_no_trace():
+    """When it goes, the optimizer continues on the surface alone, and with short steps."""
+    system, x = system_and_start("OCCCCO")
+    x = system.relax(x * BOHR, 5000).x / BOHR
+    internal, surface, asked = Internal(system.mol), force_field(system, []), []
+    apart = np.linalg.norm(x[0] - x[5])
+    simple = np.diag(internal.constants)
+    watch = lambda *place: asked.append(place)
+    pulled(internal, surface, x, simple, atoms=(0, 5), length=apart - 2.0, force=0.02, stop=watch)
+    y, energy, change, target = asked[0]
+    assert np.linalg.norm(y[0] - y[5]) < apart - 0.5
+    assert energy == pytest.approx(surface(y)[0], abs=1e-9)
+    size = np.linalg.norm(internal.difference(internal.values(target), internal.values(y)))
+    slope = (surface(y)[1] * (target - y)).sum()
+    assert 0.05 < size < 0.11 and 1.1 * slope < change < 0.4 * slope < -5e-5
 
 
 def test_optimizer_reports_when_it_runs_out_of_steps():

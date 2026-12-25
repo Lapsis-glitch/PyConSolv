@@ -498,7 +498,7 @@ class Complex(Organic):
         self.touching[metal & light & (self.touching > 0)] = 2.4  # room for agostic contacts
         self._add_bridges()
         given = np.linalg.norm(self.reference[self.i] - self.reference[self.j], axis=1)
-        self.touched = given < 1.15 * self.length  # contacts of the input are not new
+        self.touched = self._alike_pairs(given < 1.15 * self.length)  # contacts of the input are not new
         bound = self.bond & (np.isin(self.i, list(self.metals)) | np.isin(self.j, list(self.metals)))
         self.longest[bound] = np.maximum(self.longest, given + 0.3)[bound]
         self._bound_pairs = self.i[bound], self.j[bound], 0.65 * self.length[bound]
@@ -931,19 +931,29 @@ class Complex(Organic):
         Atom numbers count from one. Contacts of the input do not count, nor do neighbours of a donor,
         which are always close. clear is by how many angstrom these bonds have to be shorter than the
         longest ones that count.
+
+        The input can have such a contact, and equivalent atoms can make it in other conformers. There
+        are new ones only if a structure has more contacts of this kind than the input.
         """
 
         def bound(x, clear=0.0):
-            for (m, i), length in self._bound_too(x, clear) + self._bound_bonds(x, clear):
+            """Metal, atom and length of the contacts of each kind, the shortest one for each carbon atom."""
+            found, kinds = self._bound_too(x, clear) + self._bound_bonds(x, clear), {}
+            for (m, i), length in sorted(found, key=lambda contact: contact[1]):
                 m, i = int(m), int(i)
-                yield (m, i if self.heavy[i] else self._near(i)[0]), m, i, length
+                if not set(self._near(i)) & set(self.metals[m]):
+                    atom = i if self.heavy[i] else self._near(i)[0]
+                    kind = kinds.setdefault((self.rank[m], self.rank[atom]), {})
+                    kind.setdefault((m, atom), (m, i, length))
+            return {kind: list(contacts.values()) for kind, contacts in kinds.items()}
 
-        known = {name for given in self.accepted for name, *_ in bound(given)}
-        return [
-            f"{self.elements[m]}{m + 1}-{self.elements[i]}{i + 1} {length:.2f}"
-            for name, m, i, length in bound(np.asarray(x, dtype=float), clear)
-            if name not in known and not set(self._near(i)) & set(self.metals[m])
-        ]
+        known = {}  # how many contacts of each kind one of the accepted structures has
+        for given in self.accepted:
+            for kind, contacts in bound(given).items():
+                known[kind] = max(known.get(kind, 0), len(contacts))
+        found = bound(np.asarray(x, dtype=float), clear).items()
+        new = sorted(contact for kind, contacts in found for contact in contacts[known.get(kind, 0) :])
+        return [f"{self.elements[m]}{m + 1}-{self.elements[i]}{i + 1} {length:.2f}" for m, i, length in new]
 
     def overbound(self, x, clear=0.0):
         """Has a free donor atom or a C-H bond bound to a metal although this is not wanted?"""
@@ -1067,6 +1077,14 @@ class Complex(Organic):
         """Has a donor fallen into its metal? GFN2-xTB has such holes, and nothing returns from them."""
         i, j, shortest = self._bound_pairs
         return bool((np.linalg.norm(x[i] - x[j], axis=1) < shortest).any())
+
+    def _alike_pairs(self, chosen):
+        """These pairs of atoms and all equivalent ones, because conformers can have other atom numbers."""
+        path = Chem.GetDistanceMatrix(self.mol)[self.i, self.j].astype(int)
+        ranks = np.sort(np.array(self.rank)[np.stack([self.i, self.j], axis=1)], axis=1)
+        kinds = [tuple(kind) for kind in np.column_stack([ranks, path]).tolist()]
+        alike = {kinds[p] for p in np.flatnonzero(chosen & ~self.bond)}
+        return chosen | np.array([kind in alike for kind in kinds])
 
     def _unbonded(self):
         """Atoms next to a donor may come close to its metal, as well as donor atoms and C-H and C-F bonds."""

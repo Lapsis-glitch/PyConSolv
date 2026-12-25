@@ -39,7 +39,7 @@ from PyConSolv.refinement.topology import atom_order, balanced, compared, fittin
 TESTS = Path(__file__).parent
 FILES = TESTS / "Testfiles" / "complexes"
 REFERENCE = TESTS / "TestReference" / "MCPB_setup"
-CHARGES = {"XIYHIX": -1, "HIVCOH": -1}
+CHARGES = {"XIYHIX": -1, "HIVCOH": -1, "GIGKUG": 1}
 NAMES = ["cisplatin", "HUJMUU", "KABKOO", "XIYHIX", "KESTOU", "YESTOJ", "HEKHUA"]
 
 
@@ -238,13 +238,14 @@ def test_gentle_preparation(monkeypatch):
     x = system.reference
     assert not system.crowded(x) and system.parted(x) is x
     assert explore._settle(("copy", x, explore.HELD))[0] is x
-    crowded, solved = 0, 0
+    crowded, solved, valid = 0, 0, 0
     for q in range(len(system.q)):
         for turn in np.radians(range(30, 360, 30)):
             y = system.rotate(x, np.eye(len(system.q))[q] * turn)
             if not system.crowded(y):
                 continue
             crowded += 1
+            valid += system.validated(system.tidy(y)) == ""
             z = system.parted(y)
             if system.crowded(z):  # UFF has to help
                 continue
@@ -252,6 +253,19 @@ def test_gentle_preparation(monkeypatch):
             off = np.abs(wrap(system.angles(z) - system.angles(y)))
             assert np.degrees(off).max() < 12
     assert crowded > 15 and solved > 4  # 9 and 7 of 19 in two versions of RDKit
+    assert valid > 14  # 17 and 16. Without the soft repulsion, UFF tears bonds in 8 of these 19.
+
+
+def test_copies_of_a_minimum_keep_its_bond_lengths(monkeypatch):
+    """Those of UFF are others. This would spoil the starts that UFF relaxes."""
+    system, _ = setup("AQAHUY")
+    monkeypatch.setitem(explore._worker, "system", system)
+    x, shift = system.reference, np.zeros_like(system.reference)
+    metal, donor = next((m, d) for m, donors in system.metals.items() for d in donors if system.elements[d] == "I")
+    shift[donor] = 0.1 * (x[donor] - x[metal]) / np.linalg.norm(x[donor] - x[metal])
+    length = lambda y: np.linalg.norm(y[donor] - y[metal])
+    ends = [length(explore._settle((how, x + shift, explore.FREE))[0]) for how in ("copy", "move")]
+    assert ends == pytest.approx([length(x) + 0.1, length(x)], abs=0.03)
 
 
 def test_hydrogen_atoms_may_come_close_to_a_metal():
@@ -745,7 +759,9 @@ def test_search_starts_with_the_hessian_of_its_input(monkeypatch):
     monkeypatch.setattr(explore, "WORTH", 0.4)
     system, identity = setup("XIYHIX")
     info = dict(method="gfn2", solvent="gas", charge=-1, engine=engine("gfn2"), executable="")
-    store, new = {}, []
+    store, new, given = {}, [], []
+    started = explore.started
+    monkeypatch.setattr(explore, "started", lambda *start: given.append(start[4:]) or started(*start))
 
     def record(tag, meta, calculate):
         if tag not in store:
@@ -756,6 +772,8 @@ def test_search_starts_with_the_hessian_of_its_input(monkeypatch):
     options = dict(seed=3, window=3.0, workers=3, timeout=60, attempts=10, record=record)
     full = explore.explore(system, identity, info, budget=300, **options)
     assert new[:2] == ["explore-input", "explore-hessian"]
+    ((x, hessian),), size = given[-1], 3 * len(system.elements)  # all optimizations begin with it
+    assert np.allclose(x * BOHR, store["explore-input"]["x"]) and hessian.shape == (size, size)
     assert full.evaluations >= 6 * len(system.elements) + store["explore-input"]["evaluations"]
     new.clear()
     again = explore.explore(system, identity, info, budget=300, **options)
@@ -873,6 +891,24 @@ def test_conformers_of_equal_shape_are_all_listed(tmp_path, monkeypatch):
     assert [g["energy"] for g in groups] == [0.0, 0.8] and stage["distinct"] == 2
 
 
+def test_contacts_of_the_input_are_known_by_all_names():
+    """A C-H bond to tungsten in the input. The search numbers equivalent atoms anew, so it can be another one."""
+    for new_bonds in (True, False):
+        system = Complex(load_complex(path("GIGKUG"), 1), new_bonds=new_bonds)
+        numberings = Numberings(system, ComplexIdentity(system))
+        x = numberings.canonical(system.reference)
+        copies = [numberings.copy(x, k) for k in range(len(numberings.orders))]
+        assert len(copies) == 24 and [system.validated(y) for y in copies] == [""] * 24
+        assert not any(system.also_bound(y) for y in copies)
+    # A second bond of the same kind is a new one.
+    ((metal, h), _), = system._bound_bonds(system.reference)
+    x, carbon = system.reference, system._near(h)[0]
+    others = [a for a in range(len(system.rank)) if system.rank[a] == system.rank[carbon] and a != carbon]
+    y, other = x.copy(), next(n for n in system._near(others[0]) if not system.heavy[n])
+    y[other] = x[metal] + 1.9 * (x[other] - x[metal]) / np.linalg.norm(x[other] - x[metal])
+    assert len(system.also_bound(y)) == 1 and system.overbound(y)
+
+
 def test_agostic_bonds_are_named_and_can_be_excluded():
     """GFN2 makes such contacts of 1.8 to 2.0 angstrom that open in DFT."""
     system, identity = setup("AQAHUY")
@@ -925,6 +961,21 @@ def test_a_pull_ends_in_a_narrow_minimum(monkeypatch):
     assert distance(bound) == pytest.approx(place, abs=0.1) and abs(bound["energy"] - usual["energy"]) > 1
 
 
+def test_what_a_pull_finds_is_noticed(surface):
+    system, identity = setup("AQAHUY")
+    surface.setitem(explore._worker, "system", system)
+    pool = SimpleNamespace(map=lambda function, jobs, **_: map(function, jobs))
+    state = explore.Explorer(system, identity, 1, 6.0, pool, lambda tag, meta, calculate: calculate())
+    state.keep(system.strain(system.reference), system.reference, "input")
+    bonds = len(system.agostic(system.reference))
+    assert bonds > 0 and state.pull(100) == {"pull"}
+    assert state.evaluations == 30 * bonds and state.optimizations == bonds
+    found, spent = state.promise["pull"]
+    assert spent == 30 * bonds and found == state.operators["pull"]["found"] > 0
+    state.minima.rows[1:] = []  # as if there were nothing else to pull at
+    assert state.pull(100) == set() and state.evaluations == 30 * bonds
+
+
 def test_search_pulls_bonds_to_the_metal(surface):
     """Each bond of each low minimum once, and what this finds and costs is booked."""
     system, identity = setup("AQAHUY")
@@ -932,9 +983,16 @@ def test_search_pulls_bonds_to_the_metal(surface):
     options.update(operators=["explore", "pull"])
     runs = []
     for workers in (1, 3):
-        tags = []
-        record = lambda tag, meta, calculate: tags.append(tag) or calculate()
+        tags, spent = [], []
+
+        def record(tag, meta, calculate):
+            tags.append(tag)
+            result = calculate()
+            spent.extend(row.get("evaluations", 1) for row in result.get("rows", [result]))
+            return result
+
         state = explore.explore(system, identity, dict(method="gfn2"), workers=workers, record=record, **options)
+        assert state.evaluations == sum(spent)
         runs.append((state, tags))
     state, tags = runs[0]
     assert [r["energy"] for r in state.minima.rows] == [r["energy"] for r in runs[1][0].minima.rows]
@@ -1002,6 +1060,7 @@ def test_optimizations_that_find_nothing_new_end_early():
         (x + 6 * noise, 0.5, -0.1),  # not close enough
         (other, 0.5, -0.1),  # below the minimum it resembles
         (other, 15.0, -0.1),  # may still fall by several kcal/mol
+        (x + noise, -0.3, -0.05),  # has passed the known minimum
     ):
         assert ask(y, energy, change) is None
     assert ask(other, 15.0, -0.01)["stopped"] == "high"

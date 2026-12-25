@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import numpy as np
@@ -463,7 +464,7 @@ def test_pair_model_proposes_each_conformer_once():
     state = explore.Explorer(system, Identity(mol, merge_mirrors=True), 1, 3.0, None, None)
     assert len(state.numberings.orders) == 6
     for seed in range(1, 12):
-        x = system.relax(embed(system.mol, seed, tries=9), 2000).x
+        x = system.relax(embed(system.mol, seed, tries=50), 2000).x
         x, energy = state.numberings.canonical(x), -100.0 + 0.2 * seed
         state.learn(x, energy)
         state.keep(energy, x, "kick")
@@ -682,6 +683,7 @@ def test_no_minimum_hides_another_one(smiles):
 )
 def test_ring_moves_keep_bonds_and_stereocentres(smiles, moves):
     mol, system, x = embedded(smiles)
+    x = system.relax(x, 5000).x  # as in a search. Others can have angles of nearly 180 degrees.
     bonds = np.array([(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()])
     near = {a.GetIdx(): [n.GetIdx() for n in a.GetNeighbors()] for a in mol.GetAtoms()}
     centres = np.array([(i, *others[:3]) for i, others in near.items() if len(others) == 4])
@@ -941,6 +943,70 @@ if __name__ == "__main__":
             os.killpg(parent.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+@pytest.mark.parametrize("number, code", [(signal.SIGINT, -signal.SIGINT), (signal.SIGTERM, 143)])
+def test_an_interrupt_while_the_workers_start(number, code):
+    """It has to wait until all of them have started. Python would lose it or forget some workers."""
+    script = """
+import multiprocessing.process, os, signal, sys
+from PyConSolv.ensemble import Options
+from PyConSolv.ensemble.__main__ import _terminate
+from PyConSolv.ensemble.explore import started
+from PyConSolv.ensemble.search import load_molecule
+begin, count = multiprocessing.process.BaseProcess.start, []
+def start(process):
+    begin(process)
+    count.append(process)
+    if len(count) == 2:
+        os.kill(os.getpid(), int(sys.argv[1]))
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, _terminate)
+    mol = load_molecule(Options(smiles="OCCO"))
+    multiprocessing.process.BaseProcess.start = start
+    with started(3, mol, {}, 1) as pool:
+        pool.submit(abs, 1).result()
+"""
+    command = [sys.executable, "-c", script, str(int(number))]
+    parent = subprocess.Popen(command, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        assert parent.wait(timeout=30) == code
+        with pytest.raises(ProcessLookupError):  # nobody is left in its group
+            os.killpg(parent.pid, 0)
+    finally:
+        if parent.poll() is None:
+            os.killpg(parent.pid, signal.SIGKILL)
+
+
+def test_workers_end_at_a_signal():
+    """Also in a pool that another thread has started, which cannot change the handlers of its process."""
+    mol, seen = load_molecule(Options(smiles="OCCO")), []
+
+    def look():
+        with explore.started(1, mol, {}, 1) as pool:
+            seen.append(list(pool.map(signal.getsignal, explore.STOPS)))
+
+    before = [signal.getsignal(number) for number in explore.STOPS]
+    look()
+    thread = threading.Thread(target=look)
+    thread.start()
+    thread.join(30)
+    assert seen == [[explore._exit] * 2] * 2
+    assert [signal.getsignal(number) for number in explore.STOPS] == before
+
+
+@pytest.mark.skipif(not Path("/proc/self").exists(), reason="needs /proc")
+def test_a_timeout_ends_what_a_program_has_started(tmp_path):
+    command = ["sh", "-c", "sleep 60 & echo $! > child; wait"]
+    with pytest.raises(subprocess.TimeoutExpired):
+        backends.launch(command, tmp_path, subprocess.DEVNULL, 1)
+    child = Path("/proc") / (tmp_path / "child").read_text().strip()
+    deadline = time.monotonic() + 10
+    running = lambda: child.exists() and ") Z " not in (child / "stat").read_text()
+    while running() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not running()
 
 
 @pytest.mark.skipif(not Path("/proc/self").exists(), reason="needs /proc")
