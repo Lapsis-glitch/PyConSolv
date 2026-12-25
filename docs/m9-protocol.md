@@ -86,3 +86,34 @@ d424a2b73a0936df  tools/m8_crest.py
 The code with these sums is commit 5d308c4. All searches and all CREST runs of this comparison use it. Two options that came later, `--dft-cores` and `--no-dft-frequencies`, changed `__main__.py`, `backends.py` and `workflow.py` in `src/PyConSolv/ensemble`. They only concern the ORCA stage, which this comparison does not use. Later, `workflow.py` was also changed to accept g-xTB for complexes, and all searches of this comparison use GFN2. Complexes with more than 80 atoms now get more force-field steps for each start and fewer starts (`search.py`, `complexes.py` and `explore.py`). Those of this comparison are smaller, so their searches stay the same. The output now also names bonds to a metal that the input does not have (`complexes.py`, `workflow.py`, `__main__.py`), and the new option `--no-new-bonds` drops such structures (also `explore.py`). Without this option, three searches gave the same records as before, number by number. The same holds for a faster filter in `identity.py`, which sorts out unlike structures before they are compared. It saves time in long searches of complexes with many equivalent atoms.
 
 Python 3.10.13, NumPy 1.26.0, SciPy 1.15.1, RDKit 2024.9.1, tblite 0.8.0, xTB 6.7.1 (SHA-256 of the executable `debf27a9e0fa4bfb5ca75aafe4b90d8211f08ec2f4a482f375a4987212eaa12a`), each process with one numerical thread.
+
+## Third example: methylcobalamin
+
+*Written on 25 December 2026, before the first search, parametrization or simulation of this complex.*
+
+Methylcobalamin, vitamin B₁₂ with a methyl group at cobalt, has 183 atoms. It is the third metal complex of the [PyConSolv paper](https://pubs.acs.org/doi/full/10.1021/acs.jcim.3c00798). In contrast to the other two, it was not used in development. Only its relative vinylcobalamin (YUCCAB) is among the 34,970 complexes with which the rules for the input were checked. This example shows how the program copes with a large, flexible complex in water. It is not a comparison with CREST and says nothing about the goal above.
+
+**Known before the runs.** The search accepts the crystal structure, recognizes its 14 stereocentres at carbon, rejects a structure with any of them inverted, and finds 48 of 48 random starting structures usable. In the crystal, the complex has no hydrogen bond to itself by the definition below.
+
+**Input.** The crystal structure at 100 K from [Randaccio et al.](https://doi.org/10.1021/ic0001199), entry [4321144](https://www.crystallography.net/cod/4321144.html) of the Crystallography Open Database (public domain), without the water of the crystal. Only the hydrogen atoms are relaxed, with GFN2 and ALPB water.
+
+**Program.** Commit `5c924f2` without changes. If an error forces a change, the results before and after it are reported separately.
+
+**Search.** Two searches in GFN2 and ALPB water with seeds 1 and 2, 40,000 evaluations each and the default window of 3 kcal/mol. Questions:
+
+- Do the lowest energies agree within 0.1 kcal/mol?
+- Which share of the conformers that both have found together does each one list, and which share did only its second half find?
+- How far is the conformer of the crystal above the lowest one?
+
+**Parameters.** `pyconsolv` with BP86-D4/def2-SVP and CPCM water, the method of the paper. The terms at cobalt come from the Hessian of a region of 67 atoms (`--independent`, radius 4 Å), which contains the corrin ring, the benzimidazole and the methyl group. The complex itself keeps the geometry of the crystal (`--noopt`).
+
+**Explicit water.** `--explicit` with at least 10 ns and three independent groups of copies, extended if the groups disagree and time allows. The result counts as converged for a torsion if the shares of its wells differ by less than 10 percentage points between any two groups. This is judged for each torsion of the side chains and of the nucleotide loop. Combinations of all torsions are too many to converge.
+
+**Hydrogen bonds.** One counts if a hydrogen atom on nitrogen or oxygen is closer than 2.5 Å to a nitrogen or oxygen atom that does not bind cobalt, with an angle of more than 120° at the hydrogen atom and at least four bonds between the two heavy atoms. The mean number per structure is compared between the conformers of the search, weighted with their Boltzmann factors, and the simulation. The paper reports many of these bonds in implicit solvent and few in explicit water. This is confirmed if the simulation has at most half as many as the search.
+
+**Comparison with experiment.**
+
+- The mean Co–C and Co–N lengths of the simulation should be within 0.03 Å of the crystal structure (1.979 Å to the methyl group, 2.163 Å to the benzimidazole, 1.874 to 1.921 Å to the corrin ring).
+- In solution, NMR spectroscopy indicates a water molecule that is bound to three groups of the nucleotide loop ([Tollinger et al.](https://doi.org/10.1002/(SICI)1522-2675(19991006)82:10%3C1596::AID-HLCA1596%3E3.0.CO;2-K)). In the crystal, a water molecule lies between the NH group of the side chain *f* (2.99 Å), the hydroxy group of the ribose (2.74 Å) and an oxygen atom of the phosphate (3.23 Å). The simulation is analysed for water molecules that are within 3.5 Å of all three groups. Only the abstract of the NMR study was available, so its three groups may be others.
+
+**Known limits.** Cobalt keeps its six bonds, so forms without the bond to the benzimidazole cannot appear. Antechamber makes the methyl group at cobalt about 5° too flat.
