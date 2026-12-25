@@ -63,6 +63,11 @@ RULES = {
 BOUND = 0.45, 0.35, 0.9
 WEAK = 0.25  # the first limit for carbon, and for halogen atoms on carbon, whose contacts come and go
 HALOGENS = "F", "Cl", "Br", "I"
+FIRM = 1.15  # certain bonds between nonmetals are shorter than this multiple of the sum of the radii
+# A flat atom with three neighbours binds a metal only if it is this far above their plane, in degrees.
+# Nitrates fold further than carboxylates.
+ASIDE = {"C": 30.0, "N": 45.0}
+FIVE = "Si", "P", "As"  # these can bind a metal as their fifth neighbour, such as in phosphoranides
 EXPANSION, MISFIT = 0.2, 0.3  # costs of an expanded octet and of a bond that is 0.1 angstrom off
 ACROSS = np.array([-0.5, 0.5]) * np.pi
 FLAT_ANGLES = np.array([0.0, 1.0]) * np.pi
@@ -162,6 +167,12 @@ def connect(elements, x):
     total = radius[:, None] + radius
     excess = distance - total
     close = np.where(metal[:, None] | metal, excess < BOUND[0], distance < 1.25 * total)
+    # Atoms on opposite sides of a small ring come almost as close as bonded ones, for example the
+    # phosphorus atoms of a diphosphinoamine. Clusters of boron do have bonds of this length.
+    plain = np.array([e in RULES and e not in ("H", "B") for e in elements])
+    plain = plain[:, None] & plain
+    firm = plain & (distance < FIRM * total) & (distance > 0)
+    close &= firm | ~(plain & (firm.astype(float) @ firm > 0))
     partners = np.flatnonzero(~hydrogen & ~metal)
     for h in np.flatnonzero(hydrogen):
         if len(partners):
@@ -172,14 +183,31 @@ def connect(elements, x):
     np.fill_diagonal(close, False)
     # The neighbours of a donor are often near the metal as well without being bound to it.
     for m in np.flatnonzero(metal):
+        full = []  # atoms without room for a bond to this metal, such as those of a carboxylate
         for i in np.flatnonzero(close[m] & ~metal):
-            others = np.flatnonzero(close[i] & close[m] & ~metal)
-            if len(others) and excess[m, i] > excess[m, others].min() + BOUND[1]:
-                close[m, i] = close[i, m] = False
-            elif not len(others) and excess[m, i] > WEAK:
-                near = {elements[n] for n in np.flatnonzero(close[i])}
-                if elements[i] == "C" or (elements[i] in HALOGENS and "C" in near):
-                    close[m, i] = close[i, m] = False
+            own = np.flatnonzero(close[i] & ~metal)
+            height = ASIDE.get(elements[i], 0.0)
+            if len(own) == 3 and _beside(x[own] - x[i], x[m] - x[i], height):
+                full.append(i)
+            elif (firm[i, own] | hydrogen[own]).sum() > 3:
+                closer = (close[m, own] & (excess[m, own] < excess[m, i])).any()
+                if closer or elements[i] not in FIVE:
+                    full.append(i)
+        close[m, full] = close[full, m] = False
+        lost = [m]
+        while len(lost):  # without its neighbour, an atom can count as unbound as well
+            lost = []
+            for i in np.flatnonzero(close[m] & ~metal):
+                others = np.flatnonzero(close[i] & close[m] & ~metal)
+                if len(others):
+                    unbound = excess[m, i] > excess[m, others].min() + BOUND[1]
+                else:
+                    organic = "C" in {elements[n] for n in np.flatnonzero(close[i])}
+                    kind = elements[i] == "C" or (elements[i] in HALOGENS and organic)
+                    unbound = kind and excess[m, i] > WEAK
+                if unbound:
+                    lost.append(i)
+            close[m, lost] = close[lost, m] = False
     # Weakly bound ligands: the closest atom of every fragment that has no metal yet
     count, part = connected_components(close)
     for k in range(count):
@@ -191,6 +219,20 @@ def connect(elements, x):
                 m, i = np.flatnonzero(metal)[m], own[i]
                 close[m, i] = close[i, m] = True
     return [(int(i), int(j)) for i, j in zip(*np.nonzero(np.triu(close, 1)))]
+
+
+def _beside(near, metal, height):
+    """Is a metal beside a flat atom with three neighbours, such as the carbon atom of a carboxylate?
+
+    All vectors start at this atom. It has room for a bond only above and below the plane, if the
+    metal is higher than this many degrees.
+    """
+    near = near / np.linalg.norm(near, axis=1)[:, None]
+    if np.linalg.norm(near.sum(axis=0)) > 0.45:  # 0 in a plane, 1 for the angles of a tetrahedron
+        return False
+    normal = np.cross(near[1] - near[0], near[2] - near[0])
+    sine = abs(normal @ metal) / np.linalg.norm(normal) / np.linalg.norm(metal)
+    return sine < np.sin(np.radians(height))
 
 
 def _can_double(elements, near, metal, i):

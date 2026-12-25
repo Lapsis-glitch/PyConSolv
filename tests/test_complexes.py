@@ -39,8 +39,9 @@ from PyConSolv.refinement.topology import atom_order, balanced, compared, fittin
 TESTS = Path(__file__).parent
 FILES = TESTS / "Testfiles" / "complexes"
 REFERENCE = TESTS / "TestReference" / "MCPB_setup"
-CHARGES = {"XIYHIX": -1, "HIVCOH": -1, "GIGKUG": 1}
+CHARGES = {"XIYHIX": -1, "HIVCOH": -1, "GIGKUG": 1, "UWIJAO": 1, "TUTJUN": -1}
 NAMES = ["cisplatin", "HUJMUU", "KABKOO", "XIYHIX", "KESTOU", "YESTOJ", "HEKHUA"]
+CHELATES = ["METLAY", "UWIJAO", "TUTJUN"]  # with a carboxylate, a nitrate and a dithiophosphate
 
 
 def path(name):
@@ -122,6 +123,10 @@ def mercury(smiles, i, j):
         ("XIYHIX", "Nc1cccc[n+]1[Ni-2](Cl)(Cl)Cl"),
         ("KESTOU", "CC(C)=[N+]1NC(N)=[S+][Zn-2]1(N=C=S)N=C=S"),
         ("YESTOJ", "I[Zn-2](I)([n+]1cc[nH]c1)[n+]1cc[nH]c1"),
+        # The atom between two donors is near the metal without being bound to it.
+        ("METLAY", "C#CC1=[O+][Zn-4]2([NH3+])([NH3+])(O1)OC(C#C)=[O+]2"),
+        ("UWIJAO", "O=[N+]1O[Zn-4]([OH2+])([OH2+])([OH2+])([n+]2ccn3c4nccn4c4nccn4c32)O1"),
+        ("TUTJUN", "CCOP1(OCC)=[S+][W-2](=C=O)(=C=O)(=C=O)(=C=O)S1"),
     ],
 )
 def test_bonds_and_charges_come_from_the_geometry(name, smiles):
@@ -184,10 +189,99 @@ def test_long_contact_of_a_halogen_on_carbon_is_no_bond(fluorine, bound):
     assert bonds == [(0, 1), *([(0, 3)] if bound else []), (1, 2), (2, 3)]
 
 
+def chelate(metal, donor, middle, ends, near=2.1, bond=1.27, span=1.09, up=0.0):
+    """Two donors at a metal, the atom between them and what else this atom is bound to."""
+    a, b = np.sqrt(near**2 - span**2), np.sqrt(bond**2 - span**2)
+    ends = [np.array([np.cos(np.radians(k)), 0, np.sin(np.radians(k))]) * 1.5 for k in ends]
+    x = np.array([(0, span, 0), (0, -span, 0), (b, 0, 0), *((b, 0, 0) + end for end in ends)])
+    folded = Rotation.from_euler("y", up, degrees=True).apply(x)  # about the axis through the donors
+    return [metal, donor, donor, middle, *["C"] * len(ends)], np.concatenate([[(-a, 0, 0)], folded])
+
+
+@pytest.mark.parametrize(
+    "atoms, bound",
+    [
+        (chelate("Zn", "O", "C", [0], near=2.0), {1, 2}),  # a carboxylate
+        (chelate("Zn", "O", "C", [0], near=2.0, up=30), {1, 2}),  # the metal is 24 degrees up
+        (chelate("Cd", "O", "N", [0], near=2.2), {1, 2}),  # a nitrate
+        (chelate("Cd", "O", "N", [0], near=2.2, up=50), {1, 2}),  # the metal is 38 degrees up
+        (chelate("Zr", "C", "C", [0], bond=1.4, near=2.35, span=1.2, up=50), {1, 2, 3}),  # an allyl ligand
+        (chelate("Zr", "N", "C", [0], bond=1.33, near=2.2, up=75), {1, 2, 3}),  # bound through all three
+        (chelate("Zr", "N", "N", [0], bond=1.33, near=2.2, up=75), {1, 2, 3}),
+        (chelate("Ni", "S", "P", [55, -55], bond=2.02, near=2.2, span=1.65), {1, 2}),
+    ],
+)
+def test_the_atom_between_two_donors_is_not_bound(atoms, bound):
+    elements, x = atoms
+    assert {j for i, j in connect(elements, x) if i == 0} == bound
+
+
+def test_side_on_ligands_and_clusters_keep_their_bonds():
+    # The nitrogen atom of a hydroxylamide is a pyramid. Only flat atoms have no room at their sides.
+    x = np.array([(-2.07, 0, 0), (0, 0, 0), (-0.64, 1.25, 0), (0.91, -0.15, 1.14), (0.91, -0.15, -1.14)])
+    assert connect(["Ti", "N", "O", "C", "C"], x) == [(0, 1), (0, 2), (1, 2), (1, 3), (1, 4)]
+    # An icosahedron of a metal and a dicarbollide ligand, which binds through a face of five atoms
+    golden = (1 + 5**0.5) / 2
+    x = np.array([np.roll((0, i, j * golden), k) for k in range(3) for i in (1, -1) for j in (1, -1)])
+    x = 0.89 * x[np.argsort(np.linalg.norm(x - x[0], axis=1))]
+    x[0] *= 1.35
+    near = np.linalg.norm(x[1:6] - x[1], axis=1).argsort()[1]
+    elements = ["Fe", *("C" if k in (0, near) else "B" for k in range(11))]
+    assert [j for i, j in connect(elements, x) if i == 0] == [1, 2, 3, 4, 5]
+
+
+def test_atoms_with_four_neighbours_at_a_metal():
+    """Phosphorus and silicon can bind it as the fifth neighbour, but carbon and sulfur cannot."""
+    a, b = np.cos(np.radians(70.5)), np.sin(np.radians(70.5))
+    turns = [(np.cos(k), np.sin(k)) for k in np.radians([0, 120, 240])]
+    around = np.array([(1, 0, 0), *((-a, b * c, b * s) for c, s in turns)])
+
+    def bound(metal, length, middle, ends, distances):
+        """The first neighbour is opposite to the metal, the others are close to it."""
+        ends_x = np.reshape(distances, (-1, 1)) * around
+        x = np.concatenate([[(-length, 0, 0), (-length, 2.1, 0), (0, 0, 0)], ends_x])
+        found = connect([metal, "N", middle, *ends], x)
+        return {j for i, j in found if i == 0} - {1}
+
+    assert bound("Ir", 2.3, "P", "CCCC", 1.85) == {2}  # a phosphoranide
+    assert bound("Fe", 2.3, "Si", "CCCC", 1.9) == {2}
+    assert bound("Ag", 2.5, "S", "COOO", 1.47) == {4, 5, 6}  # nearer than the donors of this sulfonate
+    assert bound("Y", 2.85, "C", "HNHH", [1.09, 1.47, 1.09, 1.09]) == {4}  # a methyl group of an amine
+
+
+def test_atoms_across_a_small_ring_are_not_bound():
+    # The phosphorus atoms of a diphosphinoamine are 2.6 A apart, those of a diphosphane 2.2 A.
+    for length, height, bonds in ((2.6, 1.10, 2), (2.2, 1.30, 3)):
+        x = np.array([(0, length / 2, 0), (0, -length / 2, 0), (height, 0, 0)])
+        assert len(connect(["P", "P", "N"], x)) == bonds
+    # The silicon atom of an amidinato silylene and the carbon atom opposite to it
+    x = np.array([(0, 0, 0), (1.45, 1.09, 0), (1.45, -1.09, 0), (2.28, 0, 0)])
+    assert connect(["Si", "N", "N", "C"], x) == [(0, 1), (0, 2), (1, 3), (2, 3)]
+    # In a cluster of boron, bonds of this length are real.
+    x = np.array([(0, 0.93, 0), (0, -0.93, 0), (1.45, 0, 0)])
+    assert len(connect(["C", "C", "B"], x)) == 3 and len(connect(["B", "B", "B"], x)) == 3
+
+
+@pytest.mark.parametrize(
+    "elements, x",
+    [
+        (["Y", "N", "C", "C"], [(0, 0, 0), (2.26, 0, 0), (2.41, 1.34, 0), (1.70, 2.55, 0)]),
+        (["Y", "N", "C", "S"], [(0, 0, 0), (2.26, 0, 0), (2.32, 1.35, 0), (1.63, 2.93, 0)]),
+    ],
+)
+def test_bonds_do_not_depend_on_the_order_of_the_atoms(elements, x):
+    """An atom loses its contact to the metal together with the neighbour that brings it there."""
+    for order in permutations(range(4)):
+        found = connect([elements[k] for k in order], np.array([x[k] for k in order], dtype=float))
+        assert {frozenset(order[k] for k in pair) for pair in found} == {
+            frozenset(pair) for pair in ((0, 1), (1, 2), (2, 3))
+        }
+
+
 # Structures ----------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("name", [*NAMES, *CHELATES])
 def test_input_and_random_structures_are_valid(name):
     system, identity = setup(name)
     assert system.validated(system.reference) == ""
