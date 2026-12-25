@@ -6,6 +6,7 @@ The search has been improved since. On the same eight complexes, it now finds 95
 
 - **Molybdenum catalyst for olefin metathesis:** the search and the simulation in explicit dichloromethane both work, but neither ranks the conformers correctly. GFN2 is wrong by 8 to 18 kcal/mol and the AMBER force field by 4 to 8. For such a complex, use the conformers as starting structures for density functional theory (DFT).
 - **Copper complex of a calixarene:** its cage stays open in explicit chloroform, as in the PyConSolv paper. GFN2 binds copper to a methoxy group of the cage, which DFT does not confirm. With 252 atoms, one search is not enough to find all conformers.
+- **Methylcobalamin in water:** this complex was not used in development. As in the PyConSolv paper, it has far fewer internal hydrogen bonds in explicit water than in implicit water (2.2 instead of about 5). Two searches with different seeds found no conformer in common, and GFN2 prefers folded conformers, which DFT does not confirm. The populations in explicit water have not converged yet.
 - **Parametrization:** many complexes used to stop in MCPB.py or got a wrong topology without a warning. The [problems](#problems-found-on-the-way) found here are corrected or named by the program.
 
 The rules of the comparison were fixed beforehand in the [protocol](m9-protocol.md). [The guide](ensemble.md#metal-complexes) describes how to search a complex and which ones the program accepts.
@@ -72,9 +73,9 @@ Even on these complexes, the lower limit stays below 1.10. A search that finds e
 
 The current version lacks 46 of the conformers that the others have found. Of these, 26 are close relatives of conformers that it has: they differ from one of them by less than 30° in every angle that the search compares. The two that are missing for DATWOM and the one for EGEHII are of this kind.
 
-## Two complexes from the literature
+## Three complexes from the literature
 
-Both are the examples of the [PyConSolv paper](https://pubs.acs.org/doi/full/10.1021/acs.jcim.3c00798). They were used during development, so they prove nothing about new complexes.
+These are the metal complexes of the [PyConSolv paper](https://pubs.acs.org/doi/full/10.1021/acs.jcim.3c00798). The first two were used during development, so they prove nothing about new complexes. The third one, methylcobalamin, was not.
 
 ### Molybdenum catalyst for olefin metathesis
 
@@ -128,6 +129,45 @@ The cage closes a little around the copper atom as well. In the lowest conformer
 
 The simulation does not tell where the copper iodide prefers to be. In the published structure, it is inside the cage. The nine copies that started from conformers of the search had it there and kept it. In the 18 copies that started from random structures, it was outside at first. One of them took it in within the first 5 ns, and no other one did in the next 25 ns. The populations, therefore, depend on the starts, and the groups of copies have almost no conformer in common. The program reports this as a `group_distance` of 100%.
 
+### Methylcobalamin
+
+Methylcobalamin, vitamin B₁₂ with a methyl group at cobalt, has 183 atoms. It carries six amide side chains and the nucleotide loop, which closes a ring of 19 atoms through cobalt. In the paper, implicit solvent folds the complex with many internal hydrogen bonds, and explicit water does not. The [plan](m9-protocol.md#third-example-methylcobalamin) of this example was published before the first run. Its criteria gave these results:
+
+| Criterion | Result | Met |
+| --- | --- | --- |
+| The lowest energies of two searches agree within 0.1 kcal/mol | They differ by 2.5 kcal/mol | no |
+| In explicit water, the share of each torsion well differs by less than 10 percentage points between any two groups of copies | Up to 47 points after 10 ns | no |
+| In explicit water, the complex has at most half as many internal hydrogen bonds as in the search | 2.2 instead of 5.0 and 4.7 | yes |
+| The mean Co–C and Co–N lengths are within 0.03 Å of the crystal structure | They differ by up to 0.02 Å | yes |
+
+**One search is not enough.** Two searches with 40,000 evaluations each differ only in their seed. They list 145 and 102 conformers within 3 kcal/mol of their lowest one, but none is in both lists. The second search ends 2.5 kcal/mol lower. Of the 105 conformers within 3 kcal/mol of the lowest one of all, the first search lists only 3. The reason is the nucleotide loop. Its energy is only low after the side chains have adapted to its shape, and both searches keep to the first shapes for which this succeeds. In the first search, 89% of the minima have the same shape of the loop, with all torsions within 60°. The best shape of the second search was among its random starting structures, but it never optimized one of them. The program gives two warnings here. It found 34 and 98% of the lists only in the second half of the searches, and the input is far above the lowest conformer. For a complex with such a ring, compare searches with different seeds.
+
+**GFN2 prefers folded conformers.** In both lists, every conformer has at least four internal hydrogen bonds. The conformer of the crystal has none. GFN2 puts it 7.0 and 9.5 kcal/mol above the lowest conformer of the two searches, so they do not list it. DFT does not confirm this. The comparison was not part of the plan:
+
+| Conformer | Hydrogen bonds | GFN2 | DFT |
+| --- | ---: | ---: | ---: |
+| Crystal | 0 | 0 | 0 |
+| Lowest one of the second search | 5 | −9.5 | −1.1 |
+| Lowest one with loop shape 2 | 7 | −7.4 | 0.1 |
+| Lowest one of the first search | 6 | −7.0 | 0.1 |
+| Lowest one with loop shape 4 | 5 | −6.4 | 2.8 |
+| Lowest one with loop shape 5 | 6 | −6.3 | 0.0 |
+| Lowest one with loop shape 6 | 6 | −6.1 | 1.4 |
+
+*Energies in kcal/mol in implicit water, relative to the conformer of the crystal after an optimization with GFN2. The other rows are the lowest GFN2 minima for each of the six best loop shapes in both searches. DFT is r²SCAN-3c with CPCM at the geometries of GFN2.*
+
+Compared with the conformer of the crystal, GFN2 puts these six 6 to 9 kcal/mol too low. Seven more, among them the lowest ones with one, two, three, four and six hydrogen bonds, are 3 to 10 kcal/mol too low. The lists of the searches are, therefore, starting structures for this complex, not a ranking.
+
+**Parameters.** The pipeline made the topology in 43 minutes with 8 processes. Its terms at cobalt come from a region of 67 atoms, so no Hessian of the whole complex was necessary. This run also revealed errors of the program, which are described [below](#problems-found-on-the-way) and corrected. The searches and the simulations used the version before these corrections, which do not affect their results.
+
+**Explicit water.** Three groups of nine copies ran for 10 ns each, the shortest time that the plan allows. The first group started from the lowest conformers that the first search had found after about 70% of its evaluations, and the other two from random structures. On average, the complex has 2.2 internal hydrogen bonds (2.5, 2.1 and 2.2 in the three groups), compared with 5.0 and 4.7 in the two searches. This confirms what the paper reports. The amide side chains account for the difference: they take part in 0.8 of these bonds, compared with 3.0 in both searches. Most of the others are inside the nucleotide loop, where the hydroxy group of the ribose binds the phosphate in 84% of the structures. None of the 247 conformers of the two searches appears in the simulation. Three more simulations, which were not part of the plan, agree: a repeat with another seed and at most 600 K has 2.0 hydrogen bonds, and two ordinary simulations of 20 ns from the crystal structure have 1.9 and 1.6.
+
+The populations have not converged, so this page does not give them. The share of a single well differs between the groups by up to 47 percentage points for a side chain and by up to 41 for the loop. The largest combination of all wells holds 3% of the population. The simulation is being continued to 40 ns. The number of round trips says little here. In the repeat with at most 600 K instead of 900 K, the copies return from the highest temperature four times as often (257 instead of 65 times), but its groups differ even more, by up to 75 points for the loop.
+
+The bonds at cobalt are no independent evidence. The topology contains the lengths of the crystal structure, and the simulation shifts its equilibrium lengths until the mean lengths agree with them. In the two ordinary simulations, which lack this correction, the bond to the benzimidazole is 2.32 Å long instead of 2.16 Å.
+
+**The nucleotide loop in solution.** According to the [NMR study](https://doi.org/10.1002/(SICI)1522-2675(19991006)82:10%3C1596::AID-HLCA1596%3E3.0.CO;2-K), the loop has another shape in solution than in the crystal, and a water molecule is bound to three groups of it. The simulation agrees with the first point: in only 0.2% of the structures are all torsions of the loop within 60° of those in the crystal. It does not show a firmly bound water molecule. In another 5 ns, one is within 3.5 Å of all three groups named in the plan in 7% of the structures (10, 3 and 8% in the three groups of copies) and of at least two of them in 53%. The NH group often binds the phosphate directly instead (48%). Only the abstract of the study was available, so its three groups may be others.
+
 ## Problems found on the way
 
 - **What counts as another compound.** At first, a change of the angle between two donors by more than 40° did. All low conformers of a nickel complex bend by more, although every donor keeps its place. Now a donor has left its place if the bonds to the metal fit the input better after two donors have been exchanged.
@@ -160,6 +200,9 @@ The simulation does not tell where the copper iodide prefers to be. In the publi
 - **Errors in the last corrections.** A fifth independent review found three errors in the corrections of the starting structures and of distorted input. One of them is in commit `511925a` of this repository. That version lets the axis of every biaryl ligand turn if it lies in a chelate ring of six atoms. With four substituents next to it, however, the two forms of such an axis are different compounds, for example in complexes of 1-(2-diphenylphosphino-1-naphthyl)isoquinoline (QUINAP). In small models, GFN2 gives a barrier of 23 kcal/mol for the turn, compared with 10 to 11 kcal/mol for three substituents. Of the 23,169 complexes in the development file that the search accepted at that time, 4 have such an axis with four substituents. For them, the list of that version can contain conformers of the other isomer. The surveys of the search had missed this, because they only covered complexes with up to 70 atoms. The other two errors were corrected before they were published. They concerned cis and trans isomers at nickel(II) if the input is closer to a tetrahedron than to a square, and equal ligands of which the input twists only one beyond the limit. The review also found that the tests overlooked nine deliberate errors in these rules. New tests notice all 41 that were tried. No result on this page changes.
 - **Double bonds without a cis and a trans form.** The search kept the form of some double bonds that have none. These are the bonds of M=N=C groups with a slight bend at the nitrogen atom, those of slightly bent allenes, and P=N bonds at a phosphorus donor. They turn easily, so what looks like the other form is the same compound. Of the same 23,169 complexes, 65 have such a bond. Of their random starting structures, 82% passed before, and 98% pass now. Searches of 12 of them, with up to 70 atoms and 1,000 evaluations each, found 110 conformers within 3 kcal/mol of the most stable one. The version before found 69 of these, the new one 87.
 - **The atom between two donors.** The search refuses ligands that are bound through neighbouring atoms. In carboxylates, nitrates, sulfonates and similar chelates, the atom between the two donors is so close to the metal that the search counted it as bound, too. It, therefore, refused many complexes with these common ligands. An atom now only counts as bound if it has room for another bond. A flat carbon or nitrogen atom with three neighbours has this room above and below its plane, but not at its sides. An atom with four neighbours has none, unless it is a silicon, phosphorus or arsenic atom that is closer to the metal than its neighbours. Atoms on opposite sides of a small ring, such as the phosphorus atoms of a chelating diphosphinoamine, do not count as bonded to each other any more. Of the 34,970 complexes in the development file, the search now accepts 24,372 instead of 23,169, among them all that it accepted before. For 89.1% of the 34,970 complexes, the metal has as many bonds as the database gives for the crystal structure, compared with 86.7% before. Of the random starting structures of 567 newly accepted complexes with up to 130 atoms, 98.4% pass, and one complex has no usable ones. Searches of 24 newly accepted complexes with 31 to 70 atoms, chosen at random, all gave conformers. Of the 118 random complexes that were refused in the test above, 9 are accepted now. The pipeline uses the same rule for bonds that its table of radii misses. It now has the right number of bonds for 87.2% of 32,164 complexes with up to 110 atoms, compared with 86.8% before. The searches on this page do not change.
+- **Amber missing after the DFT.** The pipeline had calculated the parameters of methylcobalamin and then failed at the equilibration, because Amber was not loaded. It had not checked this before the DFT calculations. With Amber loaded, it refused to continue, because the module of Amber changes `AMBERHOME`, which counted as a changed setting. Without the GPU version of Amber, every equilibration failed. The pipeline now names a missing program before the DFT calculations, continues at the equilibration, and uses the CPU version if there is no other. The equilibration of methylcobalamin then took 36 minutes with 8 processes.
+- **Searches that did not end after an error.** If a worker of the search failed, the program printed the error, but its process could stay forever. Two of its threads closed the same connection to the workers at the same time. A lock now prevents this.
+- **Convergence of many torsions.** The simulation compared its groups only by whole combinations of torsion wells. Methylcobalamin has so many combinations that two groups share few of them, even if every single torsion has converged. Two ordinary simulations of 10 ns differ by 96% of the population in this comparison, but only 12 of the 56 torsions differ by more than 10 percentage points. The program now compares the single torsions as well.
 
 ## Limits
 
@@ -183,7 +226,7 @@ The scripts are in `tools/`, the raw data in `runs/m9/`, which is not part of th
 
 The repeated searches of the improved version and the common list of conformers are in `runs/m9/improved`. The search of commit `9018e97` gives the same results. The searches of the 28 complexes with distorted input are in `runs/m9/distorted`, those of the 12 complexes with double bonds that have no cis and no trans form in `runs/m9/turning-bonds`, and those of the 24 complexes with chelates in `runs/m9/chelates`. The calculated barriers of biaryl axes are in `runs/m9/axis-barriers`.
 
-The two complexes from the literature are in these folders of `runs/m9/`. Each has the files with the settings. The simulations used topologies whose terms at the metal were fitted by hand. To repeat one with a version from `05790d3` on, add `"correct_lengths": false`.
+The three complexes from the literature are in these folders of `runs/m9/`. Each has the files with the settings. The simulations of the first two used topologies whose terms at the metal were fitted by hand. To repeat one with a version from `05790d3` on, add `"correct_lengths": false`.
 
 | Folder | Content | Version |
 | --- | --- | --- |
@@ -205,3 +248,12 @@ The two complexes from the literature are in these folders of `runs/m9/`. Each h
 | `examples/cu-model` | DFT and GFN2 for the bond between copper and a methoxy group | |
 | `explicit/calix-30` | Simulation of 30 ns. The first 5 ns are also in `explicit/calix` | `5d308c4`, then `9759154` |
 | `parameters/mo`, `parameters/calix` | Topologies and how they were made | |
+| `examples/mecbl-1` | Methylcobalamin, first search, 40,000 evaluations | `5c924f2` |
+| `examples/mecbl-2` | Second search with another seed | `5c924f2` |
+| `examples/mecbl-pool` | Common list of the conformers of both searches | |
+| `examples/mecbl-dft` | GFN2 and DFT energies of single structures | |
+| `explicit/mecbl-10` | Simulation of 10 ns, seed 701, and its analysis with the conformers of both searches | `5c924f2` |
+| `explicit/mecbl-600K` | Repeat of 10 ns with at most 600 K, seed 702 | `5c924f2` |
+| `explicit/mecbl-water` | 5 ns more with the water molecules at the nucleotide loop | `5c924f2` |
+| `explicit/mecbl-plain` | Ordinary simulations from the crystal structure | |
+| `parameters/mecbl` | Crystal structure, topology and how it was made | `5c924f2`, equilibration `9145ce9` |

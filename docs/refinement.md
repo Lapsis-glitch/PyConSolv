@@ -35,7 +35,7 @@ If the search used ORCA without GFN2, or with `--frames 0`, every state (see bel
 - `largest_group_difference` compares the groups, which started from different structures. It is the largest difference in the population of one state. Extend the run while it is large. In a test with [a molybdenum catalyst](m9-results.md#molybdenum-catalyst-for-olefin-metathesis), it was 18% after 10 ns, and the result differed by 22% from that of another run. After 30 ns, it was 5%, and the two runs differed by 4%.
 - `group_distance` is the population that would have to move to make two groups equal. With hundreds of states, statistical noise makes up a large part of it.
 - `largest_torsion_difference` compares the groups for each torsion on its own. In a molecule with many side chains, every combination of wells is rare, and the groups have few of them in common even after a long run. This number shows whether at least the single torsions have converged. `torsions` lists the wells of each torsion with their mean angles and their shares in all groups together and in each one. The indices under `atoms` start at zero.
-- `round_trips` counts the returns from the hottest to a normal level and should be well above 100.
+- `round_trips` counts the returns from the hottest to a normal level and should be well above 100. A high number alone does not prove convergence. For [methylcobalamin](m9-results.md#methylcobalamin), a lower `hottest` gave four times as many, but the groups did not agree better.
 - `closest_copies` is the smallest distance in Å between two copies, or a lower limit for it above 10 Å. Below 4 Å they touched, and the result should not be used.
 
 To continue a run, repeat the command with a longer time. A finished simulation can also be analysed again, even with a newer version of the program, by repeating the same command. The first 20% of the simulation are not used.
@@ -68,7 +68,7 @@ If the search used `--no-new-bonds`, add `"new_bonds": false`. The atoms of the 
 - **The program corrects bond lengths at the metal.** MCPB.py takes them from the QM geometry. In a simulation, the non-bonded forces between the ligands pull on these bonds, too. In [W(CO)₅(PMe₃)], this made the W–P bond 0.36 Å too short. During the equilibration, the program, therefore, shifts the equilibrium lengths until the mean lengths in solution are those in the topology. `metal_bonds` in `explicit.json` lists the lengths in the topology and in the simulation, and the equilibrium lengths that were used. The program names every bond that still differs by more than 0.1 Å. If you have corrected the equilibrium lengths in a topology yourself, set `"correct_lengths": false` in the JSON file. Angles are not corrected.
 - Equivalent atoms get the mean of their charges. The pipeline fits charges to one conformer, where the three methyl groups of a *tert*-butyl group, for example, can differ by 0.17 e. Donors keep their own charges, because each has its own place at the metal. `charge_change` in `explicit/job.json` is the largest change.
 - Only neutral complexes are supported.
-- [Two examples](m9-results.md#two-complexes-from-the-literature) show what such a simulation gives and where it ends: a molybdenum catalyst and a copper complex of a calixarene with 252 atoms.
+- [Three examples](m9-results.md#three-complexes-from-the-literature) show what such a simulation gives and where it ends: a molybdenum catalyst, a copper complex of a calixarene with 252 atoms, and methylcobalamin in water.
 
 ## Short trajectories from packed boxes
 
