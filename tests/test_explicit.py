@@ -124,11 +124,30 @@ def test_populations_errors_and_matching():
     assert first["groups"] == pytest.approx(share, abs=0.05)
     assert result["largest_group_difference"] == pytest.approx(0.2, abs=0.08)
     assert result["group_distance"] == pytest.approx(result["largest_group_difference"])
+    [torsion] = result["torsions"]  # the two gauche forms are mirror images
+    assert result["largest_torsion_difference"] == pytest.approx(result["largest_group_difference"], abs=1e-4)
+    assert sorted(torsion["shares"]) == pytest.approx([second["population"], first["population"]], abs=1e-4)
+    assert sorted(np.abs(torsion["degrees"])) == pytest.approx([65, 180], abs=1)
     assert first["error"] == pytest.approx(0.1, abs=0.03)  # half the difference of the groups
     assert np.mean(first["blocks"]) == pytest.approx(first["population"], abs=1e-5)
     assert first["conformers"] == ["a", "b"] and second["conformers"] == []
     assert result["covered"] == first["population"]
     assert abs(abs(second["torsions"][0]) - 65) < 1
+
+
+def test_torsions_converge_before_their_combinations():
+    system, identity, x = setup("OCCCCCCCl")
+    rng = np.random.default_rng(4)
+    wells = rng.choice([180, 65, -65], p=[0.6, 0.2, 0.2], size=(3 * 400, len(system.q)))
+    data = np.array([turned(system, x, w) for w in wells]).reshape(3, 200, 2, *x.shape)
+    result = explicit.analyse(system, identity, data)
+    assert len(result["torsions"]) == 5 and len(result["states"]) > 100  # without the hydrogen atom
+    assert result["largest_torsion_difference"] < 0.08 < 0.2 < result["group_distance"]
+    assert [s["x"] is None for s in result["states"]] == [s["population"] < explicit.RARE for s in result["states"]]
+    for row in result["torsions"]:
+        assert sum(row["shares"]) == pytest.approx(1, abs=1e-3)
+        assert np.mean(row["groups"], axis=0) == pytest.approx(row["shares"], abs=1e-3)
+        assert set(np.abs(row["degrees"]).round()) <= {65, 180}
 
 
 def test_unseen_conformers_are_reported():

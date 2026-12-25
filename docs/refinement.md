@@ -28,12 +28,13 @@ You need AmberTools (`antechamber`, `parmchk2`, `tleap`) on `PATH`, OpenMM 8 and
 
 `--frames N` (or `"frames": N`) limits the number of frames that are optimized. This matters for large molecules, whose GFN2 optimizations take minutes. With 0, no frame is optimized.
 
-If the search used ORCA without GFN2, or with `--frames 0`, every state (see below) with at least 0.1% counts as a conformer. If the search had none in this state, the geometry is a typical frame with bonds and angles relaxed.
+If the search used ORCA without GFN2, or with `--frames 0`, every state (see below) with at least 0.1% counts as a conformer. If the search had none in this state, the geometry is a typical frame with bonds and angles relaxed. `explicit.json` lists the rarer states without a geometry.
 
 **Convergence.** Look at these numbers in `explicit.json`. The search repeats them in `summary.json`. They refer to states, which are combinations of torsion wells of the heavy atoms and rings. The wells come from the simulation itself, so two runs can divide the same structures into different states. A well that holds less than 0.5% of a torsion is not resolved and belongs to its neighbour. Symmetry-equivalent and mirror-image combinations count as one.
 
 - `largest_group_difference` compares the groups, which started from different structures. It is the largest difference in the population of one state. Extend the run while it is large. In a test with [a molybdenum catalyst](m9-results.md#molybdenum-catalyst-for-olefin-metathesis), it was 18% after 10 ns, and the result differed by 22% from that of another run. After 30 ns, it was 5%, and the two runs differed by 4%.
 - `group_distance` is the population that would have to move to make two groups equal. With hundreds of states, statistical noise makes up a large part of it.
+- `largest_torsion_difference` compares the groups for each torsion on its own. In a molecule with many side chains, every combination of wells is rare, and the groups have few of them in common even after a long run. This number shows whether at least the single torsions have converged. `torsions` lists the wells of each torsion with their mean angles and their shares in all groups together and in each one. The indices under `atoms` start at zero.
 - `round_trips` counts the returns from the hottest to a normal level and should be well above 100.
 - `closest_copies` is the smallest distance in Å between two copies, or a lower limit for it above 10 Å. Below 4 Å they touched, and the result should not be used.
 

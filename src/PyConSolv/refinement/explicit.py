@@ -71,6 +71,7 @@ LEVELS, UNSCALED = 9, 3  # copies per group and how many of them are not tempere
 GAP = 1.0  # nm between the closest approach of neighbouring copies, more than the cutoff
 STRIDE, FRAMES = 250, 1000  # steps of 4 fs between frames, frames per file
 LEAST = 0.005  # share of a torsion that a well needs
+RARE = 0.001  # less populated states are not listed as conformers
 PORTION = 2**21  # numberings times structures that are compared at once
 ROOM = 40.0  # degrees by which the axis of a crowded biaryl can turn freely
 STRAINED = 0.1  # angstrom by which the mean length of a bond to a metal may differ from the topology
@@ -541,6 +542,32 @@ def _turned_over(system, x, conformers):
     return float(turned.mean())
 
 
+def by_torsion(states, wells, angles, groups):
+    """Shares of the populated wells of each torsion, on average and in every group of copies.
+
+    In a molecule with many side chains, every combination of wells is rare. The groups then have few of
+    them in common even if each torsion on its own is converged.
+    """
+    rows = []
+    for quartet, cuts, fold, place, angle in zip(
+        states.quartets, states.cuts, states.fold.tolist(), wells.T, angles.T
+    ):
+        number = max(1, len(cuts))
+        count = np.array([np.bincount(own, minlength=number) for own in place.reshape(groups, -1)])
+        share = count / count.sum(axis=1, keepdims=True)
+        seen = np.flatnonzero(count.sum(axis=0))
+        middle = [np.angle(np.exp(1j * fold * angle[place == k]).mean()) / fold for k in seen]
+        rows.append(
+            dict(
+                atoms=list(quartet),
+                degrees=np.degrees(middle).round(1).tolist(),
+                shares=share.mean(axis=0)[seen].round(4).tolist(),
+                groups=share[:, seen].round(4).tolist(),
+            )
+        )
+    return rows
+
+
 def analyse(system, identity, x, conformers=(), *, discard=0.2, blocks=5, temperature=298.15):
     """Populations of all states seen in x, with errors and the static conformers in each state.
 
@@ -576,6 +603,7 @@ def analyse(system, identity, x, conformers=(), *, discard=0.2, blocks=5, temper
         for i, (key, good) in enumerate(zip(found, states.visited(turned))):
             members.setdefault(tuple(key.tolist()) if good else None, []).append(i)
 
+    torsions = by_torsion(states, wells, angles, groups)
     rows, label = [], label.ravel()
     for k in np.argsort(-population, kind="stable"):
         inside = np.flatnonzero(label == k)
@@ -589,19 +617,26 @@ def analyse(system, identity, x, conformers=(), *, discard=0.2, blocks=5, temper
                 error=float(error[k]),
                 groups=by_group[:, k].tolist(),
                 blocks=share[:, k].round(6).tolist(),
-                x=flat[inside[typical]].tolist(),
+                # Flexible molecules have tens of thousands of rare states, whose geometries nothing uses.
+                x=flat[inside[typical]].tolist() if population[k] >= RARE else None,
                 conformers=[conformers[i]["id"] for i in found],
                 implicit_weight=float(weight[found].sum()),
             )
         )
     return dict(
         quartets=states.quartets,
+        torsions=torsions,
         states=rows,
         # Conformers whose state never occurred in the simulation.
         unseen=[conformers[i]["id"] for ids in members.values() for i in ids],
         unseen_weight=float(sum(weight[ids].sum() for ids in members.values())),
         covered=float(sum(r["population"] for r in rows if r["conformers"])),
         largest_group_difference=float(np.ptp(by_group, axis=0).max()) if groups > 1 else None,
+        largest_torsion_difference=(
+            float(max((np.ptp(row["groups"], axis=0).max() for row in torsions), default=0))
+            if groups > 1
+            else None
+        ),
         # Population that would have to move to make two groups equal, for the worst pair. With
         # many conformers, statistical noise contributes a large part of it.
         group_distance=(
@@ -612,7 +647,7 @@ def analyse(system, identity, x, conformers=(), *, discard=0.2, blocks=5, temper
     )
 
 
-def typical(system, states, conformers, least=0.001, identity=None):
+def typical(system, states, conformers, least=RARE, identity=None):
     """Populated states as conformers. Used if there is no method to optimize frames with.
 
     The geometry is the lowest known conformer of the state. If there is none, it is a typical frame
@@ -742,7 +777,8 @@ def weigh(
     )
     if spread is not None:
         text += (
-            f", groups differ by up to {100 * spread:.0f}% in one conformer "
+            f", groups differ by up to {100 * spread:.0f}% in one conformer, "
+            f"{100 * result['largest_torsion_difference']:.0f}% in one torsion "
             f"and {100 * result['group_distance']:.0f}% in total"
         )
     if result.get("failed", 0) > 0.01 * result.get("frames", 0):
@@ -767,7 +803,7 @@ def weigh(
     if result["closest_copies"] < 4:
         text += ". Copies touched each other, so treat the result with care"
     keys = "solvent nanoseconds covered round_trips closest_copies".split()
-    keys += ["largest_group_difference", "group_distance"]
+    keys += ["largest_group_difference", "largest_torsion_difference", "group_distance"]
     return dict(method="explicit", text=text, distinct=len(major), **{k: result[k] for k in keys})
 
 
