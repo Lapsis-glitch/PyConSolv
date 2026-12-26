@@ -179,7 +179,7 @@ Only 6 of the 247 conformers of the two searches appear in the simulation with e
 
 The bonds at cobalt are no independent evidence. The topology contains the lengths of the crystal structure, and the simulation shifts its equilibrium lengths until the mean lengths agree with them. In the two ordinary simulations, which lack this correction, the bond to the benzimidazole is 2.32 Å long instead of 2.16 Å.
 
-**The nucleotide loop in solution.** According to the [NMR study](https://doi.org/10.1002/(SICI)1522-2675(19991006)82:10%3C1596::AID-HLCA1596%3E3.0.CO;2-K), the loop has another shape in solution than in the crystal, and a water molecule is bound to three groups of it. The simulation agrees with the first point: in only 0.2% of the structures are all torsions of the loop within 60° of those in the crystal. It does not show a firmly bound water molecule. In 5 ns that followed the first 10 ns, one is within 3.5 Å of all three groups named in the plan in 7% of the structures (10, 3 and 8% in the three groups of copies) and of at least two of them in 53%. The NH group often binds the phosphate directly instead (41%). Only the abstract of the study was available, so its three groups may be others.
+**The nucleotide loop in solution.** According to the [NMR study](https://doi.org/10.1002/(SICI)1522-2675(19991006)82:10%3C1596::AID-HLCA1596%3E3.0.CO;2-K), the loop has another shape in solution than in the crystal, and a water molecule is bound to three groups of it. The simulation agrees with the first point: in only 0.2% of the structures are all torsions of the loop within 60° of those in the crystal. It does not show a firmly bound water molecule. In 5 ns that followed the first 10 ns, one is within 3.5 Å of all three groups named in the plan in 7% of the structures (10, 3 and 8% in the three groups of copies). In 5 ns after the 40 ns, this share is 15% (20, 9 and 17%). One is close to at least two of them in 53 and 64%. The NH group often binds the phosphate directly instead (41%). Only the abstract of the study was available, so its three groups may be others.
 
 ## Problems found on the way
 
@@ -268,6 +268,6 @@ The three complexes from the literature are in these folders of `runs/m9/`. Each
 | `explicit/mecbl-10` | Simulation of 10 ns, seed 701, and its analysis with the conformers of both searches | `5c924f2` |
 | `explicit/mecbl-40` | Continued to 40 ns | `5c924f2` |
 | `explicit/mecbl-600K` | Repeat of 10 ns with at most 600 K, seed 702 | `5c924f2` |
-| `explicit/mecbl-water` | 5 ns more with the water molecules at the nucleotide loop | `5c924f2` |
+| `explicit/mecbl-water` | 5 ns more after 10 and after 40 ns, with the water molecules at the nucleotide loop | `5c924f2` |
 | `explicit/mecbl-plain` | Ordinary simulations from the crystal structure | |
 | `parameters/mecbl` | Crystal structure, topology and how it was made | `5c924f2`, equilibration `9145ce9` |
