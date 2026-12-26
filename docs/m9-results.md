@@ -142,6 +142,10 @@ Methylcobalamin, vitamin B₁₂ with a methyl group at cobalt, has 183 atoms. I
 
 **One search is not enough.** Two searches with 40,000 evaluations each differ only in their seed. They list 145 and 102 conformers within 3 kcal/mol of their lowest one, but none is in both lists. The second search ends 2.5 kcal/mol lower. Of the 105 conformers within 3 kcal/mol of the lowest one of all, the first search lists only 3. The reason is the nucleotide loop. Its energy is only low after the side chains have adapted to its shape, and both searches keep to the first shapes for which this succeeds. In the first search, 89% of the minima have the same shape of the loop, with all torsions within 60°. It also had random starting structures with the best shape of the second search, but never optimized any of them. The program gives two warnings here. It found 34 and 98% of the lists only in the second half of the searches, and the input is far above the lowest conformer. For a complex with such a ring, compare searches with different seeds.
 
+**A new step was tested, but not adopted.** It adapts the side chains to all promising shapes of the loop, not only to the first ones. With it, the same two seeds and the same budget lead to the same lowest conformer, 9.1 kcal/mol below that of the crystal, and the two lists have 81 conformers in common. Of the 339 conformers within 3 kcal/mol of the lowest one that all four searches found together, the searches with this step list 43 and 47%, compared with 1 and 30% without it. However, the second seed ended 0.4 kcal/mol lower without the step. The rules written before this test did not allow that. The step is, therefore, not part of the program, and the planned test with 14 other complexes was not run. Its constants were taken from methylcobalamin, so these numbers say nothing about other complexes.
+
+The lowest conformer of all has the same shape of the loop as the one that both searches with the step reach, but differs from it in three side chains. Of the 25 conformers within 1 kcal/mol of it, these searches list only 3 and 5. Two searches that end at the same conformer are, therefore, no proof that it is the lowest one.
+
 **GFN2 prefers folded conformers.** In both lists, every conformer has at least four internal hydrogen bonds. The conformer of the crystal has none. GFN2 puts it 7.0 and 9.5 kcal/mol above the lowest conformer of the two searches, so they do not list it. DFT does not confirm this. The comparison was not part of the plan:
 
 | Conformer | Hydrogen bonds | GFN2 | DFT |
@@ -264,6 +268,8 @@ The three complexes from the literature are in these folders of `runs/m9/`. Each
 | `examples/mecbl-1` | Methylcobalamin, first search, 40,000 evaluations | `5c924f2` |
 | `examples/mecbl-2` | Second search with another seed | `5c924f2` |
 | `examples/mecbl-pool` | Common list of the conformers of both searches | |
+| `examples/mecbl-adapt-1`, `examples/mecbl-adapt-2` | Both searches again with the step that was not adopted | not published |
+| `development/adapt` | Code of this step as a patch for `89ad7a2`, rules and scripts of its test | |
 | `examples/mecbl-dft` | GFN2 and DFT energies of single structures | |
 | `explicit/mecbl-10` | Simulation of 10 ns, seed 701, and its analysis with the conformers of both searches | `5c924f2` |
 | `explicit/mecbl-40` | Continued to 40 ns | `5c924f2` |
