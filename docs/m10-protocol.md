@@ -183,3 +183,40 @@ With all conformers, the ratio of the trial is 1.67 [1.40, 2.00] for the ten com
 **The earlier comparisons.** In M9, CREST would remove 15 of the 144 conformers of ESEWUU, which have a new bond between gold and nitrogen, and none of the conformers of the other seven complexes. The recount changes the ratio from 1.02 [0.66, 1.57] to 1.01 [0.66, 1.53]. Among the organic molecules of [M8](m8-results.md), CREST would remove none of the conformers of 22 of 23 molecules, of which up to 1,500 each were checked. The exception is F7-6, a molecule with three sulfonic acid groups, where contacts between two sulfur atoms count as bonds. Without this molecule, the ratio of M8 is 1.47 [1.31, 1.65] instead of 1.49 [1.33, 1.67].
 
 **Checksum.** First 16 digits of the SHA-256 sum of the new script: `cf69b26bddfa5fe7  tools/m10_topology.py`. The search and all scripts listed above do not change.
+
+## Second amendment: new runs of CREST without the bond check
+
+*Written on 28 December 2026, before any result of the comparison was read. At this time, CREST had finished all 16 complexes and the search 13, and none was scored. Everything above this line is unchanged.*
+
+**Trial.** CREST ran for the four development complexes of the first amendment without the bond check, once with `--notopo` alone and once with `--notopo` and a list of the metal and its donor atoms. `--notopo` alone switches the bond check off, and with it the check for ligands that have come off. With the list, CREST leaves out all contacts of the listed atoms, still compares all other bonds and still looks for separated ligands.
+
+| Complex | Metal | Default settings | `--notopo` | `--notopo` with the list |
+| --- | --- | ---: | ---: | ---: |
+| ANOBUD | Ni | 60% | 94% | 85% |
+| IJEDUX | Zn | 40% and 61% | 77% | 90% |
+| GEKGOU | Ni | 39% | 0% | 0% |
+| LUPTEV | Zn | 0% | 0% | 82% |
+| **Mean** | | **37%** | **43%** | **64%** |
+
+*Coverage of CREST within 3 kcal/mol, one run each. IJEDUX has two runs with the default settings, which count with their mean. All conformers that at least one of the two programs found are 100%.*
+
+- **`--notopo` alone.** For two of the four complexes, CREST moves on to other compounds. In GEKGOU, all its structures are other compounds, as described above. In IJEDUX, its lowest structure has two other oxygen atoms at zinc and lies 2.5 kcal/mol below the lowest conformer.
+- **With the list.** In LUPTEV, CREST now finds nine of the eleven conformers. In all of them, both nitrogen atoms have a new bond to zinc, so no run with the bond check can keep them. In IJEDUX, it finds no other compounds within 3 kcal/mol. In GEKGOU, all its structures are other compounds again, up to 5.0 kcal/mol below the lowest conformer. The list cannot prevent this, because it also leaves out new bonds between the metal and other atoms.
+- **PyConSolv against these runs.** The searches of the trial found all conformers of the four complexes. Against CREST with the list, their ratio is 1.17 for ANOBUD, 1.11 for IJEDUX, 2.00 for GEKGOU and 1.22 for LUPTEV. Against the default settings, it is 1.68 for ANOBUD, 2.00 and 1.58 for the two runs of IJEDUX, and 2.00 for GEKGOU and LUPTEV.
+- **Cost.** With the list, CREST needs 1.8 times as many evaluations as with its default settings for ANOBUD, 1.1 times for IJEDUX and GEKGOU, and 4.0 times for LUPTEV. In LUPTEV, its lowest energy kept falling, and each time CREST starts another round. The searches were not repeated, and had 23%, 35%, 38% and 10% of the evaluations of these runs.
+
+**Decision.** With the list, CREST finds more conformers on average than with its default settings, and more than with `--notopo` alone. By the rule of the first amendment, CREST, therefore, runs again for the 16 complexes with this setting. Below, these runs are called the control. `tools/m10_control.py` adds the option to the command of the comparison and changes nothing else. The start structures, the program with the fix, the other options, the second attempt after a failure, the judge and the scoring are the same. The searches are not repeated. Of the conformers of a search, those count that it had found within 0.4 times the evaluations of the new CREST run and within its old budget. A complex for which CREST fails twice is left out of the control and named.
+
+**What the results page will say.** The primary endpoint alone decides whether the goal is met, as before. The control has no claim of its own. Its ratio stands next to the primary ratio and the recount wherever the result is given. If the primary endpoint reaches the lower limit of 1.10, but the recount or the control does not, one of these sentences follows the result:
+
+- Recount only: "This is not shown for the conformers that pass the bond check of CREST." The first amendment has fixed this one.
+- Control only: "This is not shown for CREST without its bond check around the metal."
+- Both: "This is not shown for the conformers that pass the bond check of CREST, and not for CREST without its bond check around the metal."
+
+**The lower of both ratios.** Without the bond check, CREST can move on to another compound and then find no conformer at all, as for GEKGOU. The control alone would count this in favour of PyConSolv. Therefore, the mean is also given with the lower one of the two ratios for each complex, that of the comparison and that of the control. This favours CREST, which has two runs per complex here, and PyConSolv only one.
+
+**When the results are read.** The results of the comparison are read as soon as this amendment is published and all 16 complexes are scored. The control ends later. A script starts its runs and scores them, so the results of the comparison cannot influence it. If the primary result is published before the control has ended, it says so.
+
+**A slow processor.** From 01:37 to about 10:10 on 28 December, the processor of the computer ran at 40% of its base clock, probably in a power-saving mode. One step of a CREST run took 4.7 times as long as before. The conformers and the counted evaluations do not depend on this, but the CPU times do. The CPU times of the two programs are, therefore, only compared for the complexes for which no part of either run lies in this period. These are eight of the 16, two that were finished before and six for which the search started afterwards. If the processor becomes slow again, the same rule holds.
+
+**Checksum.** First 16 digits of the SHA-256 sum of the new script: `caca215fafb806cc  tools/m10_control.py`. The search and all scripts listed above do not change.

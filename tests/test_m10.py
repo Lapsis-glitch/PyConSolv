@@ -230,3 +230,61 @@ def test_who_needs_the_fix(monkeypatch, tmp_path, last, expected):
     program.chmod(0o755)
     monkeypatch.setattr(m10_exposure, "ASAN", program)
     assert m10_exposure.ends_normally((["O", "H"], np.eye(3)[:2], -1, "dichloromethane")) is expected
+
+
+@pytest.fixture
+def control(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    import m9_compare
+    import m10_control
+
+    monkeypatch.setattr(m9_compare, "measured", m9_compare.measured)  # restored after the test
+    for module in (m9_compare, m10_control, m10_control.m10_run):
+        monkeypatch.setattr(module, "ROOT", tmp_path / "control")
+    return m10_control
+
+
+def test_the_control_only_adds_an_option(control, monkeypatch, tmp_path):
+    import m9_compare
+
+    program = tmp_path / "crest"  # one conformer, which is the input
+    program.write_text("""#!/bin/sh
+sed "2s/.*/energy=-1.0/" input.xyz | tee crest_rotamers.xyz > crest_conformers.xyz
+echo "options: $*"
+echo "Total number of energy+grad calls: 1.2E+03"
+echo "CREST terminated normally"
+""")
+    program.chmod(0o755)
+    monkeypatch.setattr(m9_compare, "CREST", program)
+    shutil.copy(COMPLEX, tmp_path / "A.xyz")
+    (tmp_path / "panel.json").write_text(json.dumps(dict(panel=[dict(name="A", charge=0)])))
+    control.crest(tmp_path, "A", "3")
+    done = json.loads((tmp_path / "control" / "crest" / "A.json").read_text())
+    usual = "input.xyz --imtdgc --gfn2 -T 3 --alpb ch2cl2"
+    more = "--notopo 1,2,3,5,6"  # zinc and the two iodine and two nitrogen atoms that bind to it
+    assert (done["command"], done["calls"]) == ([str(program), *usual.split(), *more.split()], 1200)
+    assert f"options: {usual} {more}\n" in (tmp_path / "control" / "crest" / "A-1.log").read_text()
+
+
+@pytest.mark.parametrize("calls, budget", [(500, 200), (2000, 400)])
+def test_the_control_takes_the_searches_over(control, tmp_path, calls, budget):
+    rows = [dict(name=n, atoms=9, charge=0) for n in "ABC"]
+    (tmp_path / "panel.json").write_text(json.dumps(dict(panel=rows)))
+    for name in "ABC":
+        (tmp_path / f"{name}.xyz").write_text(name)
+    for folder in ("crest", "control/crest", "search/A", "search/C"):
+        (tmp_path / folder).mkdir(parents=True)
+    for name in "AC":  # B was refused
+        (tmp_path / "crest" / f"{name}.json").write_text("{}")
+        (tmp_path / "control" / "crest" / f"{name}.json").write_text(json.dumps(dict(calls=calls)))
+    (tmp_path / "search" / "A" / "cost.json").write_text(json.dumps(dict(budget=400, calls=403.0, errors=[])))
+    (tmp_path / "search" / "C" / "failed.json").write_text("{}")
+    folder, count = control.finished(tmp_path, tmp_path)
+    assert ([r["name"] for r in json.loads((folder / "panel.json").read_text())["panel"]], count) == (["A", "C"], 2)
+    assert sorted(p.name for p in folder.iterdir()) == ["A.xyz", "C.xyz", "panel.json"]
+    for name in "AC":
+        control.adopt(tmp_path, name)
+        assert control.m10_run.state(name) == "done"
+    cost = json.loads((tmp_path / "control" / "search" / "A" / "cost.json").read_text())
+    assert cost == dict(budget=budget, calls=budget, errors=[])
+    assert json.loads((tmp_path / "search" / "A" / "cost.json").read_text())["budget"] == 400  # the old one stays
