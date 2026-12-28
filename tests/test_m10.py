@@ -3,6 +3,7 @@
 import json
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -96,6 +97,58 @@ def test_conformers_with_new_bonds_do_not_count(monkeypatch):
     # One of both programs, half of one of CREST and two of PyConSolv, of which one is late.
     assert (crest, ours, left_out) == (pytest.approx(1.5 / 3.5), pytest.approx(2 / 3.5), 1)
     assert m10_bonds.remaining(d, [True] * 6) == (None, None, 5)
+
+
+@pytest.fixture
+def topology(monkeypatch, tmp_path):
+    """The recount with a program that removes what has its first atom at x = 1, or at x = 2 as a clash."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    import m10_topology
+
+    program = tmp_path / "crest"
+    program.write_text(f"""#!/bin/sh
+[ "$*" = "input.xyz --cregen one.xyz --ewin 1000 -T 1" ] || exit 1
+first=$(sed -n 3p one.xyz | awk '{{print int($2)}}')
+echo "$first $(sed -n 3p input.xyz | awk '{{print int($2)}}')" >> {tmp_path}/calls
+[ $first = 2 ] && echo " number of removed clashes        :         1" && exit 1
+[ $first = 3 ] && exit 1
+echo " # bonds in reference structure   :         1"
+[ $first = 1 ] && echo " number of topology mismatches    :         1"
+echo "CREST terminated normally."
+""")
+    program.chmod(0o755)
+    monkeypatch.setattr(m10_topology, "CREST", program)
+    return m10_topology
+
+
+def test_conformers_that_crest_removes_do_not_count(topology, tmp_path):
+    def row(energy, first, crest, rotamer, found_at):
+        x = [[first, 0.0, 0.0], [first, 1.0, 0.0]]
+        return dict(energy=energy, x=x, crest=crest, rotamer=rotamer, found_at=found_at)
+
+    rows = [
+        row(-10.0, 1, False, False, 10.0),  # removed, but the window still starts here
+        row(-9.5, 2, False, False, 20.0),  # removed as well
+        row(-9.0, 0, False, False, 30.0),
+        row(-8.5, 0, False, False, 200.0),  # found after the budget was used up
+        row(-8.0, 1, True, False, 40.0),  # CREST has it, so it counts
+        row(-7.5, 1, False, True, None),  # CREST has it as a rotamer
+        row(-7.2, 0, True, False, None),
+        row(-6.9, 1, False, False, 50.0),  # above the window
+    ]
+    d = dict(rows=rows, shares={}, pyconsolv=dict(budget=100))
+    with ThreadPoolExecutor(2) as pool:
+        crest, ours, *numbers = topology.recounted(d, ["O", "H"], np.full((2, 3), 7.0), pool)
+    assert (crest, ours) == (pytest.approx(3 / 5), pytest.approx(2 / 5))
+    assert numbers == [(2, 4), (2, 3)]
+    calls = (tmp_path / "calls").read_text().split("\n")[:-1]
+    assert sorted(calls) == ["0 7"] * 3 + ["1 7"] * 3 + ["2 7"]  # with the start structure as the input
+
+
+def test_a_failed_sorting_is_not_a_result(topology):
+    row = dict(energy=-1.0, x=[[3.0, 0.0, 0.0], [3.0, 1.0, 0.0]])
+    with pytest.raises(RuntimeError, match="sorting of CREST failed"):
+        topology.removed((["O", "H"], np.zeros((2, 3)), row))
 
 
 # Stands for m9_compare.py, m10_bonds.py and m10_exposure.py. B is refused by CREST. The CREST of A stands still

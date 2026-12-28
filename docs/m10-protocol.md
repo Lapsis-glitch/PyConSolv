@@ -146,3 +146,40 @@ ninja -C _asan
 ```
 
 The checksum of another build differs, because CREST stores the time and the name of the computer. The change that was used has the SHA-256 `2d036649d49d499a3a9be46a2b7b918901ec09e18c8e9670bc713bf03a16e8cb`.
+
+## First amendment: conformers that CREST removes because of their bonds
+
+*Written on 28 December 2026, before any result of the comparison was read. At this time, CREST had finished 15 of the 16 complexes and the search 3, and none was scored. Everything above this line is unchanged.*
+
+**Reason.** The last complexes of the trial were scored after the comparison had started. For one of them, IWEWAJ, CREST found none of the twelve conformers, although none of these has a new bond to the metal. The cause is a step of CREST that this page had not considered. CREST compares the bonds of its structures with those of its input and removes structures with any difference (`cregen_topocheck` in `src/sorting/cregen.f90`). Below, this step is called the bond check. It derives the bonds from distances. For a bond to a metal, a change by 0.05 to 0.2 Å can decide whether it counts. In IWEWAJ, the two bonds between zinc and water shorten from 2.27 Å in the input to about 2.13 Å. The bond check does not count them in the input, but in the conformers, and removes all twelve.
+
+**Recount.** The scored runs are counted once more without such conformers (`tools/m10_topology.py`). Each conformer within 3 kcal/mol goes alone through the sorting of CREST, which contains the bond check (`crest input.xyz --cregen one.xyz --ewin 1000`), with the start structure as the input. A conformer that only PyConSolv found and that CREST removes does not count for either program. The conformers that CREST found all count. The window still starts at the lowest conformer of all. A complex without any conformer left is left out and named, and the usual ratio of the other complexes is given for comparison. The start structure is the right reference, because CREST itself stops if its first optimization changes the bonds by the same definition.
+
+**The recount of the trial.**
+
+| Complex | Metal | Removed, only PyConSolv has them | Removed, CREST has them | Ratio | Ratio of the recount | Contact that decides |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| GEMCIM | Cd | 0 of 1900 | 0 of 2008 | 1.81 | 1.81 | |
+| OKOJOQ | Cd | 20 of 233 | 1 of 30 | 2.00 | 2.00 | Cd–N, 2.32 to 2.37 Å |
+| ANOBUD | Ni | 23 of 36 | 12 of 53 | 1.68 | 1.25 | Br···P between two ligands, 3.13 to 3.15 Å |
+| ZICTEO | Au | 9 of 35 | 4 of 51 | 1.45 | 1.32 | Au–O, two oxygen atoms that change places |
+| ROYKOI | Ag | 18 of 19 | 0 of 15 | 2.00 | 0.93 | Ag–O, 2.41 to 2.21 Å |
+| IJEDUX | Zn | 15 of 18 | 4 of 12 | 2.00 | 1.25 | Zn–O, 2.26 to 2.11 Å or 2.15 to 2.24 Å |
+| GEKGOU | Ni | 14 of 15 | 0 of 9 | 2.00 | 1.10 | Ni–C of a carboxylate, 2.34 to 2.41 Å, or Ni–N, 2.26 to 2.31 Å |
+| UVOXEJ | Pd | 0 of 3 | 0 of 13 | 1.23 | 1.23 | |
+| IWEWAJ | Zn | 12 of 12 | 0 of 0 | 2.00 | none is left | Zn–O, 2.27 to 2.13 Å |
+| LULKAH | Ni | 0 of 0 | 0 of 5 | 1.00 | 1.00 | |
+
+*Conformers within 3 kcal/mol, without the correction for saddle points. The distances are examples, first in the input and then in the conformer. LUPTEV, which finished in a later run, is not listed. All eleven of its conformers have new bonds between zinc and nitrogen, and CREST removes all of them.*
+
+With all conformers, the ratio of the trial is 1.67 [1.40, 2.00] for the ten complexes and 1.64 [1.35, 1.99] for the nine that the recount keeps. The recount gives 1.28 [1.06, 1.56]. About half of the lead of PyConSolv in the trial, therefore, comes from the bond check and not from the sampling. Of the 111 conformers that are left out, nine have a new bond to the metal, eight of ROYKOI and one of ANOBUD. The other 102 have the bonds of the input by the definition of PyConSolv, so the ratio without new bonds to the metal does not show this effect.
+
+**What the recount cannot show.** It favours CREST, because it only leaves out conformers that CREST did not find. After the last optimization of the scoring, the bond check would also remove 21 of the 2196 conformers of CREST in the trial. It also does not show how the bond check changes the search of CREST, which goes on with the structures that are left after each round.
+
+**What the results page will say.** The primary endpoint alone decides whether the goal is met, as before, and all other endpoints stay as they are. The recount has no claim of its own. It stands next to the primary ratio wherever the result is given. If the lower limit is at least 1.10 for the primary endpoint, but not for the recount, the result reads: "PyConSolv finds at least 10% more conformers than CREST with its default settings. This is not shown for the conformers that pass the bond check of CREST." The trial is such a case.
+
+**New runs of CREST without the bond check.** CREST has an option that switches the bond check off (`--notopo`) or leaves out single atoms (`--notopo` with a list). A trial with IJEDUX, LUPTEV, GEKGOU and ANOBUD tests whether new runs with this option are a useful comparison, once with `--notopo` alone and once with the metal and its donor atoms in the list. Three of these eight runs are scored. With `--notopo` alone, CREST finds 77% of the conformers of IJEDUX, instead of 40% and 61% in two runs with the default settings. It still finds none of LUPTEV. For GEKGOU, it finds none instead of 39%. All 155 structures that it lists for GEKGOU are other compounds. In the lowest ones, other donor atoms bind to nickel, and their energy is up to 18.4 kcal/mol below that of the lowest conformer. The rule for the new runs was written down before any other of these runs was scored. CREST runs again for the 16 complexes with the setting for which it finds more conformers on average over the four complexes of this trial (if both are equal, `--notopo` alone), but only if this is more than with the default settings (37%). Otherwise, new runs could only make PyConSolv look better, and there are none. A second amendment will report the decision before any result of the comparison is read.
+
+**The earlier comparisons.** In M9, CREST would remove 15 of the 144 conformers of ESEWUU, which have a new bond between gold and nitrogen, and none of the conformers of the other seven complexes. The recount changes the ratio from 1.02 [0.66, 1.57] to 1.01 [0.66, 1.53]. Among the organic molecules of [M8](m8-results.md), CREST would remove none of the conformers of 22 of 23 molecules, of which up to 1,500 each were checked. The exception is F7-6, a molecule with three sulfonic acid groups, where contacts between two sulfur atoms count as bonds. Without this molecule, the ratio of M8 is 1.47 [1.31, 1.65] instead of 1.49 [1.33, 1.67].
+
+**Checksum.** First 16 digits of the SHA-256 sum of the new script: `cf69b26bddfa5fe7  tools/m10_topology.py`. The search and all scripts listed above do not change.
