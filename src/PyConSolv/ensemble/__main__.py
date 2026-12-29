@@ -5,7 +5,7 @@ from concurrent.futures.process import BrokenProcessPool
 import signal
 import sys
 from .backends import SOLVENTS
-from .complexes import described, load_complex
+from .complexes import LONGER, described, load_complex
 from .workflow import Options, run
 
 
@@ -238,6 +238,12 @@ def main(argv=None):
             print(
                 f"In {stage['also_bound']} of {stage['distinct']} conformers, a free donor atom or a C-H "
                 f"bond has bound to a metal. {stage['method']}.xyz names these bonds{check}"
+            )
+        if stage.get("stretched"):
+            check = "" if stage["method"] == "orca" else ". Check with DFT whether this is real"
+            print(
+                f"In {stage['stretched']} of {stage['distinct']} conformers, a bond to a metal is more than "
+                f"{LONGER} angstrom longer than in the input. {stage['method']}.xyz names these bonds{check}"
             )
     print(f"{output}/{summary['final_sdf']}")
     return 0

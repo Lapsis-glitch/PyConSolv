@@ -3,6 +3,8 @@
 import os
 from pathlib import Path
 import stat
+import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -267,6 +269,18 @@ def test_crashed_program_is_started_once_more(tmp_path):
 def test_engine_is_the_program_for_gxtb():
     assert surface.engine("gxtb") == "xtb"
     assert surface.engine("gfn2").split()[0] in ("xtb", "tblite")
+
+
+def test_old_versions_of_the_library_are_refused(monkeypatch):
+    """The solvent models of tblite 0.4.0 are not those of xTB."""
+    version = (0, 4, 0)
+    monkeypatch.setitem(sys.modules, "tblite", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "tblite.library", SimpleNamespace(get_version=lambda: version))
+    with pytest.raises(RuntimeError, match="tblite 0.4.0 is too old"):
+        surface.engine("gfn2")
+    assert surface.engine("gxtb") == "xtb"
+    version = (0, 10, 1)
+    assert surface.engine("gfn2") == "tblite 0.10.1"
 
 
 def test_library_agrees_with_the_program():

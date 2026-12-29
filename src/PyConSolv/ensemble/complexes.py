@@ -112,6 +112,10 @@ TOUCH = 0.62, 0.82  # contacts that need the soft repulsion and those it aims at
 PULL = 4.0, 6, 0.2
 SHIFT = 1.2  # angstrom, no atom of two equal conformers is further apart
 MARGIN = 0.3  # angstrom by which bonds to a metal may be longer and other contacts shorter than in the input
+# An atom next to a donor is bound to its metal, too, if it is closer than this multiple of the sum of the
+# radii and the angle at the donor is smaller than this. The limits come from the structures of 526 searches.
+SIDE_ON = 1.1, 80.0
+LONGER = 0.25  # angstrom by which a bond to a metal has to be longer than in the input to be reported
 # UFF has no hydrogen bonds and pushes them open. The clean-up therefore closes a contact between a
 # hydrogen atom on N or O and one of these atoms to the length given here, in angstrom. The contact may be
 # longer by the first number below, and the angle at the hydrogen atom has to be above the second. The
@@ -555,7 +559,7 @@ class Complex(Organic):
         self.loose = np.array(
             [(m, i) for m in self.metals for i, e in enumerate(symbols) if e in LONE and i not in near[m]], int
         ).reshape(-1, 2)
-        radii = np.array([TABLE.GetRcovalent(e) for e in symbols])
+        self.radii = radii = np.array([TABLE.GetRcovalent(e) for e in symbols])
         self.within = radii[self.loose].sum(1) + REACH
         path, arms = Chem.GetDistanceMatrix(mol), map(Chem.MolFromSmarts, ARM)
         free = {i for arm in arms for i, in mol.GetSubstructMatches(arm)}
@@ -612,6 +616,10 @@ class Complex(Organic):
         self.wagging = [c for c in self.wagging if not set(c) & set(self.metals)]
         self.cranks = [part for part in self.cranks if not {end[0] for end in part[3]} & set(self.metals)]
         self._add_folds()
+        pairs, self.beside = {(m, n) for m, donors in self.metals.items() for d in donors for n in near[d]}, {}
+        for m, n in sorted(pairs):  # heavy atoms next to a donor and their metal, by kind
+            if self.heavy[n] and n not in self.metals and n not in self.metals[m]:
+                self.beside.setdefault((self.kind[m], self.kind[n]), []).append((m, n))
         # Fixed axes may turn by TWIST to either side, which makes a difference if half a turn does not.
         # Conformers are compared without the hydrogen atoms on carbon.
         light = np.flatnonzero(~self.heavy).tolist()
@@ -1126,6 +1134,26 @@ class Complex(Organic):
         new.sort()
         return [f"{self.elements[m]}{m + 1}-{self.elements[i]}{i + 1} {length:.2f}" for m, i, length in new]
 
+    def stretched(self, x):
+        """Bonds to a metal that are much longer than in the input, for the user.
+
+        Equal bonds are compared in the order of their lengths, because the search numbers equivalent atoms anew.
+        """
+        kinds, out = {}, []
+        for metal, donors in self.metals.items():
+            for d in donors:
+                kinds.setdefault((self.kind[metal], self.kind[d]), []).append((metal, d))
+        for bonds in kinds.values():
+            m, d = np.transpose(bonds)
+            now, given = (np.linalg.norm(y[m] - y[d], axis=1) for y in (np.asarray(x, dtype=float), self.reference))
+            for k, usual in zip(np.argsort(now), np.sort(given)):
+                if now[k] > usual + LONGER:
+                    out.append((*bonds[k], now[k], usual))
+        return [
+            f"{self.elements[m]}{m + 1}-{self.elements[d]}{d + 1} {length:.2f} instead of {usual:.2f}"
+            for m, d, length, usual in sorted(out)
+        ]
+
     def overbound(self, x, clear=0.0):
         """Has a free donor atom or a C-H bond bound to a metal although this is not wanted?"""
         return not self.new_bonds and bool(self.also_bound(x, clear))
@@ -1243,6 +1271,47 @@ class Complex(Organic):
     def check(self, x):
         x = np.asarray(x, dtype=float)
         return super().check(x) or self._changed(x) or ("new_bond" if self.overbound(x) else "")
+
+    def validated(self, x):
+        x = np.asarray(x, dtype=float)
+        return super().validated(x) or ("new_bond" if self.side_on(x) else "")
+
+    def side_on(self, x):
+        """Has an atom next to a donor bound to the metal as well?
+
+        GFN2-xTB can pull the carbon atom between the donors of a xanthate to palladium, by 0.5 angstrom.
+        The ligand is then bound through neighbouring atoms, which makes it another compound. Contacts of
+        the input do not count, also if equivalent atoms make them. Neither do atoms with a neighbour that
+        has bound to the metal in addition, such as the sulfur atom of a triflate that becomes chelating.
+        """
+        longest, widest = SIDE_ON
+
+        def sharp(y, pairs, limit, widest):
+            """Distances with a small angle at the donor. The others are ordinary ones and become infinite."""
+            m, n = np.transpose(pairs)
+            lengths = np.linalg.norm(y[m] - y[n], axis=1)
+            for k in np.flatnonzero(lengths < limit):
+                metal, atom = pairs[k]
+                donors = [d for d in self._near(atom) if d in self.metals[metal]]
+                if min(_angle(y, metal, d, atom) for d in donors) >= widest:
+                    lengths[k] = np.inf
+            return lengths
+
+        for pairs in self.beside.values():
+            metal, atom = pairs[0]
+            limit = longest * (self.radii[metal] + self.radii[atom])
+            now = sharp(x, pairs, limit, widest)
+            if (now >= limit).all():
+                continue
+            new = {(int(i), int(j)) for (i, j), _ in self._bound_too(x) + self._bound_bonds(x)}
+            for k, (metal, atom) in enumerate(pairs):
+                if any((metal, j) in new for j in self._near(atom)):
+                    now[k] = np.inf
+            # An angle that is larger by 10 degrees makes a distance longer by about MARGIN.
+            given = [sharp(y, pairs, limit + MARGIN, widest + 10) for y in self.accepted]
+            if (np.sort(now) < np.minimum(limit, np.min(np.sort(given), axis=0) - MARGIN)).any():
+                return True
+        return False
 
     def collapsed(self, x):
         """Has a donor fallen into its metal? GFN2-xTB has such holes, and nothing returns from them."""

@@ -15,6 +15,7 @@ from . import backends
 
 BOHR = 0.529177210903  # angstrom
 ACCURACY = 5.0  # SCF convergence of tblite: gradients to 3e-5, a thirtieth of the optimizer's limit
+OLDEST = 0, 6, 0  # In tblite 0.4.0, solvation energies are not those of xTB, and most solvents are unknown.
 
 
 class Crash(RuntimeError):
@@ -28,7 +29,14 @@ def engine(method):
             from tblite.library import get_version
         except ImportError:
             return "xtb"
-        return "tblite " + ".".join(map(str, get_version()))
+        version = tuple(get_version())
+        name = "tblite " + ".".join(map(str, version))
+        if version < OLDEST:
+            raise RuntimeError(
+                f"{name} is too old. The implicit solvents of old versions are not those of xTB. Install "
+                "tblite 0.6 or newer, or uninstall tblite to use the slower xTB program"
+            )
+        return name
     return "xtb"
 
 

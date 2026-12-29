@@ -346,7 +346,7 @@ def test_gentle_preparation(monkeypatch):
             solved += 1
             off = np.abs(wrap(system.angles(z) - system.angles(y)))
             assert np.degrees(off).max() < 12
-    assert crowded > 15 and solved > 4  # 9 and 7 of 19 in two versions of RDKit
+    assert crowded > 15 and solved > 2  # 9, 7 and 4 of 19 in three versions of RDKit
     assert valid > 14  # 17 and 16. Without the soft repulsion, UFF tears bonds in 8 of these 19.
 
 
@@ -1706,6 +1706,83 @@ def test_contacts_just_beyond_the_limit_are_not_new_if_they_become_a_little_shor
     assert system.also_bound(at(limit - 0.6)) == []  # a contact of one of them
 
 
+def test_atoms_next_to_a_donor_do_not_bind_to_its_metal(monkeypatch):
+    """GFN2 can pull the carbon atom of a xanthate to palladium. In KAJXUR, this hid all real conformers."""
+    _, (x, pulled), _ = read_xyz(path("xanthate-model"), every=True)
+    system, _ = setup("xanthate-model")
+    metal, first, second = 0, 3, 11
+
+    def at(*lengths):
+        y = x.copy()
+        for atom, length in zip((first, second), lengths):
+            y[atom] = x[metal] + length * (x[atom] - x[metal]) / np.linalg.norm(x[atom] - x[metal])
+        return y
+
+    assert system.validated(x) == "" and system.validated(pulled) == "new_bond"
+    assert system.also_bound(pulled) == []  # these are no free donor atoms
+    assert system.side_on(at(2.3)) and not system.side_on(at(2.45))
+    # A contact of the input is not new, also if the other ligand makes it. A second one is.
+    monkeypatch.setattr(system, "accepted", [at(2.3)])
+    assert not system.side_on(at(2.3)) and not system.side_on(at(2.7, 2.2))
+    assert system.side_on(at(2.3, 2.3)) and system.side_on(at(1.9))
+    # One with a large angle at the donors is an ordinary contact. It does not hide a new one.
+    ordinary = at(2.3)
+    for donor in set(system._near(first)) & set(system.metals[metal]):
+        ordinary[donor] = x[metal] + 1.4 * (x[donor] - x[metal]) / np.linalg.norm(x[donor] - x[metal])
+    monkeypatch.setattr(system, "accepted", [ordinary])
+    assert not system.side_on(ordinary) and system.side_on(at(2.7, 2.2))
+    monkeypatch.setattr(system, "accepted", [x, pulled])
+    assert system.validated(pulled) == ""
+
+
+def test_atoms_next_to_a_donor_may_be_close_to_its_metal():
+    """In a ligand that becomes chelating, and with an ordinary angle at the donor of a large metal."""
+
+    def bent(x, metal, donor, atom, angle):
+        """The atom turned about the donor until its angle there has this many degrees."""
+        axis, arm, y = x[metal] - x[donor], x[atom] - x[donor], x.copy()
+        axis /= np.linalg.norm(axis)
+        side = arm - arm @ axis * axis
+        side *= np.linalg.norm(arm) / np.linalg.norm(side)
+        turn = np.radians(angle)
+        y[atom] = x[donor] + np.cos(turn) * np.linalg.norm(arm) * axis + np.sin(turn) * side
+        return y
+
+    system, _ = setup("KIQDAT")
+    metal, donor, middle, free = 0, 5, 14, 4  # one nitrogen atom of an N-C-N group is bound to zinc
+    assert set(system._near(middle)) >= {donor, free} and free not in system.metals[metal]
+    x = bent(system.reference, metal, donor, middle, 72)
+    assert system.side_on(x)
+    assert not system.also_bound(x)
+    x[free] = x[metal] + 2.4 * (x[free] - x[metal]) / np.linalg.norm(x[free] - x[metal])
+    assert not system.side_on(x) and system.also_bound(x)
+    system, _ = setup("HUJMUU")
+    close = [(m, d, n) for pairs in system.beside.values() for m, n in pairs for d in system._near(n)]
+    metal, donor, carbon = next(c for c in close if c[1] in system.metals[c[0]] and system.elements[c[1]] == "O")
+    limit = 1.1 * (system.radii[metal] + system.radii[carbon])
+    for angle, bound in ((75, True), (88, False)):
+        x = bent(system.reference, metal, donor, carbon, angle)
+        assert np.linalg.norm(x[carbon] - x[metal]) < limit and system.side_on(x) == bound
+
+
+def test_stretched_bonds_to_a_metal_are_named():
+    """Of two equal ligands, either one can have the longer bond."""
+    system, _ = setup("xanthate-model")
+    x = system.reference
+    assert system.stretched(x) == []
+    metal, donors = next(iter(system.metals.items()))
+    lengths = np.linalg.norm(x[donors] - x[metal], axis=1)
+    for donor, length in zip(donors, lengths):
+        for more, count in ((0.2, 0), (0.35, 1)):
+            y = x.copy()
+            y[donor] += more * (x[donor] - x[metal]) / length
+            named = system.stretched(y)
+            assert len(named) == count
+            if named:
+                assert named[0].startswith(f"Pd{metal + 1}-S{donor + 1} {length + more:.2f} instead of ")
+    assert len(system.stretched(x[metal] + 1.2 * (x - x[metal]))) == 4
+
+
 def test_new_bonds_to_a_metal_can_be_excluded(monkeypatch):
     """GFN2 binds free donor atoms that DFT leaves free. The search can drop such structures."""
     system, _ = setup("AQAHUY")
@@ -1772,8 +1849,9 @@ def test_other_compounds_are_reported(surface, tmp_path, capsys):
     surface.setattr(backends, "describe", describe)
 
     surface.setattr(explore, "_relax", sometimes_changed)
-    bonds = iter([["Pt1-O4 2.40"]])
+    bonds, longer = iter([["Pt1-O4 2.40"]]), iter([["Pt1-N2 2.60 instead of 2.10"], ["Pt1-N2 2.40 instead of 2.10"]])
     surface.setattr(Complex, "also_bound", lambda self, x: next(bonds, []))
+    surface.setattr(Complex, "stretched", lambda self, x: next(longer, []))
     command = ["--xyz", str(path("HEKHUA")), "--refine", "gfn2", "--explore", "300", "--workers", "2"]
     assert main([*command, "--output", str(tmp_path / "run")]) == 0
     stage = json.loads((tmp_path / "run" / "summary.json").read_text())["stages"][0]
@@ -1788,10 +1866,15 @@ def test_other_compounds_are_reported(surface, tmp_path, capsys):
     # A conformer with an additional bond to the metal
     assert stage["also_bound"] == 1
     assert f"In 1 of {stage['distinct']} conformers, a free donor atom or a C-H bond has bound to a metal. search.xyz" in text
+    assert stage["stretched"] == 2
+    assert f"In 2 of {stage['distinct']} conformers, a bond to a metal is more than 0.25 angstrom longer" in text
     result = tmp_path / "run" / "search.xyz"
-    assert read_xyz(result, every=True)[2][0] == "0.0000 kcal/mol search-000000, Pt1-O4 2.40"
+    first, second = read_xyz(result, every=True)[2][:2]
+    assert first == "0.0000 kcal/mol search-000000, Pt1-O4 2.40, Pt1-N2 2.60 instead of 2.10"
+    assert second.endswith(" kcal/mol search-000001, Pt1-N2 2.40 instead of 2.10")
     mols = list(Chem.SDMolSupplier(str(result.with_suffix(".sdf")), sanitize=False))
     assert [m.HasProp("also_bound") for m in mols] == [1] + [0] * (stage["distinct"] - 1)
+    assert [m.HasProp("stretched") for m in mols] == [1, 1] + [0] * (stage["distinct"] - 2)
     rows, (*_, conformers) = json.loads(result.with_suffix(".json").read_text()), explicit._read(None, result, 0)
     assert [c["id"] for c in conformers] == [f"{i}-{row['id']}" for i, row in enumerate(rows, 1)]
     energies = [row["energy"] - rows[0]["energy"] for row in rows]

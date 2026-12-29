@@ -24,6 +24,7 @@ from .search import Organic, direct_grid, grouped, load_molecule, promote, propo
 from .surface import engine
 
 KT = 0.592484  # kcal/mol at 298.15 K
+NOTES = "also_bound", "stretched"  # methods of Complex that name bonds to a metal which the user should check
 
 
 @dataclass(frozen=True)
@@ -457,7 +458,7 @@ def _export(root, system, identity, method, groups, records):
     metal = isinstance(system, Complex)
     if metal:
         for row in groups:
-            row["also_bound"] = system.also_bound(row["x"])
+            row.update({note: getattr(system, note)(row["x"]) for note in NOTES})
     if groups:
         _weigh(groups, identity)
         temp = path.with_suffix(".sdf.tmp")
@@ -476,7 +477,7 @@ def _export(root, system, identity, method, groups, records):
                     parent=row.get("parent"),
                     rescue=row.get("rescue", False),
                     lowest_cm=row.get("lowest_cm"),
-                    also_bound=", ".join(row.get("also_bound", ())) or None,
+                    **{note: ", ".join(row.get(note, ())) or None for note in NOTES},
                     members=" ".join(row["members"]),
                 )
                 for k, v in props.items():
@@ -487,7 +488,7 @@ def _export(root, system, identity, method, groups, records):
         if metal:  # not every program reads metals from SDF
             low, structures = groups[0]["energy"], [row["x"] for row in groups]
             text = [
-                ", ".join([f"{row['energy'] - low:.4f} kcal/mol {row['id']}", *row["also_bound"]])
+                ", ".join([f"{row['energy'] - low:.4f} kcal/mol {row['id']}", *sum((row[n] for n in NOTES), [])])
                 for row in groups
             ]
             write_structures(path.with_suffix(".xyz"), system.elements, structures, text)
@@ -504,7 +505,7 @@ def _export(root, system, identity, method, groups, records):
         failures=failures,
         accepted=len(records) - len(failures),
         distinct=len(groups),
-        **(dict(also_bound=sum(bool(row["also_bound"]) for row in groups)) if metal else {}),
+        **({note: sum(bool(row[note]) for row in groups) for note in NOTES} if metal else {}),
         summed_seconds=sum(r["seconds"] for r in records),
         representatives=[r["id"] for r in groups],
     )
