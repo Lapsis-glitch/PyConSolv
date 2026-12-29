@@ -2,10 +2,10 @@
 
 **The goal is met.** For 16 transition-metal complexes that were not used in development, PyConSolv finds on average 1.65 times as many conformers within 3 kcal/mol as one default run of CREST 3.1.0 (95% interval 1.40 to 1.93). The lower limit had to reach 1.10. PyConSolv finds at least 97% of the known conformers of each complex, CREST between 0 and 100%. The search was allowed 40% of the energy evaluations of CREST. The conformers are minima of the semi-empirical method GFN2-xTB (GFN2) with the implicit solvent model ALPB for dichloromethane.
 
-**A part of this lead comes from one step of CREST.** CREST removes structures whose bonds differ from those of the input. Around a metal, this also affects conformers with unchanged bonds. Two more counts leave this step out, and [this section](#the-bond-check-of-crest) explains them. Without the conformers that it removes, the ratio is 1.41 (95% interval 1.17 to 1.71) for the 13 complexes that still have any. Against new runs of CREST without this step around the metal, it is 1.43 (1.23 to 1.67) for all 16.
+**A part of this lead comes from one step of CREST.** CREST removes structures whose bonds differ from those of the input. Around a metal, this also affects conformers with unchanged bonds. Two more counts leave this step out, and [this section](#the-bond-check-of-crest) explains them. Without the conformers that it removes, the ratio is 1.41 (95% interval 1.17 to 1.71) for the 13 complexes that still have any. Against new runs of CREST without this step around the metal, it is 1.43 (1.23 to 1.67) for all 16. One of these runs was faulty. With a repeat of this run, the ratio is 1.38 (1.19 to 1.60).
 
-- **PyConSolv finds more conformers, but rarely a lower one.** In ten complexes, its lowest conformer is lower than that of the default run of CREST. This is mostly due to the same step. In the new runs, both programs find the same lowest conformer in 13 of the 16 complexes, and in the other three, that of PyConSolv is lower by less than 1 kcal/mol.
-- **The result holds for minima of GFN2.** It does not show that the conformers of PyConSolv are better ones with density functional theory (DFT). An earlier version of this page said that DFT clearly prefers the lowest conformer of CREST in four of these ten complexes. That was based on single-point energies and is withdrawn. [Optimizations with DFT](#the-lowest-conformers-with-dft) are running. In the first two complexes, KAJXUR and GEJQAQ, the lowest conformers of the two programs differ by only 0.1 and 1.0 kcal/mol.
+- **PyConSolv finds more conformers, but rarely a lower one.** In ten complexes, its lowest conformer is lower than that of the default run of CREST. This is mostly due to the same step. In the new runs, with the faulty one repeated, both programs find the same lowest conformer in 14 of the 16 complexes, and in the other two, that of PyConSolv is lower by 0.6 and 0.7 kcal/mol.
+- **The result holds for minima of GFN2.** It does not show that the conformers of PyConSolv are better ones with density functional theory (DFT). An earlier version of this page said that DFT clearly prefers the lowest conformer of CREST in four of these ten complexes. That was based on single-point energies and is withdrawn. [Optimizations with DFT](#the-lowest-conformers-with-dft) are running. In the four finished complexes, the lowest conformers of the two programs differ by at most 1.0 kcal/mol. That of PyConSolv is the lower one in three, and that of CREST in one.
 - **For two palladium complexes, KAJXUR and YESFOR, GFN2 gets the bonds at the metal wrong.** Nearly all conformers that PyConSolv lists for them have such a wrong bond. CREST avoids this with its bond check and finds conformers with the right bonds. By the fixed rules, both complexes count in favour of PyConSolv. If they counted as failures, the ratio would be 1.39 (1.07 to 1.80), and the goal would be missed.
 - **The first comparison stands.** For eight less flexible complexes, an earlier version of the search was [not better than CREST](m9-results.md) (1.02, 95% interval 0.66 to 1.57).
 - **The computing time did not fall in the same way.** One evaluation takes about 2.5 times as much CPU time as in CREST ([Cost](#cost)).
@@ -20,7 +20,7 @@ The rules were fixed in the [protocol](m10-protocol.md) before the complexes wer
 | HOXKEK | Pt | 57 | 8 | 455 | 83% | 99% | 1.20 | 1.19 | 1.20 | 40% |
 | VAJNEC | Pt | 69 | 8 | 283 | 89% | 99% | 1.11 | 1.11 | 1.16 | 40% |
 | TIYZAF | Cu | 50 | 9 | 126 | 13% | 98% | 2.00 | 2.00 | 2.00 | 40% |
-| GERLEX | Zn | 61 | 7 | 124 | 15% | 100% | 2.00 | 1.44 | 2.00 | 40% |
+| GERLEX | Zn | 61 | 7 | 124 | 15% | 100% | 2.00 | 1.44 | 2.00 (1.08) | 40% |
 | DOKTEF | Ni | 57 | 12 | 109 | 24% | 97% | 2.00 | 0.92 | 2.00 | 40% |
 | GEJQAQ | Cd | 31 | 10 | 55 | 0% | 100% | 2.00 | 2.00 | 2.00 | 40% |
 | LIBWOJ | Ag | 55 | 9 | 49 | 8% | 100% | 2.00 | 1.49 | 1.18 | 40% |
@@ -33,7 +33,7 @@ The rules were fixed in the [protocol](m10-protocol.md) before the complexes wer
 | AGOBAA | Ag | 64 | 7 | 13 | 92% | 100% | 1.08 | 1.08 | 1.08 | 7% |
 | RACYOM | Cd | 47 | 10 | 12 | 0% | 100% | 2.00 | – | 1.50 | 40% |
 
-*Conformers are the estimated number of true minima within 3 kcal/mol that at least one of the two programs found. The next two columns give the share that each program found. Single ratios are limited to the range from 0.5 to 2. The recount and the control are explained [below](#the-bond-check-of-crest), and a dash means that no conformer is left in the recount. The last column gives the evaluations of PyConSolv relative to CREST.*
+*Conformers are the estimated number of true minima within 3 kcal/mol that at least one of the two programs found. The next two columns give the share that each program found. Single ratios are limited to the range from 0.5 to 2. The recount and the control are explained [below](#the-bond-check-of-crest), and a dash means that no conformer is left in the recount. For GERLEX, the control run of CREST was faulty, and the number in parentheses comes from its repeat. The last column gives the evaluations of PyConSolv relative to CREST.*
 
 PyConSolv is better for 13 complexes and about equal (within 10%) for three. It is worse for none. In 11 complexes, the ratio reaches its upper limit of 2.
 
@@ -44,7 +44,7 @@ PyConSolv is better for 13 complexes and about equal (within 10%) for three. It 
 | Within 3 kcal/mol | 35.1% | 99.5% | +64.4 [+44.2, +83.0] |
 | Within 3 kcal/mol, Boltzmann-weighted | 36.4% | 99.8% | +63.4 [+42.1, +83.4] |
 
-In ten complexes, the lowest conformer of PyConSolv is lower than that of CREST, by 0.6 to 18 kcal/mol. In the other six, both programs find the same one. In five of the ten, this is also true if only the conformers count that the bond check of CREST keeps (by 0.6 to 2.7 kcal/mol). In the control, it is only true for HOLTOR, GERLEX and TIYZAF (by 0.6 to 0.8 kcal/mol). This comparison was not planned.
+In ten complexes, the lowest conformer of PyConSolv is lower than that of CREST, by 0.6 to 18 kcal/mol. In the other six, both programs find the same one. In five of the ten, this is also true if only the conformers count that the bond check of CREST keeps (by 0.6 to 2.7 kcal/mol). In the control, it is only true for HOLTOR, GERLEX and TIYZAF (by 0.6 to 0.8 kcal/mol), and with the repeated run of GERLEX only for HOLTOR and TIYZAF. This comparison was not planned.
 
 ## The bond check of CREST
 
@@ -56,17 +56,32 @@ CREST compares the bonds of its structures with those of its input, and removes 
 
 The control also shows what the bond check is good for. In KAJXUR and YESFOR, the default runs of CREST found 93 and 644 conformers with the right bonds. Without the check, CREST ends in the same wrong structures as PyConSolv. All of its 34 conformers of KAJXUR and 922 of its 935 of YESFOR have wrong bonds at palladium.
 
-**One run of the control is not a fair test.** In GERLEX, all 42 metadynamics simulations of CREST broke off, and the run ended after 5% of the evaluations of the first one. The option is not the cause, because CREST only uses it when it sorts its structures. The cause is the time step. CREST tests it with a simulation of 1 ps that starts with random velocities. In the first run, this test failed with 5 and 4 fs, so CREST used 3 fs. All 28 metadynamics simulations then finished, and five of the eight shorter simulations that follow broke off. In the control, the test passed with 4 fs, but none of the 42 metadynamics simulations finished. By the fixed rules, the run counts, because CREST ended without an error. Without GERLEX, the ratio of the control is 1.40 [1.20, 1.64]. A repeat with 3 fs is running. This was decided after the control had been read. Its result will be added here, whatever it is.
+**One run of the control was faulty.** In GERLEX, all 42 metadynamics simulations of CREST broke off, and the run ended after 5% of the evaluations of the first one. The option is not the cause, because CREST only uses it when it sorts its structures. The cause is the time step. CREST tests it with a simulation of 1 ps that starts with random velocities. In the first run, this test failed with 5 and 4 fs, so CREST used 3 fs. All 28 metadynamics simulations then finished, and five of the eight shorter simulations that follow broke off. In the control, the test passed with 4 fs, but none of the 42 metadynamics simulations finished. By the fixed rules, the run counts, because CREST ended without an error. Without GERLEX, the ratio of the control is 1.40 [1.20, 1.64].
+
+After the control had been read, this run was repeated once with a fixed time step of 3 fs (`-tstep 3`). All 28 metadynamics simulations finished, and two of the eight shorter ones broke off. CREST now finds 91% of the conformers of GERLEX and PyConSolv 98%, and both find the same lowest one. The ratio of GERLEX falls from 2.00 to 1.08. In the comparison, where the bond check was on, CREST had found 15% of the conformers. These are single runs, and the result of CREST [changes from run to run](#the-trial-with-development-complexes). The repeated run needed 1.5 times as many evaluations as the first one. The numbers of the control change as follows.
+
+| Control | With the faulty run, by the fixed rules | With the repeated run, not planned |
+| --- | ---: | ---: |
+| **Ratio** | **1.43 [1.23, 1.67]** | **1.38 [1.19, 1.60]** |
+| Lower one of the ratios of the comparison and the control | 1.43 [1.22, 1.67] | 1.37 [1.18, 1.60] |
+| With the other compounds of CREST counted as missed | 1.31 [1.11, 1.55] | 1.26 [1.08, 1.48] |
+| Without conformers that have a new bond to the metal (14 complexes) | 1.44 [1.20, 1.73] | 1.38 [1.16, 1.65] |
+| With the three [similar complexes](#other-endpoints) counted as one | 1.37 [1.16, 1.60] | 1.31 [1.12, 1.52] |
+| Complexes in which PyConSolv is better, about equal, worse | 12, 4, 0 | 11, 5, 0 |
+| Share of the conformers that CREST finds, mean | 63% | 68% |
+| Share of the conformers that PyConSolv finds, mean | 96% | 97% |
+
+With the repeated run, the lower limit stays above 1.10 in all of these counts but one. If the other compounds of CREST count as missed, it is 1.08.
 
 ## The lowest conformers with DFT
 
-The comparison only judges how completely both programs find the minima of GFN2. For the ten complexes in which PyConSolv finds a lower conformer than the default run of CREST, DFT was used to check whether these conformers are really lower. This check was not planned. It has two steps, both with r²SCAN-3c and CPCM for dichloromethane. First, the three lowest conformers of each program got a single-point energy at their GFN2 geometries. Then, the lowest conformer of each program was optimized. Two complexes are finished, and the other eight are still running.
+The comparison only judges how completely both programs find the minima of GFN2. For the ten complexes in which PyConSolv finds a lower conformer than the default run of CREST, DFT was used to check whether these conformers are really lower. This check was not planned. It has two steps, both with r²SCAN-3c and CPCM for dichloromethane. First, the three lowest conformers of each program got a single-point energy at their GFN2 geometries. Then, the lowest conformer of each program was optimized. Four complexes are finished, and the other six are not yet.
 
-**The single points were misleading.** An earlier version of this page concluded from them that the lowest conformer of CREST is clearly better in four of the ten complexes, by 4 to 20 kcal/mol. The first two optimizations contradict this. The difference falls from 20.0 to −0.1 kcal/mol for KAJXUR and from 4.4 to −1.0 kcal/mol for GEJQAQ. For the other complexes, the single points are, therefore, no evidence for either program.
+**The single points were misleading.** An earlier version of this page concluded from them that the lowest conformer of CREST is clearly better in four of the ten complexes, by 4 to 20 kcal/mol. The optimizations contradict this for three of the four. The difference falls from 20.0 to −0.1 kcal/mol for KAJXUR, from 10.6 to 0.2 kcal/mol for YESFOR and from 4.4 to −1.0 kcal/mol for GEJQAQ. The fourth one, MIKGEU, is not finished. For the other complexes, the single points are, therefore, no evidence for either program.
 
 | Complex | GFN2, lowest | DFT single points, lowest | DFT single points, best of three | DFT optimized, lowest | Lowest GFN2 conformer of PyConSolv, metal compared with the input |
 | --- | ---: | ---: | ---: | ---: | --- |
-| HOLTUX | −2.7 | −1.9 | −1.6 | running | same bonds |
+| HOLTUX | −2.7 | −1.9 | −1.6 | −0.7 | same bonds |
 | HOLTOR | −0.7 | −0.6 | +1.4 | running | same bonds |
 | GERLEX | −0.6 | 0.0 | +1.6 | running | same bonds |
 | TIYZAF | −0.6 | +0.9 | +0.9 | running | same bonds |
@@ -74,13 +89,13 @@ The comparison only judges how completely both programs find the minima of GFN2.
 | RACYOM | −4.4 | +1.7 | +1.7 | running | two new Cd–O bonds, also in CREST, and one Cd–N bond stretched |
 | MIKGEU | −2.5 | +4.0 | +2.1 | running | other arrangement of the donors |
 | GEJQAQ | −4.9 | +4.4 | +4.4 | −1.0 | other arrangement of the donors |
-| YESFOR | −3.4 | +10.6 | +10.5 | running | Pd–N bond stretched from 2.31 to 2.62 Å |
+| YESFOR | −3.4 | +10.6 | +10.5 | +0.2 | Pd–N bond stretched from 2.31 to 2.62 Å |
 | KAJXUR | −18.3 | +20.0 | +39.2 | −0.1 | two new Pd–C contacts, one of them in CREST |
 
 *All values are the energy of PyConSolv minus that of CREST in kcal/mol, so negative ones are in favour of PyConSolv. The columns with "lowest" compare the lowest GFN2 conformers of both programs, and "best of three" compares the best one of the three lowest GFN2 conformers of each. The optimizations have no frequency calculation. All complexes were treated as closed-shell singlets, as in the whole comparison. For nickel(II) with six donors, as in HOLTOR, this is not the ground state, and these calculations have no gap between occupied and empty orbitals. In the other nine complexes, the gap is 1.7 to 4.7 eV.*
 
 - **KAJXUR** has two xanthate ligands, each bound to palladium through two sulfur atoms. In all 22 conformers that PyConSolv found, GFN2 has pulled the carbon atom between the two sulfur atoms of each ligand to palladium, from 2.72 Å in the input to between 2.1 and 2.2 Å. In the lowest one, a methyl group at the end of each ligand has come close as well (Pd–H 2.64 Å). GFN2 places these structures 30 kcal/mol below the ones without these contacts. DFT does not keep them. In the optimizations, the contacts with carbon open again, also the one in the lowest conformer of CREST. The two structures end as different conformers with almost the same energy. The contact with carbon alone does not explain the low energy with GFN2. With both chains cut after the first carbon atom, GFN2 places the pulled structure 5 kcal/mol above the normal one. Half of the difference comes from the methyl groups that reach palladium. The bond check of CREST removes such structures, and CREST found 93 conformers without the contact. PyConSolv found none of these. It should have noticed the contact. It names new bonds to the metal, but left out the neighbours of donor atoms, because they are always close. This has been [corrected](#a-correction-after-the-comparison) since.
-- **YESFOR** is another palladium complex. In its lowest GFN2 conformer, a bond between palladium and nitrogen is stretched from 2.31 to 2.62 Å. Of the 1118 conformers that PyConSolv lists, 908 have a new bond to palladium, and in 188 a carbon atom next to a donor has come as close as in KAJXUR.
+- **YESFOR** is another palladium complex. In its lowest GFN2 conformer, a bond between palladium and nitrogen is stretched from 2.31 to 2.62 Å. DFT does not keep this. After the optimization, the bond is 2.18 Å long, as in the lowest conformer of CREST. The two are different conformers, and their energies differ by only 0.2 kcal/mol. Of the 1118 conformers that PyConSolv lists, 908 have a new bond to palladium, and in 188 a carbon atom next to a donor has come as close as in KAJXUR.
 - **GEJQAQ and MIKGEU** contain cadmium and zinc with six donors. Around such metals, the rules count another arrangement of the donors as a conformer. All 55 conformers of GEJQAQ and 39 of the 44 of MIKGEU have such an arrangement, and CREST found none of them. In GEJQAQ, DFT keeps this other arrangement. After the optimization, it is 1.0 kcal/mol below the lowest conformer of CREST.
 
 **What this means.**
@@ -125,7 +140,8 @@ None of these has a claim of its own.
 | Recount | 1.41 [1.17, 1.71] | 13 |
 | Control | 1.43 [1.23, 1.67] | 16 |
 | Lower one of the ratios of the comparison and the control | 1.43 [1.22, 1.67] | 16 |
-| Control without GERLEX, whose run is [not a fair test](#the-bond-check-of-crest) (not planned) | 1.40 [1.20, 1.64] | 15 |
+| Control without GERLEX, whose run [was faulty](#the-bond-check-of-crest) (not planned) | 1.40 [1.20, 1.64] | 15 |
+| Control with the repeated run of GERLEX (not planned) | 1.38 [1.19, 1.60] | 16 |
 | Control with the other compounds of CREST counted as missed | 1.31 [1.11, 1.55] | 16 |
 | Control without conformers that have a new bond to the metal | 1.44 [1.20, 1.73] | 14 |
 | Without conformers that have a new bond to the metal | 1.59 [1.33, 1.92] | 14 |
@@ -186,4 +202,4 @@ The second amendment gives the [trial of the control](m10-protocol.md#second-ame
 - CREST was not the published program, but a build with a fix for a [memory error](m10-protocol.md#a-memory-error-in-crest-310), which makes the published one crash for some complexes.
 - For metals that exchange their ligands quickly (zinc, cadmium, silver and copper with four or six donors), the rules count another arrangement of the ligands as a conformer.
 
-The values for each complex are in [m10-coverage.csv](m10-coverage.csv).
+The values for each complex are in [m10-coverage.csv](m10-coverage.csv). Its columns of the control contain the faulty run of GERLEX. In the repeat, 127 conformers are known, of which CREST finds 90.6% and PyConSolv 97.6%, with 723,390 and 189,064 evaluations.
