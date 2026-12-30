@@ -448,6 +448,11 @@ def described(mol):
             kind = {DOUBLE: " (double bond)", TRIPLE: " (triple bond)"}.get(bond.GetBondType(), "")
             donors.append(f"{d.GetSymbol()}{d.GetIdx() + 1}{kind}")
         text.append(f"{a.GetSymbol()}{a.GetIdx() + 1} is bound to {', '.join(donors)}")
+        if a.GetSymbol() == "Ni" and len(donors) == 6:
+            text.append(
+                "Warning: nickel(II) with six donors usually has two unpaired electrons. The search assumes "
+                "that all electrons are paired, so its structures and energies can be wrong"
+            )
     return ". ".join(text)
 
 
@@ -1558,8 +1563,9 @@ class ComplexIdentity(Identity):
     a limit for each atom as well.
     """
 
-    def __init__(self, system, rmsd=0.25, merge_mirrors=True, max_maps=150000):
+    def __init__(self, system, rmsd=0.25, merge_mirrors=True, max_maps=150000, everywhere=False):
         self.system = system
+        self.everywhere = everywhere  # see widened()
         super().__init__(system.mol, rmsd, merge_mirrors, max_maps)
         self.shift = SHIFT
         self._images = None  # see oriented()
@@ -1590,7 +1596,7 @@ class ComplexIdentity(Identity):
         return mol
 
     def _automorphisms(self, mol, max_maps):
-        """Without the bonds to metals that can rearrange.
+        """Without the bonds to metals that can rearrange, or to all metals.
 
         Which of two equivalent atoms of a ligand is bound to such a metal is a matter of geometry.
 
@@ -1598,7 +1604,8 @@ class ComplexIdentity(Identity):
         sides of a phenyl ring. If there are too many, such rings are compared one by one instead.
         """
         mol = Chem.RWMol(mol)
-        for bond in self.system.spokes.tolist():
+        bonds = [(m, d) for m, donors in self.system.metals.items() for d in donors]
+        for bond in bonds if self.everywhere else self.system.spokes.tolist():
             mol.RemoveBond(*bond)
         try:
             return super()._automorphisms(mol, max_maps)
@@ -1721,6 +1728,22 @@ class ComplexIdentity(Identity):
             if not self.system.validated(y):
                 return y
         return None
+
+    def widened(self):
+        """This rule with the bonds to all metals left out, or itself if this makes no difference.
+
+        A ligand can have two equivalent arms of which only one is bound. If the metal cannot rearrange,
+        the search does not know that they can change places. It takes a structure in which they have
+        done so for another compound, and one with both arms close to the metal for two conformers.
+        """
+        if not self.system.fixed:
+            return self
+        try:
+            wider = ComplexIdentity(self.system, self.rmsd, self.merges_mirrors, everywhere=True)
+        except ValueError:  # too many numberings
+            return self
+        own, others = (len(rule._maps) * 2 ** len(rule.exchanges) for rule in (self, wider))
+        return wider if others > own else self
 
     def oriented(self, x):
         def off(y):

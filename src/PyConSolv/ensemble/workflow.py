@@ -259,18 +259,29 @@ def _checkpoint(root, tag, meta, calculate):
     return row
 
 
-def _displaced(system, saddle):
+def _named(system, identity, x):
+    """A structure and why it is not a conformer of the input. The reason is empty if it is one.
+
+    Equivalent atoms can have changed places, for example two arms of a ligand of which only one is
+    bound. The structure then gets the numbering of the input.
+    """
+    reason = system.validated(x)
+    other = identity.relabelled(x) if reason else None
+    return (x, reason) if other is None else (other.tolist(), "")
+
+
+def _displaced(system, identity, saddle):
     """Starts 0.4 angstrom (largest atomic shift) to either side of a saddle point."""
     if saddle.mode is None:
         return
     step = 0.4 * saddle.mode / np.linalg.norm(saddle.mode, axis=1).max()
     for sign in (1, -1):
-        x = saddle.x + sign * step
-        if not system.validated(x):
-            yield sign, x
+        x, reason = _named(system, identity, saddle.x + sign * step)
+        if not reason:
+            yield sign, np.asarray(x)
 
 
-def _refine(root, info, system, source, tag, raw, options, start=None):
+def _refine(root, info, system, identity, source, tag, raw, options, start=None):
     origin = start if start is not None else source
     x = origin["raw" if raw or (start is not None and source.get("rescue")) else "x"]
 
@@ -302,7 +313,7 @@ def _refine(root, info, system, source, tag, raw, options, start=None):
 
         def settle(saddle):
             """Leave a saddle point along its lowest mode. Re-raise it if neither side works."""
-            for sign, start_x in _displaced(system, saddle):
+            for sign, start_x in _displaced(system, identity, saddle):
                 try:
                     return optimize(start_x, displaced=sign)
                 except backends.SaddlePoint:
@@ -315,9 +326,11 @@ def _refine(root, info, system, source, tag, raw, options, start=None):
                     result = optimize(x)
                 except backends.SaddlePoint as e:
                     result = settle(e)
-                reason = system.validated(result["x"])
+                named, reason = _named(system, identity, result["x"])
                 if reason:
                     return dict(error=reason, rejected=result, attempts=attempts)
+                if named is not result["x"]:  # the files of the optimizer keep the old numbering
+                    result = dict(result, x=named, renumbered=True)
                 return dict(**result, attempts=attempts)
             except (ValueError, IndexError) as e:
                 return dict(error=f"{type(e).__name__}: {e}", attempts=attempts)
@@ -493,7 +506,15 @@ def _export(root, system, identity, method, groups, records):
             ]
             write_structures(path.with_suffix(".xyz"), system.elements, structures, text)
     _atomic(root / (method + ".json"), groups)
-    failures = [dict(id=r["id"], reason=r["error"]) for r in records if "error" in r]
+    failures = []
+    for r in records:
+        if "error" in r:
+            failures.append(dict(id=r["id"], reason=r["error"]))
+            if r.get("parent") == "input":
+                failures[-1]["input"] = True
+            if groups and "rejected" in r:  # it ended in another compound
+                relative = r["rejected"]["energy"] - groups[0]["energy"]
+                failures[-1]["relative_kcal_mol"] = round(relative, 2)
     rescued = {r["id"] for r in records if r.get("rescue")}
     return dict(
         method=method,
@@ -604,11 +625,15 @@ def run(output: str | Path, options: Options) -> dict:
             reserve = options.rescue if index == 0 else 0
             limit = options.dft - reserve if method == "orca" else options.slots()
             adaptive = options.adaptive and index == 0
+            # DFT is too expensive to optimize a conformer twice or to lose one for its numbering.
+            rule = identity.widened() if method == "orca" else identity
+            if rule is not identity:
+                groups = grouped(groups, rule, tolerance)
             # A search on the same surface leaves no reason to keep slots for diversity.
             diversity = 0 if options.explore and method != "orca" else options.diversity
             selected = [] if adaptive else promote(groups, limit, diversity, system)
             if options.xyz and method == "orca":
-                selected = _with_input(root, system, identity, selected, limit)
+                selected = _with_input(root, system, rule, selected, limit)
             tasks = [(r, False) for r in selected]
             if reserve:
                 # A pre-relaxation candidate can survive even if MMFF failed.
@@ -640,7 +665,7 @@ def run(output: str | Path, options: Options) -> dict:
                 if method == "orca" and options.dft_start == "source":
                     start = original[source["parent"]]
                 return _refine(
-                    root, info, system, source, f"{method}-{i:06}", is_raw, options, start
+                    root, info, system, rule, source, f"{method}-{i:06}", is_raw, options, start
                 )
 
             with ThreadPoolExecutor(options.workers) as pool:
@@ -662,8 +687,8 @@ def run(output: str | Path, options: Options) -> dict:
                     results = batches(groups, system, limit, evaluate, chosen)
                 else:
                     results = _all(pool, work, enumerate(tasks))
-            groups = grouped(results, identity, tolerance)
-            stage = _export(root, system, identity, method, groups, results)
+            groups = grouped(results, rule, tolerance)
+            stage = _export(root, system, rule, method, groups, results)
             own = {r["id"] for r in results if r.get("parent") == "input"}
             for g in groups:
                 if own & set(g["members"]):

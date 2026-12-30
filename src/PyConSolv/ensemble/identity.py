@@ -288,6 +288,10 @@ class Identity:
         """
         return None
 
+    def widened(self):
+        """This rule with all equivalent numberings. The search of complexes leaves some of them out."""
+        return self
+
     def oriented(self, x):
         """x in the equivalent numbering, or as the mirror image, that resembles the input most.
 

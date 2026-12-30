@@ -109,6 +109,30 @@ def mercury(smiles, i, j):
     return system, ComplexIdentity(system)
 
 
+def one_armed(smiles):
+    """Trichloridoplatinate with a diamine that is bound through its first atom, and the names of all atoms
+    after the two equivalent ends of the free diamine have been exchanged."""
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    AllChem.EmbedMolecule(mol, randomSeed=1)
+    AllChem.MMFFOptimizeMolecule(mol)
+    x, unit = mol.GetConformer().GetPositions(), lambda v: v / np.linalg.norm(v, axis=-1, keepdims=True)
+    near = [n.GetIdx() for n in mol.GetAtomWithIdx(0).GetNeighbors()]
+    axis = -unit(unit(x[near] - x[0]).sum(0))  # the lone pair
+    first = unit(np.cross(axis, x[near[0]] - x[0]))
+    second, metal, places = np.cross(axis, first), x[0] + 2.05 * axis, []
+    for turn in np.radians(range(0, 180, 10)):  # the square plane that is farthest from the ligand
+        across = np.cos(turn) * first + np.sin(turn) * second
+        chlorides = metal + 2.32 * np.array([axis, across, -across])
+        places.append((np.linalg.norm(chlorides[:, None] - x, axis=2).min(), turn, chlorides))
+    x = np.vstack([x, metal, max(places, key=lambda p: p[0])[2]])
+    system = Complex(perceive([*(a.GetSymbol() for a in mol.GetAtoms()), "Pt", "Cl", "Cl", "Cl"], x, -1))
+    plain = Chem.Mol(mol)
+    Chem.RemoveStereochemistry(plain)
+    last = max(a.GetIdx() for a in mol.GetAtoms() if a.GetSymbol() == "N")
+    names = next(m for m in plain.GetSubstructMatches(plain, uniquify=False) if m[0] == last)
+    return system, np.array([*names, *range(len(names), len(x))])
+
+
 # Reading -------------------------------------------------------------------------------------
 
 
@@ -149,7 +173,14 @@ def test_reading_works_in_a_worker_process():
 def test_the_program_says_what_it_has_read():
     text = described(load_complex(path("HUJMUU")))
     assert text.startswith("Mo1 is bound to ") and text.count("(double bond)") == 2
-    assert text.count("O") == 2
+    assert text.count("O") == 2 and "Warning" not in text
+
+
+@pytest.mark.parametrize("metal, donors, warns", [("Ni", 6, True), ("Ni", 4, False), ("Zn", 6, False)])
+def test_nickel_with_six_donors_is_rarely_a_closed_shell(metal, donors, warns):
+    mol = Chem.MolFromSmiles(f"[{metal}-{donors}]" + "([NH3+])" * donors)
+    text = described(mol)
+    assert text.startswith(f"{metal}1 is bound to N2, N3") and ("two unpaired electrons" in text) == warns
 
 
 def test_input_that_cannot_be_searched(tmp_path):
@@ -586,6 +617,33 @@ def test_equivalent_ligands_can_change_places():
     assert system.validated(identity.relabelled(trans[names])) == ""
     assert identity.equivalent(identity.relabelled(x[names]), x)
     assert system.validated(cis) == "coordination" and identity.relabelled(cis) is None
+    assert identity.widened() is identity  # all equivalent atoms are bound
+
+
+@pytest.mark.parametrize(
+    "smiles, sign, same",
+    [
+        ("NCCN", 1, True),
+        ("NCCN", -1, True),
+        ("N[C@@H](C)[C@H](C)N", 1, True),
+        # The mirror image of a chiral ligand. The two ends of the meso form are mirror images as well.
+        ("N[C@@H](C)[C@H](C)N", -1, False),
+        ("N[C@@H](C)[C@@H](C)N", -1, False),
+    ],
+)
+def test_a_free_arm_can_replace_an_equivalent_one(smiles, sign, same):
+    """The search does not know this at a metal that cannot rearrange, but the DFT stage does."""
+    system, names = one_armed(smiles)
+    identity, x = ComplexIdentity(system), system.reference
+    ((metal, (bound, *_)),) = system.metals.items()
+    assert system.fixed == {metal} and bound == 0 and system.validated(x) == ""
+    y = x[names] * [1.0, 1.0, sign]  # what is left if the other end binds
+    assert np.linalg.norm(y[names[0]] - y[metal]) < 2.1 and np.linalg.norm(y[0] - y[metal]) > 3
+    assert system.validated(y) == "bond" and identity.relabelled(y) is None
+    found = identity.widened().relabelled(y)
+    assert (found is not None) == same
+    if same:
+        assert system.validated(found) == "" and identity.equivalent(found, x)
 
 
 def test_which_equivalent_atom_is_bound_does_not_matter():
@@ -1363,6 +1421,16 @@ def sometimes_changed(job, watch=None):
     return row
 
 
+def with_both_arms(job, watch=None):
+    """The free arm of 1,2-diaminoethane has come close to platinum, in one of two equivalent numberings."""
+    system, names = one_armed("NCCN")
+    if explore._worker["system"].reference is explore._worker["system"].given:  # the input comes first
+        return uff_relax(job)
+    x = turned(system, turned(system, system.reference, 1, 2, 110), 0, 1, 340)
+    x = x[names] if np.asarray(job[0]).sum() * 1e3 % 2 < 1 else x
+    return dict(evaluations=12, energy=-1000.0, x=x.tolist())
+
+
 def unconverged(*_, **__):
     return dict(evaluations=200)
 
@@ -1911,28 +1979,34 @@ def test_a_search_without_any_result_names_the_problem_of_the_input(surface, tmp
 
 
 @pytest.mark.parametrize(
-    "energy, merged, conformer, above, expected",
+    "energy, merged, broken, conformer, above, expected",
     [
-        (-9, False, "orca-000002", 0, "The input (orca-000002) is lower than all structures from the search"),
-        (5, False, "orca-000002", 5, "The input (orca-000002) is 5.0 kcal/mol above the lowest conformer"),
-        (1, True, "orca-000001", 1, "as another structure. It (orca-000001) is 1.0 kcal/mol above the lowest"),
+        (-9, False, "", "orca-000002", 0, "The input (orca-000002) is lower than all conformers from the search"),
+        (5, False, "", "orca-000002", 5, "The input (orca-000002) is 5.0 kcal/mol above the lowest conformer"),
+        (1, True, "", "orca-000001", 1, "as another structure. It (orca-000001) is 1.0 kcal/mol above the lowest"),
+        (-9, False, "0", "orca-000002", 0, "The input (orca-000002) is lower than all conformers from the search"),
+        # A search of which nothing is left has ranked nothing wrongly.
+        (9, False, "01", "orca-000002", 0, "Only the input (orca-000002) is left"),
+        (9, False, "2", None, None, "orca-000002 (the input) ended in another compound (bond), 9.0 kcal/mol above"),
     ],
 )
 def test_the_input_is_a_candidate_for_dft(
-    surface, tmp_path, capsys, energy, merged, conformer, above, expected
+    surface, tmp_path, capsys, energy, merged, broken, conformer, above, expected
 ):
     """Otherwise nobody would notice that DFT prefers it to all conformers of the search."""
     describe = lambda m, o, e: dict(method=m, solvent=o.solvent, executable="")
     surface.setattr(backends, "describe", describe)
     same, given, second = ComplexIdentity.equivalent, read_xyz(path("HEKHUA"))[1], []
+    ((metal, (donor, *_)),) = setup("HEKHUA")[0].metals.items()
 
     def optimize(folder, info, elements, x, timeout):
-        number = int(folder.parent.name[-1])
+        number, own = int(folder.parent.name[-1]), np.allclose(x, given, atol=1e-6)
         if number == 1:
             second.append(x)
-        if not np.allclose(x, given, atol=1e-6):
-            return dict(x=np.asarray(x).tolist(), energy=number, lowest_cm=9)
-        return dict(x=np.asarray(second[0] if merged else x).tolist(), energy=energy, lowest_cm=9)
+        x = np.array(second[0] if own and merged else x)
+        if str(number) in broken:
+            x[donor] += x[donor] - x[metal]
+        return dict(x=x.tolist(), energy=energy if own else number, lowest_cm=9)
 
     surface.setattr(backends, "optimize", optimize)
     surface.setattr(ComplexIdentity, "equivalent", lambda self, x, y: same(self, x, y) and np.allclose(x, y, atol=0.01))
@@ -1942,8 +2016,53 @@ def test_the_input_is_a_candidate_for_dft(
     stage = summary["stages"][1]
     parents = [json.loads((tmp_path / "run/records" / f"orca-{k:06}.json").read_text())["parent"] for k in range(3)]
     assert stage["attempts"] == 3 and parents[2] == "input" != parents[0]
-    assert stage["input_conformer"] == conformer and stage["input_relative_kcal_mol"] == above
-    assert expected in text
+    assert stage.get("input_conformer") == conformer and stage.get("input_relative_kcal_mol") == above
+    assert expected in text and ("ranks this complex wrongly" in text) == (energy < 0)
+    dropped = [f"orca-00000{k}" for k in broken]
+    assert [f["id"] for f in stage["failures"]] == dropped
+    assert (f"{len(broken)} of 3 structures dropped: {''.join(dropped[:1])}" in text) == bool(broken)
+    lowest = min(e for k, e in enumerate((0, 1, energy)) if str(k) not in broken)
+    for f, k in zip(stage["failures"], map(int, broken)):
+        assert f["reason"] == "bond" and f["relative_kcal_mol"] == (0, 1, energy)[k] - lowest
+
+
+def test_dft_keeps_a_conformer_whose_arms_have_changed_places(surface, tmp_path, capsys):
+    """An optimization of the palladium complex YESFOR was lost because the other one of two arms was bound."""
+    describe = lambda m, o, e: dict(method=m, solvent=o.solvent, executable="")
+    surface.setattr(backends, "describe", describe)
+    system, names = one_armed("NCCN")
+    write_structures(tmp_path / "given.xyz", system.elements, [system.reference], [""])
+
+    def optimize(folder, info, elements, x, timeout):
+        own = np.allclose(x, system.reference, atol=1e-6)
+        return dict(x=(np.array(x) if own else np.array(x)[names]).tolist(), energy=3.0 if own else 0.0, lowest_cm=9)
+
+    surface.setattr(backends, "optimize", optimize)
+    command = ["--xyz", str(tmp_path / "given.xyz"), "--charge", "-1", "--refine", "gfn2", "--explore", "300"]
+    assert main([*command, "--dft", "2", "--workers", "1", "--output", str(tmp_path / "run")]) == 0
+    text, stages = capsys.readouterr().out, json.loads((tmp_path / "run" / "summary.json").read_text())["stages"]
+    assert stages[1]["accepted"] == stages[1]["attempts"] == 2 and not stages[1]["failures"]
+    assert "dropped" not in text and "The input (orca-000001) is 3.0 kcal/mol above the lowest conformer" in text
+    first, own = (json.loads((tmp_path / "run/records" / f"orca-{k:06}.json").read_text()) for k in range(2))
+    assert first["renumbered"] and "renumbered" not in own
+    assert all(system.validated(np.array(r["x"])) == "" for r in (first, own))
+
+
+def test_dft_optimizes_a_conformer_only_once(surface, tmp_path):
+    """The search lists a conformer twice if two equivalent arms are close to the metal."""
+    describe = lambda m, o, e: dict(method=m, solvent=o.solvent, executable="")
+    surface.setattr(backends, "describe", describe)
+    surface.setattr(explore, "_relax", with_both_arms)
+    done = lambda folder, info, elements, x, timeout: dict(x=np.asarray(x).tolist(), energy=0.0, lowest_cm=9)
+    surface.setattr(backends, "optimize", done)
+    system, _ = one_armed("NCCN")
+    write_structures(tmp_path / "given.xyz", system.elements, [system.reference], [""])
+    command = ["--xyz", str(tmp_path / "given.xyz"), "--charge", "-1", "--refine", "gfn2", "--explore", "300"]
+    assert main([*command, "--dft", "3", "--workers", "1", "--output", str(tmp_path / "run")]) == 0
+    search, dft = json.loads((tmp_path / "run" / "summary.json").read_text())["stages"]
+    assert search["distinct"] == 2 and dft["attempts"] == dft["distinct"] == 2
+    records = [json.loads((tmp_path / "run/records" / f"orca-{k:06}.json").read_text()) for k in range(2)]
+    assert [r["parent"] for r in records] == ["search-000000", "input"]
 
 
 def test_when_the_input_needs_no_place_of_its_own(tmp_path):

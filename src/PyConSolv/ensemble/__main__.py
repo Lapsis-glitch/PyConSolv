@@ -26,6 +26,23 @@ def _other_compounds(stage):
     )
 
 
+def _dropped(stage):
+    """Sentence about the structures that were optimized with DFT without a result that counts."""
+    names = []
+    for f in stage["failures"]:
+        name = f["id"] + (" (the input)" if f.get("input") else "")
+        above = f.get("relative_kcal_mol")
+        if above is None:
+            names.append(f"{name} failed ({f['reason']})")
+        else:
+            side = "above" if above >= 0 else "below"
+            names.append(
+                f"{name} ended in another compound ({f['reason']}), {abs(above):.1f} kcal/mol {side} the "
+                "lowest conformer"
+            )
+    return f"{len(names)} of {stage['attempts']} structures dropped: {'. '.join(names)}"
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(
         prog="pyconsolv-ensemble",
@@ -208,12 +225,16 @@ def main(argv=None):
         else:
             text += f"{stage['accepted']}/{stage['attempts']} valid"
         print(text)
+        if stage["method"] == "orca" and stage["failures"]:
+            print(_dropped(stage))
         if stage.get("input_problem"):
             print(f"Warning: the input itself has no minimum with this method ({stage['input_problem']})")
         above, name = stage.get("input_relative_kcal_mol", 0), stage.get("input_conformer")
-        if name and stage["input_only"] and name == stage["representatives"][0]:
+        if name and stage["input_only"] and stage["distinct"] == 1:
+            print(f"Only the input ({name}) is left, so nothing can be said about the ranking of the search")
+        elif name and stage["input_only"] and name == stage["representatives"][0]:
             print(
-                f"The input ({name}) is lower than all structures from the search with this method. The search "
+                f"The input ({name}) is lower than all conformers from the search with this method. The search "
                 "therefore ranks this complex wrongly and can have missed better conformers, too"
             )
         elif name:
