@@ -71,7 +71,7 @@ The values for each molecule are in [m8-survival.csv](m8-survival.csv).
 
 ## Generative models
 
-Does a learned generator help? Six variants of the search ran on the five development molecules with 9 to 12 torsions, three times each with 40,000 evaluations. They differ only in the learned generator that competes with the other moves. The table shows the number of low conformers relative to the search without one, as the geometric mean over the molecules, with the range of the three runs:
+Does a learned generator help? Six variants of the search ran on the five development molecules with 9 to 12 torsions, three times each with 40,000 evaluations. They differ only in the learned generator that competes with the other moves. Two more variants with both models at once followed on 30 December 2026. The table shows the number of low conformers relative to the search without one, as the geometric mean over the molecules, with the range of the three runs:
 
 | Learned generator | 10,000 | 20,000 | 40,000 |
 | --- | ---: | ---: | ---: |
@@ -79,9 +79,12 @@ Does a learned generator help? Six variants of the search ran on the five develo
 | Its control: the same data, each torsion drawn independently | 0.96 (0.95–0.98) | 0.96 (0.92–0.99) | 0.98 (0.96–1.00) |
 | Pair model | 1.02 (0.99–1.04) | 1.07 (1.03–1.11) | 1.09 (1.07–1.11) |
 | Pair model that also selects among kicks and segments (default) | 1.10 (1.04–1.21) | 1.09 (1.06–1.15) | 1.09 (1.08–1.11) |
+| Default with flow matching as one more generator | 1.10 (1.04–1.23) | 1.09 (1.07–1.13) | 1.09 (1.08–1.11) |
+| The same, but the pair model selects the best quarter of the draws from the flow | 1.10 (1.04–1.23) | 1.08 (1.06–1.14) | 1.10 (1.08–1.11) |
 
 - **Flow matching does not help.** The search finds fewer conformers with it than without, and it does no better than its control. The probable reason is that it learns where conformers have been found, while the search needs low combinations that nobody has tried.
 - **The pair model does.** It learns the energy instead, as a sum over torsions and pairs of torsions, and proposes untried combinations that should be low. It made 14 to 53% of the discoveries. The gain was largest for the molecule with most conformers, dibutyl butylphosphonate (19%), and absent where 40,000 evaluations find nearly everything.
+- **Both together find no more than the default search.** After 40,000 evaluations, the two variants find 1.00 (0.99–1.00) and 1.00 (1.00–1.01) times as many low conformers. Flow matching finds 6 to 7 new ones per 1,000 evaluations and the pair model about 50, so the search gives flow matching only 4% of the evaluations.
 - **The choice of what to optimize matters more than the generator.** If every new structure is optimized, the default search finds 28% fewer low conformers with 40,000 evaluations.
 
 Flow matching remains available for the older route (`--policy flow`). The new search does not use it.
@@ -162,6 +165,7 @@ The scripts are in `tools/`, the raw data in `runs/m8/`, which is not part of th
 | Survival | `python tools/m8_survival.py run WORKERS 59083 water held-out`, then `python tools/m8_survival.py table docs/m8-survival.csv 59083 water NAMES` with all names except F7-4 and F9-5 |
 | Survival of the first 300 structures | `python tools/m8_survival_first.py docs/m8-survival.csv 59083 water` |
 | Generative models | `python tools/m8_generators.py run OUTPUT_DIR JOBS 1,2,3`, then `python tools/m8_generators.py score OUTPUT_DIR` |
+| Both generative models at once | `python tools/m8_both.py run BOTH_DIR JOBS 1,2,3`, then `python tools/m8_both.py score BOTH_DIR OUTPUT_DIR` with the folder of the previous line |
 | Explicit water | `python tools/m8_explicit.py simulate water 4 OPENMM_PYTHON held-out`, then `python tools/m8_explicit.py table docs/m8-explicit.csv 59083 water NAMES` with all names except F9-5 |
 | Explicit water with optimized frames | `python tools/m8_quench.py run WORKERS 59083 water NAMES`, then `python tools/m8_quench.py table docs/m8-quench.csv 59083 water NAMES` |
 | Mirror images in M4 and M6 | `python tools/m8_mirrors.py`, with ORCA 6.0.0 loaded |

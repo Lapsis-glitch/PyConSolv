@@ -21,12 +21,20 @@ Search on the GFN2-xTB surface in implicit solvent:
 
 ```bash
 module load xtb/6.7.1
-conda install -c conda-forge 'tblite-python>=0.6'     # once; makes the search several times faster
+conda install -c conda-forge 'tblite-python>=0.6'     # once; makes the search faster
 python -m PyConSolv.ensemble --smiles OCCOCCOCCO --refine gfn2 --solvent water \
     --explore 40000 --workers 16 --output runs/glycol
 ```
 
-The search takes its energies and gradients from the [tblite](https://tblite.readthedocs.io) library, which implements the same GFN2-xTB and ALPB models as xTB. The program needs version 0.6 or newer, because the solvent models of version 0.4 differ from those of xTB. Without tblite, the search starts the xTB program for every gradient, with the same result but at a higher cost. The package from PyPI (`python -m pip install 'tblite>=0.6'`) also gives the same result, but it contains a slow library for linear algebra. For a complex with 63 atoms, one evaluation takes 135 ms with it and 75 ms with the package from conda-forge.
+The search takes its energies and gradients from the [tblite](https://tblite.readthedocs.io) library, which implements the same GFN2-xTB and ALPB models as xTB. The program needs version 0.6 or newer, because the solvent models of version 0.4 differ from those of xTB. Without tblite, the search starts the xTB program for every gradient, which takes longer. The package from PyPI (`python -m pip install 'tblite>=0.6'`) contains a slow library for linear algebra, so the one from conda-forge is better for complexes:
+
+| CPU time per gradient | xTB program | tblite from PyPI | tblite from conda-forge |
+| --- | ---: | ---: | ---: |
+| Triethylene glycol, 24 atoms | 22 ms | 3.6 ms | 4.0 ms |
+| Complex HOBSEA, 49 atoms | 71 ms | 45 ms | 29 ms |
+| Complex KIQDAT, 55 atoms | 63 ms | 36 ms | 26 ms |
+
+The energies are the same. A whole search gains less, because it has other steps: a short one for triethylene glycol took 2.8 times the CPU time without tblite, and short ones for the two complexes hardly differed. Small numerical differences can lead a search to a few other conformers. For triethylene glycol, 74 of 78 were the same with and without tblite.
 
 For 23 flexible molecules that were not used in development, this search found 97% of the known conformers within 3 kcal/mol. One default run of CREST 3.1.0 found 63%, with 2.7 times as many evaluations. [The results](m8-results.md) show how this depends on the molecule.
 
